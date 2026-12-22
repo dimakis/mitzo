@@ -1,6 +1,32 @@
 import { describe, expect, it } from 'vitest';
-import { MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE } from '@mitzo/protocol';
+import {
+  MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
+  ModelInputModalitiesSchema,
+} from '@mitzo/protocol';
 import { modelImageReadDeniedMessage } from '../model-input-modality.js';
+import { CatalogInputModalities } from '../model-catalog.js';
+
+describe('CatalogInputModalities', () => {
+  it('accepts and rejects exactly what the shared protocol schema does', () => {
+    const samples: unknown[] = [
+      ['text'],
+      ['image'],
+      ['text', 'image'],
+      ['image', 'text'],
+      [],
+      ['text', 'text'],
+      ['text', 'image', 'text'],
+      ['audio'],
+      'text',
+      null,
+      undefined,
+    ];
+    for (const sample of samples)
+      expect(CatalogInputModalities.safeParse(sample).success).toBe(
+        ModelInputModalitiesSchema.safeParse(sample).success,
+      );
+  });
+});
 
 describe('modelImageReadDeniedMessage', () => {
   it('keeps the generic unsupported-modality message for plain image extensions', () => {

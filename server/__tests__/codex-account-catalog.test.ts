@@ -27,7 +27,8 @@ it('binds the explicit subscription account without exposing credential referenc
         observedIdentity: null,
         configuredIdentity: { email: profile.email, planType: profile.planType },
       }),
-      models: profile.models,
+      // The catalog projection derives the per-model image flag (unknown id: text-only).
+      models: profile.models.map((model) => ({ ...model, inputImages: false })),
       modelDiscovery: { stale: false, updatedAt: undefined },
       capabilities: { streaming: true, tools: true, images: true },
     },

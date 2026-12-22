@@ -3094,7 +3094,9 @@ async function setup(
     onError,
     onTransportClosed,
     validateModel: (model: string) => {
-      if (!['test-model', 'other-model'].includes(model)) throw new Error('Model unavailable');
+      // gpt-5 is the image-capable fixture model; unknown ids resolve text-only.
+      if (!['test-model', 'other-model', 'gpt-5'].includes(model))
+        throw new Error('Model unavailable');
     },
     executeTool: execute,
     onToolResultDurable: nativeTool?.onToolResultDurable,
@@ -6576,7 +6578,8 @@ it('clears a stale thinking override when switching to a model without an effort
 it('sends attached images as native image input and retains them for recovery', async () => {
   const { c, requests } = await setup();
   const images = [{ data: 'aGVsbG8=', mediaType: 'image/png' }];
-  await c.send({ id: 'image', prompt: 'Describe this', images });
+  // An image-capable model: unknown fixture ids resolve text-only and drop images.
+  await c.send({ id: 'image', prompt: 'Describe this', images, model: 'gpt-5' });
   expect(c.queue()[0].images).toEqual(images);
   expect(requests.find((r) => r.method === 'turn/start')?.params.input).toEqual([
     { type: 'text', text: 'Describe this' },
@@ -12400,7 +12403,8 @@ it.each(['admission', 'submission'] as const)(
 
 it('steers screenshot bytes only to the selected active turn with an immutable receipt', async () => {
   const f = await setup();
-  await f.c.send({ id: 'a', prompt: 'First' });
+  // An image-capable model: unknown fixture ids resolve text-only and drop images.
+  await f.c.send({ id: 'a', prompt: 'First', model: 'gpt-5' });
   const rpc = f.rpc.request.getMockImplementation()!;
   f.rpc.request.mockImplementation(async (method, params) =>
     method === 'turn/steer'

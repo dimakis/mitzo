@@ -584,6 +584,10 @@ it('passes a frozen Claude HTTP selection through unchanged model refreshes and 
 });
 
 it('reports a provider refusal with its stable code and reviewed message instead of generic unavailable text', async () => {
+  // Restore the configured discovery before capability discovery: an earlier
+  // test leaves a changed cached model capability (no reasoning efforts) that
+  // would otherwise refuse this frozen selection before the provider boundary.
+  await refreshModels(JSON.stringify(claudeConfig), async () => claudeConfig.models, true);
   const { frozen } = await claudeEntry();
   // The owned runtime refuses image input a text-only model cannot read; the
   // entry router must keep that refusal's stable code and message instead of
@@ -593,6 +597,7 @@ it('reports a provider refusal with its stable code and reviewed message instead
     new ProviderFailureError(modelInputModalityFailure(randomUUID())),
   );
   const response = await send(frozen);
+  expect(fixtures.startVertex).toHaveBeenCalledOnce();
   expect(response.status).toBe(409);
   const failure = OrdinaryRuntimeEntryFailureSchema.parse(response.body);
   expect(failure.error).toBe(MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE);
