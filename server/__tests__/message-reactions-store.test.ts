@@ -9,8 +9,15 @@ const personal = { label: 'personal' as const, seatId: 'home' };
 const trace = 'a'.repeat(32);
 let directory: string;
 let store: MessageReactionsStore;
+/** Current chat labels at read time; c2 is a personal-seat chat. */
+let labels: Record<string, 'work' | 'personal'>;
+const labelOf = (id: string) => {
+  if (!labels[id]) throw new Error('seat store unavailable');
+  return labels[id];
+};
 
 beforeEach(() => {
+  labels = { c1: 'work', c2: 'personal' };
   directory = mkdtempSync(join(tmpdir(), 'mitzo-reactions-'));
   store = new MessageReactionsStore(join(directory, 'reactions.db'));
   store.recordTurn({
@@ -45,7 +52,7 @@ describe('MessageReactionsStore', () => {
     react('r1', 2, 100);
     react('r2', 1, 200, { tags: ['concise', 'insight'] });
     react('r3', null, 300);
-    const { reactions } = store.window({ label: 'work', from: 0, to: 1000 });
+    const { reactions } = store.window({ label: 'work', from: 0, to: 1000, labelOf });
     expect(reactions.map((r) => [r.action, r.level])).toEqual([
       ['set', 2],
       ['set', 1],
@@ -90,7 +97,7 @@ describe('MessageReactionsStore', () => {
     const first = react('r1', 2, 100);
     expect(react('r1', 2, 999)).toEqual(first);
     expect(() => react('r1', 1, 100)).toThrow(ReactionError);
-    expect(store.window({ label: 'work', from: 0, to: 2000 }).reactions).toHaveLength(1);
+    expect(store.window({ label: 'work', from: 0, to: 2000, labelOf }).reactions).toHaveLength(1);
   });
 
   it('validates levels, tags and the one-line why', () => {
@@ -127,10 +134,10 @@ describe('MessageReactionsStore', () => {
       context: personal,
       at: 50,
     });
-    const workRead = store.window({ label: 'work', from: 0, to: 1000 });
+    const workRead = store.window({ label: 'work', from: 0, to: 1000, labelOf });
     expect(workRead.reactions.map((r) => r.conversationId)).toEqual(['c1']);
     expect(workRead.views.map((v) => v.conversationId)).toEqual(['c1']);
-    const personalRead = store.window({ label: 'personal', from: 0, to: 1000 });
+    const personalRead = store.window({ label: 'personal', from: 0, to: 1000, labelOf });
     expect(personalRead.reactions.map((r) => r.conversationId)).toEqual(['c2']);
     expect(personalRead.views.map((v) => v.conversationId)).toEqual(['c2']);
   });
@@ -154,7 +161,7 @@ describe('MessageReactionsStore', () => {
         at: 90,
       }),
     ).toBe(0);
-    const { views } = store.window({ label: 'work', from: 0, to: 1000 });
+    const { views } = store.window({ label: 'work', from: 0, to: 1000, labelOf });
     expect(views).toEqual([
       expect.objectContaining({
         messageId: 'm1',
@@ -178,7 +185,7 @@ describe('MessageReactionsStore', () => {
       at: 20,
     });
     react('r1', 1, 100);
-    expect(store.window({ label: 'work', from: 0, to: 1000 }).reactions[0]).toMatchObject({
+    expect(store.window({ label: 'work', from: 0, to: 1000, labelOf }).reactions[0]).toMatchObject({
       traceId: trace,
       model: 'claude-opus-5-5',
     });
@@ -190,7 +197,49 @@ describe('MessageReactionsStore', () => {
     react('r1', 2, 100);
     react('r2', 1, 500);
     expect(
-      store.window({ label: 'work', from: 200, to: 600 }).reactions.map((r) => r.requestId),
+      store
+        .window({ label: 'work', from: 200, to: 600, labelOf })
+        .reactions.map((r) => r.requestId),
     ).toEqual(['r2']);
+  });
+
+  it('moves evidence of a chat that later joins a personal seat out of work reads', () => {
+    labels.c3 = 'work';
+    store.react({
+      requestId: 'u1',
+      conversationId: 'c3',
+      messageId: 'm3',
+      operatorId: 'operator',
+      level: 1,
+      context: { label: 'work', seatId: null },
+      at: 100,
+    });
+    store.recordViews({
+      conversationId: 'c3',
+      operatorId: 'operator',
+      messageIds: ['m3'],
+      context: { label: 'work', seatId: null },
+      at: 90,
+    });
+    expect(
+      store.window({ label: 'work', from: 0, to: 1000, labelOf }).reactions.map((r) => r.requestId),
+    ).toEqual(['u1']);
+    labels.c3 = 'personal';
+    const work = store.window({ label: 'work', from: 0, to: 1000, labelOf });
+    expect(work.reactions).toEqual([]);
+    expect(work.views).toEqual([]);
+    const personalRead = store.window({ label: 'personal', from: 0, to: 1000, labelOf });
+    expect(personalRead.reactions.map((r) => [r.requestId, r.label])).toEqual([['u1', 'personal']]);
+    expect(personalRead.views.map((v) => [v.messageId, v.label])).toEqual([['m3', 'personal']]);
+  });
+
+  it('leaves a chat with an unresolvable label out of every read', () => {
+    react('r1', 2, 100);
+    delete labels.c1;
+    for (const label of ['work', 'personal'] as const) {
+      const read = store.window({ label, from: 0, to: 1000, labelOf });
+      expect(read.reactions).toEqual([]);
+      expect(read.unresolved).toEqual(['c1']);
+    }
   });
 });

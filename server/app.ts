@@ -216,7 +216,8 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
-import { MessageReactionsStore, type ReactionContext } from './message-reactions-store.js';
+import { MessageReactionsStore } from './message-reactions-store.js';
+import { messageReactionContext } from './message-reactions-context.js';
 import { messageReactionsRouter } from './message-reactions-routes.js';
 import { setMessageTurnSink } from './message-turn-binding.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
@@ -6298,14 +6299,6 @@ setMessageTurnSink((binding) => {
     agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
   });
 });
-/** A reaction inherits its chat's label: personal if any seat it joined is personal.
- * An unreadable seat throws, so the route refuses rather than mislabel. */
-function messageReactionContext(chatId: string): ReactionContext {
-  const joined = seatStore.joinedSeats(chatId);
-  const personal = joined.some((id) => seatStore.seat(id).seatClass === 'personal');
-  const seatId = seatStore.memberships(chatId)[0]?.seat ?? joined.at(-1) ?? null;
-  return { label: personal ? 'personal' : 'work', seatId };
-}
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6642,7 +6635,7 @@ mountObservedRouter(
   messageReactionsRouter({
     store: messageReactions,
     operatorAuth: operatorAuthMiddleware,
-    context: messageReactionContext,
+    context: (chatId) => messageReactionContext(seatStore, chatId),
     isAssistantMessage: (conversationId, messageId) =>
       eventStore.hasAssistantMessage(conversationId, messageId),
   }),

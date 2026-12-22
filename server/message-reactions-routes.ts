@@ -67,7 +67,17 @@ export function messageReactionsRouter(deps: MessageReactionsDeps): Router {
   router.get('/', (req, res) => {
     const query = windowQuery.safeParse(req.query);
     if (!query.success) return void res.status(400).json({ code: 'invalid_window' });
-    res.json(deps.store.window(query.data));
+    const result = deps.store.window({
+      ...query.data,
+      labelOf: (conversationId) => deps.context(conversationId).label,
+    });
+    if (result.unresolved.length)
+      log.warn('reaction_label_unavailable', {
+        code: 'label_unavailable',
+        stage: 'window_read',
+        conversations: result.unresolved.length,
+      });
+    res.json(result);
   });
 
   router.get('/:conversationId', (req, res) => {
