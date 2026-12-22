@@ -6,6 +6,7 @@ import {
   formatAge,
   formatExpiry,
   needsYouType,
+  rotateFailure,
   respondFailureCopy,
   resumeOutcomeCopy,
   sortNeedsYou,
@@ -227,6 +228,46 @@ describe('ordering and time copy', () => {
     expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
     expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
     expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});
+
+describe('rotateFailure', () => {
+  it('says "not started" for every definite refusal, keeping the stable code', () => {
+    expect(
+      rotateFailure(409, { code: 'worker_rotation_conflict', message: 'No current login.' }),
+    ).toEqual({ code: 'worker_rotation_conflict', text: 'Not started: No current login.' });
+    expect(
+      rotateFailure(404, {
+        code: 'seat_not_found',
+        message: 'This chat is not a worker of the seat',
+      }),
+    ).toEqual({
+      code: 'seat_not_found',
+      text: 'Not started: This chat is not a worker of the seat',
+    });
+    expect(rotateFailure(503, { status: 'failed', code: 'seat_rotation_unavailable' })).toEqual({
+      code: 'seat_rotation_unavailable',
+      text: 'Not started: worker rotation isn’t available right now (seat_rotation_unavailable).',
+    });
+  });
+
+  it('never renders a non-string message, and keeps uncertainty only for a lost reply', () => {
+    expect(rotateFailure(409, { code: 'seat_archived', message: { nested: true } }).text).toBe(
+      'Not started (seat_archived).',
+    );
+    expect(rotateFailure(403, {})).toEqual({
+      code: 'http_403',
+      text: 'Sign in again to rotate this worker.',
+    });
+    expect(rotateFailure(0, undefined)).toEqual({
+      code: 'no_response',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
+    // An error page without a stable code: the server's state is unknown.
+    expect(rotateFailure(500, 'Internal Server Error')).toEqual({
+      code: 'http_500',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
   });
 });
 

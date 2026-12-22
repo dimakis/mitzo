@@ -433,7 +433,12 @@ describe('CosSeatCard Needs you', () => {
     );
     expect(warn).toHaveBeenCalledWith(
       'Needs you worker rotation failed',
-      expect.objectContaining({ stage: 'today_needs_you_rotate', code: 'http_409' }),
+      // The server's stable code, not just the HTTP status.
+      expect.objectContaining({
+        stage: 'today_needs_you_rotate',
+        code: 'worker_rotation_conflict',
+        status: 409,
+      }),
     );
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Rotate now: Deploy 2 worker' }));
