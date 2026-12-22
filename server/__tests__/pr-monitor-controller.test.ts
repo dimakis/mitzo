@@ -628,6 +628,43 @@ it('retries a seat reassignment while the new owner chat is not started, never d
   expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toEqual([]);
   await f.controller.close();
 });
+it('never lets an older pending reassignment undo a newer one that succeeded at once', async () => {
+  // Centaur CEN-201B2D8077E7: #7 queued for busy chat3, then the seat gives it
+  // back to chat; chat3 becoming free must not take the Watch afterwards.
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture(':memory:', { ownerInSeat: () => true });
+  f.store.upsertSession({ sessionId: 'chat3' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  f.loseExecution();
+  expect(f.controller.transferOwner({ ...pr, to: 'chat3', seatId: 'mitzo' }).status).toBe(
+    'pending',
+  );
+  f.restoreExecution();
+  expect(f.controller.transferOwner({ ...pr, to: 'chat', seatId: 'mitzo' }).status).toBe(
+    'already_owner',
+  );
+  expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toEqual([]);
+  // Past the first retry delay (30 s); the login stays current.
+  now += 61_000;
+  f.controller.retryOwnerTransfers(now);
+  expect(
+    f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId).subscription.lifecycle,
+  ).toBe('watching');
+  expect(f.store.prMonitor.list('ordinary:user', 'chat3')).toEqual([]);
+  // A retry pass during shutdown leaves a pending reassignment queued.
+  f.loseExecution();
+  expect(f.controller.transferOwner({ ...pr, to: 'chat3', seatId: 'mitzo' })).toMatchObject({
+    status: 'pending',
+  });
+  expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toHaveLength(1);
+  await f.controller.close();
+  f.controller.retryOwnerTransfers(now + 120_000);
+  expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toMatchObject([
+    { to: 'chat3' },
+  ]);
+});
 it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);

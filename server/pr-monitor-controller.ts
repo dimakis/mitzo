@@ -413,7 +413,14 @@ export function createPrMonitorController(options: Options) {
    * PrMonitorStore.transferOwner); owner-keyed consumers (the Merge queue)
    * then see the moved, restarted and retired Watches. No GitHub read.
    */
-  function transferOwner(input: { repository: string; pr: number; to: string; seatId: string }) {
+  function transferOwner(input: {
+    repository: string;
+    pr: number;
+    to: string;
+    seatId: string;
+    /** Set by the retry pass; a direct reassignment supersedes pending ones. */
+    retry?: boolean;
+  }) {
     if (closed) throw Error('authority_unavailable');
     const store = options.eventStore.prMonitor;
     const now = Date.now();
@@ -477,8 +484,15 @@ export function createPrMonitorController(options: Options) {
         reason: code,
       };
     }
-    // Settled (moved, already owner, or a lasting refusal): no retry left.
-    store.settleOwnerTransfer('ordinary:user', input.repository, input.pr, input.to);
+    // Settled (moved, already owner, or a lasting refusal): no retry left. A
+    // direct reassignment is the seat's latest word on the PR, so it clears an
+    // older pending one to another chat too (CEN-201B2D8077E7).
+    store.settleOwnerTransfer(
+      'ordinary:user',
+      input.repository,
+      input.pr,
+      input.retry ? input.to : null,
+    );
     // Retired former owners first, then the new owner's Watch: its Merge queue
     // row passes to it whoever held it (a former owner whose Watch the
     // operator granted keeps watching, but no longer owns the row).
@@ -545,14 +559,31 @@ export function createPrMonitorController(options: Options) {
         });
         continue;
       }
+      // Shutting down: leave every entry for the next start.
+      if (closed) return;
       try {
         transferOwner({
           repository: pending.repository,
           pr: pending.pr,
           to: pending.to,
           seatId: pending.seatId,
+          retry: true,
         });
       } catch (error) {
+        // Storage briefly busy says nothing about the reassignment: it stays
+        // queued for the next tick (within the one-day bound).
+        const code = (error as { code?: unknown } | null)?.code;
+        if (closed || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {
+          log.warn('PR Watch owner transfer retry deferred', {
+            stage: 'transfer',
+            code: 'pr_watch_owner_transfer_deferred',
+            cause: closed ? 'controller_closed' : String(code),
+            repository: pending.repository,
+            pr: pending.pr,
+            conversationId: pending.to,
+          });
+          continue;
+        }
         // A lasting failure: settle it so it is not retried forever.
         store.settleOwnerTransfer(pending.operatorId, pending.repository, pending.pr, pending.to);
         log.error('PR Watch owner transfer retry failed', {

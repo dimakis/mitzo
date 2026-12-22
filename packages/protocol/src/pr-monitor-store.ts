@@ -1564,10 +1564,14 @@ export class PrMonitorStore {
       .map((r) => JSON.parse(r.data) as PrMonitorOwnerTransfer)
       .filter((t) => t.nextAt <= now);
   }
-  /** Settle a pending reassignment, only if it is still for `to`. */
-  settleOwnerTransfer(operatorId: string, repository: string, pr: number, to: string) {
+  /**
+   * Settle a PR's pending reassignment: a retry settles only its own target
+   * (`to`); a newer direct reassignment (`to` null) supersedes any pending
+   * one, so an older target can never take the Watch back later.
+   */
+  settleOwnerTransfer(operatorId: string, repository: string, pr: number, to: string | null) {
     const prior = this.ownerTransfer(operatorId, repository, pr);
-    if (!prior || prior.to !== to) return false;
+    if (!prior || (to !== null && prior.to !== to)) return false;
     this.db
       .prepare(
         'DELETE FROM pr_monitor_owner_transfers WHERE operator_id=? AND repository=? AND pr=?',
