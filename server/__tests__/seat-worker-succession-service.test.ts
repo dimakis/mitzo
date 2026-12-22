@@ -620,8 +620,23 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
 
   it('computes no due items unless the policy is manual', () => {
     const facts = vi.spyOn(ports.workers!, 'facts');
-    expect(service.dueWorkerItems('cos', clock.value)).toEqual([]);
+    expect(service.dueWorkerItems('cos', clock.value)).toEqual({ items: [], unavailable: false });
     expect(facts).not.toHaveBeenCalled();
+  });
+
+  it('keeps readable due items and reports the source unavailable when a worker cannot be read', () => {
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'manual', contextPercent: 65, compactions: 10 },
+    });
+    seats.registerWorker({ seatId: 'cos', chatId: 'w2', role: 'Other', requestId: randomUUID() });
+    const facts = ports.workers!.facts;
+    ports.workers!.facts = (chatId) => {
+      if (chatId === 'w2') throw new Error('timer list unreadable');
+      return facts(chatId);
+    };
+    const result = service.dueWorkerItems('cos', clock.value);
+    expect(result.unavailable).toBe(true);
+    expect(result.items.map((item) => item.id)).toEqual(['worker-rotation-due:cos:w1']);
   });
 
   it('works for an off seat too: off only stops automatic evaluation', () => {
@@ -679,7 +694,7 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
     seats.updateSeat('cos', {
       workerRotation: { mode: 'manual', contextPercent: 65, compactions: 10 },
     });
-    expect(service.dueWorkerItems('cos', clock.value)).toEqual([
+    expect(service.dueWorkerItems('cos', clock.value).items).toEqual([
       expect.objectContaining({
         id: 'worker-rotation-due:cos:w1',
         kind: 'worker_rotation_due',
@@ -694,7 +709,7 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
     seats.updateSeat('cos', {
       workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
     });
-    expect(service.dueWorkerItems('cos', clock.value)).toEqual([]);
+    expect(service.dueWorkerItems('cos', clock.value).items).toEqual([]);
   });
 
   it('asks the operator to reassign a rotated worker’s Telos item for a day (decision 6)', async () => {
@@ -704,7 +719,7 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
     flushStates.set(derivedUuid(`${rotation.id}:flush:1`), 'settled');
     await service.tick();
     const completedAt = seats.rotation(rotation.id).receipt!.completedAt;
-    expect(service.dueWorkerItems('cos', clock.value)).toEqual([
+    expect(service.dueWorkerItems('cos', clock.value).items).toEqual([
       expect.objectContaining({
         id: `worker-telos-reassign:cos:${rotation.id}`,
         kind: 'worker_telos_reassign',
@@ -713,7 +728,7 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
         expiresAt: completedAt + 24 * HOUR,
       }),
     ]);
-    expect(service.dueWorkerItems('cos', completedAt + 24 * HOUR)).toEqual([]);
+    expect(service.dueWorkerItems('cos', completedAt + 24 * HOUR).items).toEqual([]);
   });
 });
 

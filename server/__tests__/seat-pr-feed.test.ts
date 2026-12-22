@@ -1179,8 +1179,18 @@ describe('Workers runtime and Needs you', () => {
       now: 10,
     };
     expect(
-      needsYouView({ ...base, rotationItems: () => [due as never] }).items.map((item) => item.id),
+      needsYouView({
+        ...base,
+        rotationItems: () => ({ items: [due as never], unavailable: false }),
+      }).items.map((item) => item.id),
     ).toEqual(['worker-rotation-due:mitzo:w']);
+    // One unreadable worker: the readable items stay, and the source is named.
+    const partial = needsYouView({
+      ...base,
+      rotationItems: () => ({ items: [due as never], unavailable: true }),
+    });
+    expect(partial.items.map((item) => item.id)).toEqual(['worker-rotation-due:mitzo:w']);
+    expect(partial.unavailable).toEqual(['worker_rotation']);
     const failed = needsYouView({
       ...base,
       rotationItems: () => {
