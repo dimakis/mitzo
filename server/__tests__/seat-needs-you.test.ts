@@ -99,6 +99,7 @@ it('aggregates pending approvals across chats with title, ask, age, expiry, deep
     kind: 'approval',
     title: 'Merge #1496',
     detail: 'gh pr merge 1496',
+    fingerprint: 'row',
     relation: 'unlinked',
     chat: { id: 'e109a6fa', title: 'Merge train', href: '/chat/e109a6fa' },
     createdAt: NOW - 600_000,
@@ -335,6 +336,57 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(
       false,
     );
+});
+
+it('hides dismissed items until a derived item changes; the disk item has no dismissal', () => {
+  approval('p1', 'worker-a');
+  approval('p2', 'worker-a');
+  const orphan = (detail: string) => ({
+    id: 'orphaned-prs:cos:w1',
+    kind: 'orphaned_prs' as const,
+    title: 'Worker offline: 1 PR without a live owner',
+    detail,
+    relation: 'worker' as const,
+    chat: null,
+    createdAt: NOW - 1000,
+    ageMs: 1000,
+    expiresAt: null,
+    expiresInMs: null,
+    respond: null,
+    inboxHref: null,
+  });
+  let detail = '#102 Fix the lane.';
+  const GiB = 1024 ** 3;
+  const read = () =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      orphanedItems: () => [orphan(detail)],
+      diskFloor: () => ({ freeBytes: 1 * GiB, floorBytes: 20 * GiB, belowFloor: true }),
+      now: NOW,
+    });
+  const first = read();
+  expect(first.items.find((item) => item.kind === 'disk')?.fingerprint).toBeUndefined();
+  const item = first.items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: 'permission:p1',
+    fingerprint: 'row',
+    title: 'x',
+    actor: 'operator',
+  });
+  notifications.dismissNeedsYou({
+    itemId: item.id,
+    fingerprint: item.fingerprint!,
+    title: item.title,
+    actor: 'operator',
+  });
+  expect(read().items.map((entry) => entry.id)).toEqual(['disk:below-floor', 'permission:p2']);
+  expect(read().count).toBe(2);
+  // New state shows again: another PR joined the orphaned set.
+  detail = '#102 Fix the lane, #103 Docs.';
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
 });
 
 // 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.

@@ -11,10 +11,20 @@ import {
   type NeedsYouView,
   type SessionTimer,
 } from '@mitzo/protocol';
+import { createHash } from 'node:crypto';
 import type { SeatStore } from './seat-store.js';
+import { ROW_FINGERPRINT, type NeedsYouDismissal } from './notification-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('needs-you');
+
+/** A derived item's dismiss identity: any change to what it says shows it again. */
+export function derivedFingerprint(item: Pick<NeedsYouItem, 'kind' | 'title' | 'detail'>): string {
+  return createHash('sha256')
+    .update(JSON.stringify([item.kind, item.title, item.detail]))
+    .digest('hex')
+    .slice(0, 16);
+}
 
 /** One "Not enough disk" item while free space is below the floor. It is not
  * tied to a chat: every new chat, workspace and sub-agent is refused. */
@@ -44,6 +54,8 @@ export interface NeedsYouInboxSource {
   reconcile(): void;
   store: {
     inboxFeed(query: InboxQuery, now?: number): { items: MitzoNotification[]; total: number };
+    /** Dismissed items; the Inbox feed already leaves out dismissed rows. */
+    needsYouDismissals?(): NeedsYouDismissal[];
   };
 }
 const PAGE = 100;
@@ -214,6 +226,10 @@ export function needsYouView(input: {
     });
   }
   input.inbox.reconcile();
+  // Dismissal only hides: an item whose content changed shows again.
+  const dismissed = new Map(
+    (input.inbox.store.needsYouDismissals?.() ?? []).map((d) => [d.itemId, d.fingerprint]),
+  );
   const pending: MitzoNotification[] = [];
   for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
     const page = input.inbox.store.inboxFeed(
@@ -259,6 +275,7 @@ export function needsYouView(input: {
         kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
         title: item.title,
         detail: detail(item),
+        fingerprint: ROW_FINGERPRINT,
         relation,
         chat: sessionId
           ? {
@@ -292,6 +309,8 @@ export function needsYouView(input: {
       ),
     )
     .concat(seatItems)
+    .map((item) => (item.fingerprint ? item : { ...item, fingerprint: derivedFingerprint(item) }))
+    .filter((item) => dismissed.get(item.id) !== item.fingerprint)
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>

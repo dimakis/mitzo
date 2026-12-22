@@ -17,6 +17,7 @@ import {
   resumeOutcomeCopy,
   sortNeedsYou,
   type NeedsYouDecision,
+  type NeedsYouDismissal,
   type NeedsYouEntry,
   type ResumeTimersResult,
   withDiskEntry,
@@ -38,6 +39,7 @@ function Row({
   error,
   onRespond,
   onResume,
+  onDismiss,
 }: {
   entry: NeedsYouEntry;
   /** The full Inbox record, needed to review the complete request before deciding. */
@@ -49,6 +51,7 @@ function Row({
   error?: string;
   onRespond: (decision: NeedsYouDecision) => void;
   onResume: () => void;
+  onDismiss: () => void;
 }) {
   const id = useId();
   const left = entry.expiresAt === undefined ? undefined : entry.expiresAt - now;
@@ -136,7 +139,7 @@ function Row({
             <div className="needs-you-elsewhere">
               <p className="workspace-muted">
                 {entry.unanswered
-                  ? 'This question expired before anyone answered it. Answer it in its chat. Dismiss it in Inbox once it no longer matters.'
+                  ? 'This question expired before anyone answered it. Answer it in its chat, or dismiss it once it no longer matters.'
                   : expired
                     ? 'This request has expired. Its chat shows what happened next.'
                     : entry.kind === 'merge_ready'
@@ -159,6 +162,19 @@ function Row({
                 {entry.targetLabel}
                 <UiIcon name="forward" size={16} />
               </Link>
+            </div>
+          )}
+          {entry.fingerprint && (
+            <div className="needs-you-dismiss">
+              <button type="button" className="home-secondary" disabled={busy} onClick={onDismiss}>
+                Dismiss
+              </button>
+              <small className="workspace-muted">
+                Hides it here and in Inbox. It answers nothing
+                {entry.kind === 'approval' || entry.kind === 'question'
+                  ? '; a request still open stays answerable in its chat.'
+                  : '.'}
+              </small>
             </div>
           )}
           {error && (
@@ -194,6 +210,8 @@ export const NeedsYouList = forwardRef<
   const [notice, setNotice] = useState('');
   const resumeRequests = useRef(new Map<string, string>());
   const [showAll, setShowAll] = useState(false);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [dismissed, setDismissed] = useState<NeedsYouDismissal[] | null>(null);
   const source = seatView.value ? seatView : inbox;
   const disk = useDiskFloorReading();
   const entries = useMemo(() => {
@@ -262,6 +280,82 @@ export const NeedsYouList = forwardRef<
       sessionId,
     });
     setErrors((old) => ({ ...old, [id]: respondFailureCopy(code, status) }));
+  }
+
+  function refreshAll() {
+    seatView.refresh();
+    inbox.refresh();
+    void notifications?.refresh();
+  }
+
+  async function loadDismissed() {
+    try {
+      const response = await apiFetch('/api/notifications/needs-you/dismissed');
+      if (!response.ok) throw new Error(`http_${response.status}`);
+      const body = (await response.json()) as { items?: NeedsYouDismissal[] };
+      setDismissed(body.items ?? []);
+    } catch (error) {
+      console.warn('Needs you dismissed list failed', {
+        stage: 'today_needs_you_dismissed',
+        code: error instanceof Error ? error.message : 'no_response',
+      });
+      setDismissed(null);
+      setNotice('Mitzo couldn’t load dismissed items. Try again.');
+    }
+  }
+
+  /** Dismiss only hides the item: it never calls the respond route. */
+  async function dismissOrRestore(
+    action: 'dismiss' | 'restore',
+    item: { id: string; fingerprint?: string; title: string },
+  ) {
+    if (busy) return;
+    setBusy(item.id);
+    setNotice('');
+    setErrors(({ [item.id]: _cleared, ...rest }) => rest);
+    let status = 0;
+    try {
+      const response = await apiFetch(`/api/notifications/needs-you/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          action === 'dismiss'
+            ? { itemId: item.id, fingerprint: item.fingerprint, title: item.title }
+            : { itemId: item.id },
+        ),
+      });
+      status = response.status;
+      if (response.ok) {
+        setNotice(
+          action === 'dismiss'
+            ? `Dismissed: ${item.title}. Restore it from Dismissed.`
+            : `Restored: ${item.title}.`,
+        );
+        setOpen(null);
+        if (showDismissed) void loadDismissed();
+        return;
+      }
+    } catch {
+      status = 0;
+    } finally {
+      setBusy(null);
+      refreshAll();
+    }
+    console.warn('Needs you dismissal failed', {
+      stage: 'today_needs_you_dismiss',
+      code: status ? `http_${status}` : 'no_response',
+      action,
+      itemId: item.id,
+    });
+    setErrors((old) => ({
+      ...old,
+      [item.id]:
+        status === 404
+          ? 'This item changed or is gone. The list has been refreshed.'
+          : status === 401 || status === 403
+            ? 'Sign in again to change Needs you.'
+            : 'Mitzo couldn’t confirm the change. Refresh before trying again.',
+    }));
   }
 
   async function resume(entry: NeedsYouEntry) {
@@ -375,7 +469,53 @@ export const NeedsYouList = forwardRef<
                   error={errors[entry.id]}
                   onRespond={(decision) => void respond(entry, decision)}
                   onResume={() => void resume(entry)}
+                  onDismiss={() =>
+                    void dismissOrRestore('dismiss', {
+                      id: entry.id,
+                      fingerprint: entry.fingerprint,
+                      title: entry.asked,
+                    })
+                  }
                 />
+              ))}
+            </ul>
+          )}
+          <button
+            type="button"
+            className="workspace-text-link needs-you-dismissed-toggle"
+            aria-expanded={showDismissed}
+            onClick={() => {
+              setShowDismissed((value) => !value);
+              if (!showDismissed) void loadDismissed();
+            }}
+          >
+            {showDismissed ? 'Hide dismissed' : 'Show dismissed'}
+          </button>
+          {showDismissed && dismissed && (
+            <ul className="needs-you-list needs-you-dismissed" aria-label="Dismissed">
+              {dismissed.length === 0 && <li className="workspace-muted">Nothing is dismissed.</li>}
+              {dismissed.map((item) => (
+                <li key={item.itemId} className="needs-you-row">
+                  <span className="needs-you-text">
+                    {item.title}
+                    <small>Dismissed {formatAge(item.dismissedAt, now)}</small>
+                  </span>
+                  <button
+                    type="button"
+                    className="home-secondary"
+                    disabled={busy === item.itemId}
+                    onClick={() =>
+                      void dismissOrRestore('restore', { id: item.itemId, title: item.title })
+                    }
+                  >
+                    Restore
+                  </button>
+                  {errors[item.itemId] && (
+                    <p className="needs-you-error" role="alert">
+                      {errors[item.itemId]}
+                    </p>
+                  )}
+                </li>
               ))}
             </ul>
           )}

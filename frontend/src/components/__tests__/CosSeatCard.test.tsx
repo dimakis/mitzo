@@ -24,6 +24,8 @@ const api = vi.hoisted(() => ({
   respond: [] as Reply[],
   resume: [] as Reply[],
   disk: [] as Reply[],
+  dismiss: [] as Reply[],
+  dismissed: [] as Reply[],
   calls: [] as { url: string; init?: RequestInit }[],
 }));
 function reply(queue: Reply[]) {
@@ -50,6 +52,8 @@ vi.mock('../../lib/api-fetch', () => ({
     if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
     if (url === '/api/session-timers') return reply([{ status: 200, body: [] }]);
     if (url === '/api/disk/floor') return reply(api.disk);
+    if (url === '/api/notifications/needs-you/dismissed') return reply(api.dismissed);
+    if (url.startsWith('/api/notifications/needs-you/')) return reply(api.dismiss);
     return Promise.reject(new Error(`unexpected ${url}`));
   },
 }));
@@ -315,6 +319,43 @@ describe('CosSeatCard Needs you', () => {
       'Allowed once: Approve Bash: npm test (Deploy 2 worker)',
     );
     expect(await screen.findByText('Nothing is waiting for you in any chat.')).toBeTruthy();
+  });
+
+  it('dismisses without answering, then restores from the Dismissed list', async () => {
+    api.seatNeeds = [seatView([seatItemFixture(now, { fingerprint: 'row' })])];
+    api.dismiss = [{ status: 200, body: { ok: true } }];
+    api.dismissed = [
+      {
+        status: 200,
+        body: {
+          items: [{ itemId: 'permission:p1', title: 'Approve Bash: npm test', dismissedAt: now }],
+        },
+      },
+    ];
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash: npm test/ }));
+    api.seatNeeds = [seatView([])];
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    });
+    const dismiss = api.calls.find((c) => c.url === '/api/notifications/needs-you/dismiss')!;
+    expect(JSON.parse(String(dismiss.init?.body))).toEqual({
+      itemId: 'permission:p1',
+      fingerprint: 'row',
+      title: 'Approve Bash: npm test',
+    });
+    expect(api.calls.some((c) => c.url.endsWith('/respond'))).toBe(false);
+    expect(screen.getByRole('status').textContent).toMatch(/^Dismissed: Approve Bash: npm test/);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show dismissed' }));
+    });
+    const list = screen.getByRole('list', { name: 'Dismissed' });
+    await act(async () => {
+      fireEvent.click(within(list).getByRole('button', { name: 'Restore' }));
+    });
+    const restore = api.calls.find((c) => c.url === '/api/notifications/needs-you/restore')!;
+    expect(JSON.parse(String(restore.init?.body))).toEqual({ itemId: 'permission:p1' });
+    expect(screen.getByRole('status').textContent).toBe('Restored: Approve Bash: npm test.');
   });
 
   it('keeps a refused decision visible with a reason and a diagnostic', async () => {

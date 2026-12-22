@@ -16,6 +16,7 @@ import {
   validNativeNotificationAction,
 } from './native-notification-action.js';
 import type { NotificationResponseReceipt } from './notification-response-receipts.js';
+import { ROW_FINGERPRINT } from './notification-store.js';
 import { createLogger } from './logger.js';
 const log = createLogger('notification-response');
 const responseBody = z
@@ -85,6 +86,57 @@ export function notificationRouter(center: NotificationCenter): Router {
     const archived = center.store.archiveResolved();
     center.changed();
     res.json({ ok: true, archived });
+  });
+  // Needs-you Dismiss: hides an item only. It never responds, resolves,
+  // archives or cancels delivery, so a pending request stays answerable in
+  // its chat. Every action is appended to needs_you_dismissal_log.
+  const dismissBody = z
+    .object({
+      itemId: z.string().min(1).max(400),
+      fingerprint: z.string().min(1).max(64),
+      title: z.string().min(1).max(500),
+    })
+    .strict();
+  const actor = (locals: Record<string, unknown>) => {
+    const session = locals.authSession as { id?: unknown } | undefined;
+    return typeof session?.id === 'string' ? `operator:${session.id.slice(0, 12)}` : 'operator';
+  };
+  router.get('/needs-you/dismissed', (_req, res) => {
+    res.json({ items: center.store.needsYouDismissals() });
+  });
+  router.post('/needs-you/dismiss', operatorAuthMiddleware, (req, res) => {
+    const parsed = dismissBody.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid dismissal' });
+    const { itemId, fingerprint } = parsed.data;
+    // A notification row must exist; a derived item hides only while its
+    // fingerprint matches, so a changed item shows again.
+    if (fingerprint === ROW_FINGERPRINT && !center.store.get(itemId))
+      return res.status(404).json({ error: 'Needs you item not found', code: 'not_found' });
+    const by = actor(res.locals);
+    center.store.dismissNeedsYou({ ...parsed.data, actor: by });
+    log.info('Needs you item dismissed', {
+      stage: 'needs_you_dismiss',
+      code: 'needs_you_dismissed',
+      itemId,
+      actor: by,
+    });
+    center.changed();
+    res.json({ ok: true });
+  });
+  router.post('/needs-you/restore', operatorAuthMiddleware, (req, res) => {
+    const parsed = dismissBody.pick({ itemId: true }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid restore' });
+    const by = actor(res.locals);
+    if (!center.store.restoreNeedsYou(parsed.data.itemId, by))
+      return res.status(404).json({ error: 'Not dismissed', code: 'not_dismissed' });
+    log.info('Needs you item restored', {
+      stage: 'needs_you_dismiss',
+      code: 'needs_you_restored',
+      itemId: parsed.data.itemId,
+      actor: by,
+    });
+    center.changed();
+    res.json({ ok: true });
   });
   router.post('/:id/archive', reconcileSources, operatorAuthMiddleware, (req, res) => {
     const id = req.params.id;

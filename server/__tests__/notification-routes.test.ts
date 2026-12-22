@@ -13,7 +13,7 @@ import { NotificationCenter } from '../notification-center.js';
 import { UnifiedInbox } from '../unified-inbox.js';
 import { notificationRouter } from '../notification-routes.js';
 import { INTERNAL_TOKEN } from '../internal-token.js';
-import { registerPending, removePending } from '../permissions.js';
+import { hasPending, registerPending, removePending } from '../permissions.js';
 import { interactiveRespondRequest } from '@mitzo/protocol';
 
 async function setup(path = ':memory:') {
@@ -40,6 +40,62 @@ async function setup(path = ':memory:') {
     },
   };
 }
+describe('Needs you Dismiss', () => {
+  it('hides a live approval without answering it; it stays answerable and restorable', async () => {
+    const s = await setup();
+    const resolver = vi.fn();
+    const permId = 'dismiss-live';
+    const id = `permission:${permId}`;
+    const request0 = { permId, toolName: 'Bash', toolInput: 'npm test', sessionId: 's1' };
+    registerPending(permId, 'Bash', resolver, { command: 'npm test' }, 'elevated', 's1', request0);
+    const auth = { Authorization: `Bearer ${s.token}` };
+    const needs = () => s.store.feed('needs').items.map((item) => item.id);
+    try {
+      expect(needs()).toEqual([id]);
+      const body = { itemId: id, fingerprint: 'row', title: 'Run tests?' };
+      expect(
+        (await request(s.app).post('/api/notifications/needs-you/dismiss').send(body)).status,
+      ).toBe(401);
+      const missing = { ...body, itemId: 'permission:nope' };
+      expect(
+        (await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(missing))
+          .status,
+      ).toBe(404);
+      const dismissed = await request(s.app)
+        .post('/api/notifications/needs-you/dismiss')
+        .set(auth)
+        .send(body);
+      expect(dismissed.status).toBe(200);
+      // Hidden from Needs you and the badge, but nothing was decided.
+      expect(needs()).toEqual([]);
+      expect(s.store.needsAttentionCount()).toBe(0);
+      expect(hasPending(permId)).toBe(true);
+      expect(resolver).not.toHaveBeenCalled();
+      expect(s.store.get(id)).toMatchObject({ resolvedAt: null, archivedAt: null });
+      const list = await request(s.app).get('/api/notifications/needs-you/dismissed').set(auth);
+      expect(list.body.items).toMatchObject([
+        { itemId: id, title: 'Run tests?', fingerprint: 'row' },
+      ]);
+      const restored = await request(s.app)
+        .post('/api/notifications/needs-you/restore')
+        .set(auth)
+        .send({ itemId: id });
+      expect(restored.status).toBe(200);
+      expect(needs()).toEqual([id]);
+      // Dismiss again: the request is still answered from its chat as usual.
+      await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(body);
+      const answer = await request(s.app)
+        .post(`/api/notifications/${id}/respond`)
+        .set(auth)
+        .send({ sessionId: 's1', decision: 'once' });
+      expect(answer.status).toBe(200);
+      expect(resolver).toHaveBeenCalledOnce();
+    } finally {
+      removePending(permId);
+      s.close();
+    }
+  });
+});
 describe('notification API', () => {
   it('rechecks a replaced live permission scope instead of trusting the stored banner', async () => {
     const s = await setup();

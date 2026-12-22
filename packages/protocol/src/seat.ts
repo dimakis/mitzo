@@ -686,6 +686,10 @@ export interface NeedsYouItem {
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
+  /** Dismiss identity: `row` for a notification row, else a digest of the
+   * derived item's content, so a dismissed item shows again when it changes.
+   * Absent for the disk item, which cannot be dismissed. */
+  fingerprint?: string;
   /** seat: a seat term chat; worker: a chat in the Workers ledger; unlinked: anything else. */
   relation: 'seat' | 'worker' | 'unlinked';
   chat: { id: string; title: string | null; href: string } | null;

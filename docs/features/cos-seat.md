@@ -412,6 +412,19 @@ Each `NeedsYouItem`:
 | `respond`                  | In-place answer when the existing authority model allows it, else null   |
 | `inboxHref`                | `/inbox?item=<file>` for Inbox-file items                                |
 
+**Dismiss** (operator only) hides one item from Needs you, the Inbox Needs view
+and the badge: `POST /api/notifications/needs-you/dismiss {itemId, fingerprint,
+title}`, reversed by `POST .../restore {itemId}`, with `GET .../dismissed`
+listing them ("Show dismissed" in Needs you). It answers, approves, resolves
+and archives nothing: a pending request stays answerable in its chat. Each item
+carries a `fingerprint`: `row` for a notification row, else a digest of the
+derived item's kind, title and detail, so a dismissed derived item (orphaned
+or merge-ready PRs, held worker, timers) shows again when it changes. The disk
+item has none and cannot be dismissed: it blocks every new chat and clears by
+itself. Every dismissal and restore is appended to `needs_you_dismissal_log`
+(item, action, fingerprint, actor, time) and logged (`needs_you_dismissed`,
+`needs_you_restored`).
+
 Items are ordered by soonest expiry, then oldest first. `scope=seat` keeps only
 `seat` and `worker` items. The default `all` is intentional: approvals sit in
 worker chats that may not be registered in `workers` yet.
