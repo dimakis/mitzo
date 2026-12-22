@@ -542,10 +542,10 @@ it('retires another live owner when a chat that already watches the PR pushes it
 });
 it('moves the owner Watch to the chat the seat reassigned the PR to, and tells the Merge queue', async () => {
   const published: string[] = [];
-  const moved: Array<[string, string]> = [];
+  const assigned: Array<[string | undefined, string]> = [];
   const f = await fixture(':memory:', {
     published: (view) => published.push(view.subscription.conversationId),
-    ownerMoved: (view, from) => moved.push([from, view.subscription.conversationId]),
+    ownerAssigned: (view, from) => assigned.push([from, view.subscription.conversationId]),
   });
   f.store.upsertSession({ sessionId: 'chat2' });
   f.store.upsertSession({ sessionId: 'chat3' });
@@ -555,14 +555,30 @@ it('moves the owner Watch to the chat the seat reassigned the PR to, and tells t
   f.read.mockClear();
   const result = f.controller.transferOwner({ ...pr, to: 'chat3' });
   expect(result).toMatchObject({ status: 'moved', subscriptionId: a.subscriptionId });
-  expect(moved).toEqual([['chat', 'chat3']]);
+  expect(assigned).toEqual([['chat', 'chat3']]);
   expect(f.read).not.toHaveBeenCalled();
   expect(f.controller.list(f.login, 'chat')).toEqual([]);
-  expect(describePrMonitor(f.controller.list(f.login, 'chat3')[0]!, Date.now()).watch.state).toBe(
-    'on',
-  );
-  // A repeat is a no-op; a further reassignment retires nothing it should not.
+  const status = (chat: string) =>
+    describePrMonitor(f.controller.list(f.login, chat)[0]!, Date.now()).watch.state;
+  expect(status('chat3')).toBe('on');
+  // A repeat moves nothing but still hands the Merge queue row to the owner.
   expect(f.controller.transferOwner({ ...pr, to: 'chat3' }).status).toBe('already_owner');
+  expect(assigned).toEqual([
+    ['chat', 'chat3'],
+    [undefined, 'chat3'],
+  ]);
+  // The former owner pushing again becomes the owner again: its moved
+  // registration's ID is taken, so it registers under the next one.
+  const again = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  expect(again.started).toBe(true);
+  expect(again.subscriptionId).not.toBe(a.subscriptionId);
+  expect(status('chat')).toBe('on');
+  expect(status('chat3')).toBe('superseded');
+  // And a later push from it reuses that row.
+  expect(await f.controller.autoRegister({ conversationId: 'chat', ...pr })).toEqual({
+    subscriptionId: again.subscriptionId,
+    started: false,
+  });
   await f.controller.close();
 });
 it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {

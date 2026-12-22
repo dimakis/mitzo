@@ -547,24 +547,37 @@ export function createSeatPrFeed(deps: {
       }
     },
     /**
-     * PR Watch moved a running Watch from `from` to its current chat because
-     * the seat reassigned the PR: the Merge queue row follows (one owner per
-     * PR still holds, since the former owner no longer watches), then the
-     * moved Watch's evidence applies. Failures are logged, never thrown.
+     * The seat reassigned the PR to this Watch's chat and PR Watch made it the
+     * owner Watch (moved there, or already there): the Merge queue row of
+     * the new owner's seat passes to it from whoever held it, keeping hand-set
+     * fields, then its evidence applies. `from`: the chat a moved Watch left,
+     * which no longer watches. Failures are logged, never thrown.
      */
-    ownerMoved(view: PrMonitorObservation, from: string): void {
+    ownerAssigned(view: PrMonitorObservation, from?: string): void {
+      const key = keyOf(view);
+      const to = view.subscription.conversationId;
       try {
-        const chats = watchers.get(keyOf(view));
-        chats?.delete(from);
-        handOverSuperseded(keyOf(view), from, view.subscription.conversationId);
+        if (from) watchers.get(key)?.delete(from);
+        const seatId = deps.seats.feedSeat(to);
+        if (seatId)
+          write(
+            seatId,
+            'PR Watch: the seat reassigned the PR; row handed to its new owner',
+            (rows) => {
+              const row = rows.get(key);
+              return row && row.data.ownerChatId !== to
+                ? [{ key, data: { ...row.data, ownerChatId: to } }]
+                : [];
+            },
+          );
         apply(view);
       } catch (error) {
-        log.error('Moved PR Watch could not update the Merge queue', {
+        log.error('Reassigned PR Watch could not update the Merge queue', {
           stage: 'seat_feed',
           code: error instanceof SeatError ? error.code : 'seat_feed_failed',
           subscriptionId: view.subscription.id,
-          conversationId: view.subscription.conversationId,
-          from,
+          conversationId: to,
+          ...(from ? { from } : {}),
           error: error instanceof Error ? error.message : String(error),
         });
       }

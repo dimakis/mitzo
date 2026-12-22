@@ -779,13 +779,14 @@ describe('one shared observation per pull request', () => {
 
   describe('the seat reassigns a PR (transferOwner)', () => {
     const execution = () => input().execution;
-    const transfer = (s: EventStore, to: string, now = 6000) =>
+    const transfer = (s: EventStore, to: string, now = 6000, covers = () => true) =>
       s.prMonitor.transferOwner({
         operatorId: 'ordinary:user',
         repository: 'Owner/Repo',
         pr: 7,
         to,
         execution,
+        covers,
         now,
       });
     const liveWatches = (s: EventStore) =>
@@ -831,7 +832,7 @@ describe('one shared observation per pull request', () => {
       expect(transfer(s, 'chat3')).toMatchObject({ status: 'already_owner', retired: [] });
     });
 
-    it('restarts the new owner’s retired Watch and retires the former owner in one step', () => {
+    it('replaces the new owner’s retired row with the moved Watch, keeping its pending wakes', () => {
       const s = twoWatches();
       // chat2 owned the PR, then chat pushed it: chat2 retired.
       s.prMonitor.retireSuperseded({
@@ -840,21 +841,58 @@ describe('one shared observation per pull request', () => {
         now: 2000,
         retire: () => true,
       });
+      publishAs(s, 'chat', id, 3000);
+      const pending = s.prMonitor.read('ordinary:user', 'chat', id).events;
+      expect(pending.some((e) => e.disposition === 'actionable')).toBe(true);
       expect(liveWatches(s)).toEqual(['chat']);
       const result = transfer(s, 'chat2');
       expect(result).toMatchObject({
-        status: 'restarted',
-        subscriptionId: second,
-        retired: [{ subscriptionId: id, conversationId: 'chat' }],
+        status: 'moved',
+        subscriptionId: id,
+        movedFrom: 'chat',
+        replaced: second,
+        retired: [],
       });
       expect(liveWatches(s)).toEqual(['chat2']);
-      const restarted = s.prMonitor.projection('ordinary:user', 'chat2', second);
-      expect(restarted.supersededBy).toBeNull();
-      expect(s.prMonitor.authority(second, 'pr-watch')?.issuer).toMatchObject({
-        realm: 'standing',
-        grantedBy: 'agent-publish',
-        authSessionId: 'login',
+      expect(s.prMonitor.subscriptionExists(second)).toBe(false);
+      // A pending red CI or Centaur finding still reaches the new owner.
+      expect(s.prMonitor.read('ordinary:user', 'chat2', id).events).toEqual(pending);
+    });
+
+    it('leaves everything as it is when the move would leave nobody watching', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // The Watch's connection does not serve the new owner's account.
+      expect(transfer(s, 'chat3', 6000, () => false)).toMatchObject({
+        status: 'skipped',
+        reason: 'connection_not_covered',
+        retired: [],
       });
+      // The operator stopped the PR's Watch in the new owner's chat.
+      s.prMonitor.create('three', { ...input(), id: third, conversationId: 'chat3' });
+      startWatch(s, 'chat3', third);
+      const stopped = s.prMonitor.read('ordinary:user', 'chat3', third).subscription;
+      s.prMonitor.mutateAuthority({
+        requestId: 'stop',
+        fingerprint: 'stop',
+        operatorId: 'ordinary:user',
+        conversationId: 'chat3',
+        subscriptionId: third,
+        expectedRevision: stopped.revision,
+        expectedAuthorityRevision: 1,
+        kind: 'pr-watch',
+        change: (prior) => ({ ...prior!, revision: 2, revokedAt: 5000 }),
+        assertCurrent: () => undefined,
+      });
+      expect(transfer(s, 'chat3')).toMatchObject({
+        status: 'skipped',
+        reason: 'stopped_in_new_owner_chat',
+      });
+      // A source paused outside a Stop (removal preparation) is not running.
+      s.prMonitor.stopConversation('chat', 'stopped');
+      s.prMonitor.stopConversation('chat2', 'stopped');
+      expect(transfer(s, 'chat4').status).toBe('no_owner_watch');
+      expect(liveWatches(s)).toEqual([]);
     });
 
     it('retires other owners when the new owner already watches, leaving operator Watches', () => {

@@ -2163,6 +2163,9 @@ export class SeatStore {
       )
       .digest('hex');
     const assigned: WorkerPrAssignment[] = [];
+    // Inside a caller's transaction the write is not committed when append
+    // returns, so it reports no reassignment (see `reassigns`).
+    const nested = this.db.inTransaction;
     const receipt = this.db
       .transaction((): AppendReceipt => {
         const seat = this.seat(input.seatId);
@@ -2427,12 +2430,17 @@ export class SeatStore {
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
-        // The seat's coordinators (term, operator, rotation) reassigning a PR:
-        // PRs newly listed on a Workers row. A worker listing its own PR is
-        // not a reassignment (its own push started the Watch).
+        // The seat term or the operator reassigning a PR: PRs newly listed on
+        // a Workers row. A worker listing its own PR is not a reassignment (its
+        // own push started the Watch). Host writes are not either: they run
+        // inside an outer transaction (no commit to notify after), and an idle
+        // worker's resume restores its own snapshot, which must not take back
+        // PRs handed over meanwhile.
         const reassigns =
           ledger === 'workers' &&
-          (role === 'term' || input.operator === true || input.system === ROTATION_AUTHOR);
+          !nested &&
+          !input.system &&
+          (role === 'term' || input.operator === true);
         for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
@@ -2502,9 +2510,9 @@ export class SeatStore {
 
   private workerPrListeners: Array<(assignment: WorkerPrAssignment) => void> = [];
   /**
-   * PRs the seat (term, operator or rotation) newly listed on a Workers row,
-   * in its prs, owns or landing: the chat now owns them. PR Watch moves the
-   * PR's owner Watch to it. Called after each committed append.
+   * PRs the seat term or the operator newly listed on a Workers row, in its
+   * prs, owns or landing: the chat now owns them. PR Watch moves the PR's
+   * owner Watch to it. Called after each committed top-level append.
    */
   onWorkerPrsAssigned(listener: (assignment: WorkerPrAssignment) => void): () => void {
     this.workerPrListeners.push(listener);

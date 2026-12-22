@@ -1,6 +1,5 @@
 import type Database from 'better-sqlite3';
-import { createHash, randomUUID } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 import { PrMonitorLeases, type PrMonitorClaim } from './pr-monitor-lease.js';
 import {
   PrMonitorSubscriptionSchema,
@@ -1312,37 +1311,48 @@ export class PrMonitorStore {
    * never a moment with no owner Watch or two.
    *
    * - `to` already has a live Watch: the other chats' owner Watches retire.
-   * - `to` has a stopped or retired row: its Watch starts again under the
-   *   former owner's standing issuer and scope (same operator), then the
-   *   former owners retire.
-   * - `to` has no row: the former owner's row moves to `to` with its wake
-   *   state (pending findings and delivery are not lost), the way seat term
-   *   rotation moves rows; auto-fix is revoked, never carried.
+   * - Otherwise the current owner's running Watch row moves to `to` with its
+   *   wake state (pending findings and queued delivery are not lost), the way
+   *   seat term rotation moves rows; auto-fix is revoked, never carried. A row
+   *   `to` kept only as a retired former owner (or a start that never
+   *   completed) is replaced by it.
    *
    * Only owner (agent-publish, standing) Watches move or retire; a Watch the
-   * operator granted in another chat is the operator's and stays. With no live
-   * owner Watch to follow (none yet, or the operator stopped it) nothing
-   * changes: the new owner's own push starts one.
+   * operator granted in another chat is the operator's and stays. Nothing
+   * changes, and nobody retires, when there is no running owner Watch to
+   * follow (the new owner's own push starts one), when the operator stopped
+   * the PR's Watch in `to` (their decision stands) or `to`'s row is finished,
+   * when the Watch's connection does not serve `to`'s account, or at the
+   * per-chat cap.
    */
   transferOwner(input: {
     operatorId: string;
     repository: string;
     pr: number;
     to: string;
-    /** Read lazily, only when a row moves or starts in `to`. */
+    /** Read lazily, only when a row moves to `to`. */
     execution: () => PrMonitorSubscription['execution'];
+    /** Whether the read-only connection serves `to`'s execution account. */
+    covers(connectionId: string, execution: PrMonitorSubscription['execution']): boolean;
     now: number;
   }): {
-    status: 'already_owner' | 'moved' | 'restarted' | 'not_watched' | 'no_owner_watch' | 'skipped';
+    status: 'already_owner' | 'moved' | 'not_watched' | 'no_owner_watch' | 'skipped';
     subscriptionId: string | null;
     retired: Array<{ subscriptionId: string; conversationId: string }>;
     /** moved: the chat the Watch left. */
     movedFrom?: string;
-    reason?: 'revocation_pending' | 'subscription_limit';
+    /** moved: the retired row of `to` that the moved Watch replaced. */
+    replaced?: string;
+    reason?:
+      | 'revocation_pending'
+      | 'subscription_limit'
+      | 'stopped_in_new_owner_chat'
+      | 'finished_in_new_owner_chat'
+      | 'connection_not_covered';
   } {
     const [owner, name] = input.repository.toLowerCase().split('/');
     return this.db.transaction(() => {
-      const views = (
+      const rows = (
         this.db
           .prepare(
             `SELECT data FROM pr_monitor_subscriptions WHERE operator_id=?
@@ -1351,24 +1361,32 @@ export class PrMonitorStore {
              AND json_extract(data,'$.subscription.github.pr')=? ORDER BY id`,
           )
           .all(input.operatorId, owner, name, input.pr) as { data: string }[]
-      )
-        .map((r) => {
-          const view = JSON.parse(r.data) as PrMonitorObservation;
-          view.compactedEvents ??= 0;
-          return view;
-        })
-        .filter(
-          (v) => v.subscription.lifecycle !== 'removed' && v.subscription.lifecycle !== 'merged',
-        );
+      ).map((r) => {
+        const view = JSON.parse(r.data) as PrMonitorObservation;
+        view.compactedEvents ??= 0;
+        return view;
+      });
+      const terminal = (v: PrMonitorObservation) =>
+        v.subscription.lifecycle === 'removed' || v.subscription.lifecycle === 'merged';
+      const views = rows.filter((v) => !terminal(v));
       const none = { subscriptionId: null, retired: [] };
       if (!views.length) return { status: 'not_watched' as const, ...none };
+      const skipped = (
+        reason: NonNullable<ReturnType<PrMonitorStore['transferOwner']>['reason']>,
+      ) => ({ status: 'skipped' as const, reason, ...none });
+      // The unique key holds one row per chat and PR, terminal rows included.
+      const finished = rows.find((v) => v.subscription.conversationId === input.to && terminal(v));
+      if (finished) return skipped('finished_in_new_owner_chat');
       const grantedAt = (authority: PrMonitorAuthority) =>
         authority.issuer.realm === 'standing' ? authority.issuer.grantedAt : 0;
       const ownerWatch = (authority: PrMonitorAuthority | null) =>
         authority?.issuer.realm === 'standing' && authority.issuer.grantedBy === 'agent-publish';
+      // Running: the Watch authority is current and the row is observing (not
+      // paused by a Stop in progress, removal preparation or retention).
       const live = (v: PrMonitorObservation) => {
         const watch = this.authority(v.subscription.id, 'pr-watch');
         return watch &&
+          (v.subscription.lifecycle === 'watching' || v.subscription.lifecycle === 'closed') &&
           watch.revokedAt === null &&
           v.subscription.watch?.id === watch.id &&
           v.subscription.watch.revision === watch.revision &&
@@ -1396,43 +1414,19 @@ export class PrMonitorStore {
         })
         .sort((a, b) => grantedAt(b.watch) - grantedAt(a.watch));
       if (!owners.length) return { status: 'no_owner_watch' as const, ...none };
-      const { view: source, watch: sourceWatch } = owners[0]!;
+      const { view: source } = owners[0]!;
       if (target) {
-        const t = target.subscription;
-        if (this.pendingWatchRevocation(t.id))
-          return { status: 'skipped' as const, reason: 'revocation_pending' as const, ...none };
-        // Pin the row to the connection the live Watch reads through.
-        if (!isDeepStrictEqual(t.github, source.subscription.github)) {
-          t.github = structuredClone(source.subscription.github);
-          t.revision++;
-          PrMonitorSubscriptionSchema.parse(t);
-          this.save(target);
-        }
-        const previous = this.authority(t.id, 'pr-watch');
-        const requestId = `pr-owner-transfer:${t.id}:${previous?.revision ?? 0}`;
-        this.mutateAuthority({
-          requestId,
-          fingerprint: prMonitorDigest([requestId, sourceWatch]),
-          operatorId: input.operatorId,
-          conversationId: input.to,
-          subscriptionId: t.id,
-          expectedRevision: t.revision,
-          expectedAuthorityRevision: previous?.revision ?? 0,
-          kind: 'pr-watch',
-          change: (prior) => ({
-            ...sourceWatch,
-            id: prior?.id ?? randomUUID(),
-            revision: (prior?.revision ?? 0) + 1,
-            subscriptionId: t.id,
-            conversationId: input.to,
-            issuer: { ...sourceWatch.issuer, grantedAt: input.now } as PrMonitorAuthority['issuer'],
-            revokedAt: null,
-          }),
-          assertCurrent: () => undefined,
-        });
-        const kept = this.raw(input.operatorId, input.to, t.id).subscription;
-        return { status: 'restarted' as const, subscriptionId: t.id, retired: retireOthers(kept) };
+        if (this.pendingWatchRevocation(target.subscription.id))
+          return skipped('revocation_pending');
+        // A Watch the operator stopped in `to` (no supersededBy) stays stopped;
+        // a retired former owner's row, or a start that never completed, is
+        // replaced by the moved Watch.
+        if (!target.supersededBy && target.subscription.watch !== null)
+          return skipped('stopped_in_new_owner_chat');
       }
+      const execution = input.execution();
+      if (!input.covers(source.subscription.github.connectionId, execution))
+        return skipped('connection_not_covered');
       const renewable = (
         this.db
           .prepare(
@@ -1441,18 +1435,39 @@ export class PrMonitorStore {
           )
           .get(input.operatorId, input.to) as { n: number }
       ).n;
-      if (renewable >= PR_MONITOR_CONVERSATION_CAP)
-        return { status: 'skipped' as const, reason: 'subscription_limit' as const, ...none };
+      // The replaced row counts toward the cap now and not after the move.
+      if (renewable - (target ? 1 : 0) >= PR_MONITOR_CONVERSATION_CAP)
+        return skipped('subscription_limit');
+      if (target) this.deleteRow(target.subscription.id);
       const movedFrom = source.subscription.conversationId;
-      this.moveRow(source, input.to, input.execution(), input.now);
+      this.moveRow(source, input.to, execution, input.now);
       const moved = this.raw(input.operatorId, input.to, source.subscription.id).subscription;
       return {
         status: 'moved' as const,
         subscriptionId: moved.id,
         movedFrom,
+        ...(target ? { replaced: target.subscription.id } : {}),
         retired: retireOthers(moved),
       };
     })();
+  }
+  /**
+   * Drop a retired former owner's row (transferOwner replaces it). Its
+   * authority audit stays; its registration request record stays, so the
+   * controller derives a fresh row ID if that chat registers the PR again.
+   */
+  private deleteRow(id: string) {
+    this.db.prepare('DELETE FROM pr_monitor_authorities WHERE subscription_id=?').run(id);
+    this.db.prepare('DELETE FROM pr_monitor_subscriptions WHERE id=?').run(id);
+    this.leases.invalidate(id);
+  }
+  /** Whether a subscription row with this ID exists in any chat. */
+  subscriptionExists(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM pr_monitor_subscriptions WHERE id=?').get(id);
+  }
+  /** Whether a request with this exact ID was recorded. */
+  hasRequest(requestId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM pr_monitor_requests WHERE id=?').get(requestId);
   }
   /** Rebind one row to another chat (moveConversation and transferOwner). */
   private moveRow(

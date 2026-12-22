@@ -78,8 +78,9 @@ type Options = {
   centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
   /** Each published observation (seat merge-queue feed). */
   published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
-  /** A running Watch moved from `from` to its current chat (seat reassignment). */
-  ownerMoved?(view: PrMonitorObservation, from: string): void;
+  /** The seat reassigned the PR to this Watch's chat, now its owner Watch;
+   * `from`: the chat a moved Watch left. */
+  ownerAssigned?(view: PrMonitorObservation, from?: string): void;
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -410,22 +411,29 @@ export function createPrMonitorController(options: Options) {
       pr: input.pr,
       to: input.to,
       execution: () => structuredClone(options.execution(input.to)),
+      // The moved Watch keeps reading through its connection: it must serve
+      // the new owner's account, or its first read would fail with nobody left
+      // watching.
+      covers: (connectionId, execution) => {
+        const coverage = repositoryCoverage(input.repository, execution.binding.account.accountId);
+        return coverage.state === 'covered' && coverage.connectionId === connectionId;
+      },
       now: Date.now(),
     });
-    // Retired former owners first (their rows hand over to `to`), then the
-    // new owner's Watch: a moved one hands its former chat's rows over too.
+    // Retired former owners first, then the new owner's Watch: its Merge queue
+    // row passes to it whoever held it (a former owner whose Watch the
+    // operator granted keeps watching, but no longer owns the row).
     const changed = [
-      ...result.retired,
-      ...(result.subscriptionId && result.status !== 'already_owner'
-        ? [{ conversationId: input.to, subscriptionId: result.subscriptionId }]
+      ...result.retired.map((r) => ({ ...r, owner: false })),
+      ...(result.subscriptionId
+        ? [{ conversationId: input.to, subscriptionId: result.subscriptionId, owner: true }]
         : []),
     ];
     for (const c of changed) {
       const view = store.find('ordinary:user', c.conversationId, c.subscriptionId);
       if (!view) continue;
       try {
-        if (result.movedFrom && c.subscriptionId === result.subscriptionId && options.ownerMoved)
-          options.ownerMoved(view, result.movedFrom);
+        if (c.owner && options.ownerAssigned) options.ownerAssigned(view, result.movedFrom);
         else options.published?.(view);
       } catch (error) {
         log.error('Transferred PR Watch could not be forwarded', {
@@ -586,10 +594,30 @@ export function createPrMonitorController(options: Options) {
         execution.binding.account.accountId,
       ),
     );
-    const hex = digest(['pr-registration-v1', conversationId, input.requestId]);
-    const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const store = options.eventStore.prMonitor;
+    const derive = (generation: number) => {
+      const hex = digest([
+        'pr-registration-v1',
+        conversationId,
+        input.requestId,
+        ...(generation ? [generation] : []),
+      ]);
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    };
+    // A row this registration created can have moved to another chat (the
+    // seat reassigned the PR) or been replaced there: its ID and request
+    // record stay taken, so the chat registering again takes the next one.
+    let id = derive(0);
+    for (
+      let generation = 1;
+      generation < 16 &&
+      !store.find('ordinary:user', conversationId, id) &&
+      (store.subscriptionExists(id) || store.hasRequest(`pr-register:${id}`));
+      generation++
+    )
+      id = derive(generation);
     // Exact lookup: a bounded list can omit an existing row and repeat reads.
-    const existing = options.eventStore.prMonitor.find('ordinary:user', conversationId, id);
+    const existing = store.find('ordinary:user', conversationId, id);
     if (existing) {
       const s = existing.subscription;
       if (

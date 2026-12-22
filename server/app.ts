@@ -4284,7 +4284,7 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
-  ownerMoved: (view, from) => seatPrFeedRef.current?.ownerMoved(view, from),
+  ownerAssigned: (view, from) => seatPrFeedRef.current?.ownerAssigned(view, from),
   // One approval card per pushed repository the read-only connection omits;
   // approval uses the audited additive Connections scope operation.
   extendConnection: async (input) => {

@@ -200,7 +200,7 @@ export function createApplicationPrMonitor(options: {
   /** Each published observation (seat merge-queue feed). */
   published?: ControllerOptions['published'];
   /** A Watch moved to a new owner chat (seat merge-queue feed). */
-  ownerMoved?: ControllerOptions['ownerMoved'];
+  ownerAssigned?: ControllerOptions['ownerAssigned'];
   /** Delivery receipts from the ordinary prompt queue, when it is running. */
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */

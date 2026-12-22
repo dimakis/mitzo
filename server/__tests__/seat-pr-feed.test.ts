@@ -669,7 +669,7 @@ describe('PR Watch feed', () => {
     feed.observed(observation('w2', 1, { ci: 'pending' }));
     expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('w1');
     // The seat reassigned the PR: PR Watch moved w1's Watch to w2.
-    feed.ownerMoved(observation('w2', 1, { ci: 'pending' }), 'w1');
+    feed.ownerAssigned(observation('w2', 1, { ci: 'pending' }), 'w1');
     expect(queue('mitzo').entries[0]!.data).toMatchObject({
       ownerChatId: 'w2',
       authorChatId: 'w1',
