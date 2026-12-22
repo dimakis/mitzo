@@ -1,8 +1,9 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { AccountProfiles } from '../account-profiles.js';
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
   ...(await original<object>()),
   query: vi.fn(),
@@ -19,6 +20,12 @@ vi.mock('../auto-rename.js', async (original) => ({
   ...(await original<object>()),
   shouldAutoRename: () => false,
 }));
+// Warm the chat module graph once so the first test is not charged for the
+// cold transform; resetModules keeps each test's own fresh module instance.
+beforeAll(async () => {
+  await import('../chat.js');
+  vi.resetModules();
+}, 30_000);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -194,6 +201,167 @@ it('keeps reply anchors in provider input while the legacy transcript echoes onl
         .filter((event) => event.type === 'user_message')
         .at(-1)?.payload.text,
     ).toBe('New reply');
+  } finally {
+    chat.registry.dispose();
+    chat.eventStore.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('refuses image attachments for a model without image input with the stable code and never starts a query', async () => {
+  vi.resetModules();
+  const root = await mkdtemp(join(tmpdir(), 'mitzo-send-modality-'));
+  vi.stubEnv('REPO_PATH', root);
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ boot: { tokens: 1, fullMarkdown: 'boot' } })),
+      ),
+  );
+  const chat = await import('../chat.js');
+  // resetModules re-instantiates the SDK mock inside chat.js, so assert on
+  // that exact instance, not the top-level import.
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const sessionId = 'c8c04b0a-6f6d-4a0f-8d0c-1a2b3c4d5e6f';
+  const events: Record<string, unknown>[] = [];
+  vi.mocked(sdk.query).mockClear();
+  const profiles = new AccountProfiles([
+    {
+      id: 'work-vertex',
+      label: 'Work Vertex',
+      provider: 'anthropic-vertex',
+      projectId: 'work-project',
+      region: 'us-east5',
+      credentialRef: '/credentials/work-adc.json',
+      models: [
+        {
+          id: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+          label: 'Muse Spark',
+        },
+      ],
+    },
+  ]);
+  try {
+    await chat.startChat(
+      { send: (event) => events.push(event), isOpen: () => true },
+      'modality-driver',
+      'hello',
+      {
+        cwd: root,
+        isolation: false,
+        initialSessionId: sessionId,
+        accountId: 'work-vertex',
+        model: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+        accountProfiles: profiles,
+        images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+        clientMsgId: 'bricking-prompt',
+      },
+    );
+    expect(sdk.query).not.toHaveBeenCalled();
+    const failure = events.find((event) => (event as { type?: string }).type === 'error') as
+      { error?: string; providerFailure?: { code: string; category: string } } | undefined;
+    expect(failure?.error).toMatch(/can't read images/i);
+    expect(failure?.providerFailure).toMatchObject({
+      category: 'input_modality',
+      code: 'model_input_modality_unsupported',
+    });
+    expect(JSON.stringify(events)).not.toContain('aGVsbG8=');
+    expect(chat.registry.findBySessionId(sessionId)).toBeNull();
+  } finally {
+    chat.registry.dispose();
+    chat.eventStore.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('admits image attachments for an image-capable model on the same account and sends them to the query', async () => {
+  vi.resetModules();
+  const root = await mkdtemp(join(tmpdir(), 'mitzo-send-modality-admit-'));
+  vi.stubEnv('REPO_PATH', root);
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ boot: { tokens: 1, fullMarkdown: 'boot' } })),
+      ),
+  );
+  const chat = await import('../chat.js');
+  // resetModules re-instantiates the SDK mock inside chat.js; configure and
+  // assert on that exact instance.
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  const sessionId = 'd1e2f3a4-5b6c-4d7e-8f90-1a2b3c4d5e6f';
+  const events: Record<string, unknown>[] = [];
+  vi.mocked(sdk.query).mockClear();
+  const profiles = new AccountProfiles([
+    {
+      id: 'work-vertex',
+      label: 'Work Vertex',
+      provider: 'anthropic-vertex',
+      projectId: 'work-project',
+      region: 'us-east5',
+      credentialRef: '/credentials/work-adc.json',
+      models: [
+        {
+          id: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+          label: 'Muse Spark',
+        },
+        {
+          id: 'claude-sonnet-4-5',
+          label: 'Sonnet',
+        },
+      ],
+    },
+  ]);
+  vi.mocked(sdk.query).mockImplementation(
+    () =>
+      (async function* () {
+        yield {
+          type: 'assistant',
+          session_id: sessionId,
+          message: {
+            id: 'answer',
+            content: [{ type: 'text', text: 'response to first prompt' }],
+            usage: {},
+          },
+        };
+        yield {
+          type: 'result',
+          session_id: sessionId,
+          subtype: 'success',
+          usage: {},
+          total_cost_usd: 0,
+          num_turns: 1,
+        };
+      })() as ReturnType<typeof query>,
+  );
+  try {
+    await chat.startChat(
+      { send: (event) => events.push(event), isOpen: () => true },
+      'modality-admit-driver',
+      'hello',
+      {
+        cwd: root,
+        isolation: false,
+        initialSessionId: sessionId,
+        accountId: 'work-vertex',
+        model: 'claude-sonnet-4-5',
+        accountProfiles: profiles,
+        images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+        clientMsgId: 'image-prompt',
+      },
+    );
+    expect(sdk.query).toHaveBeenCalledOnce();
+    // The attachment was admitted and delivered (echoed into the session)
+    // rather than refused: the same account's image-capable model receives it.
+    expect(JSON.stringify(events)).toContain('aGVsbG8=');
+    expect(JSON.stringify(events)).not.toContain('model_input_modality_unsupported');
+    expect(JSON.stringify(events)).not.toMatch(/can't read images/i);
+    expect(chat.eventStore.hasUserMessage(sessionId, 'image-prompt')).toBe(true);
   } finally {
     chat.registry.dispose();
     chat.eventStore.close();

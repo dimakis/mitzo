@@ -253,12 +253,13 @@ it('keeps configured model order and supported thinking defaults when native met
   ]);
   await profiles.refresh(true);
   expect(profiles.catalog()[0].models).toEqual([
-    { id: 'haiku', label: 'Claude Haiku' },
+    { id: 'haiku', label: 'Claude Haiku', inputImages: true },
     {
       id: 'opus',
       label: 'Claude Opus',
       reasoningEfforts: ['low', 'high', 'max'],
       defaultReasoningEffort: 'high',
+      inputImages: true,
     },
   ]);
 });

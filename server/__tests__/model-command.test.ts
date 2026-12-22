@@ -10,7 +10,7 @@ it('refreshes the account catalogs on command and reports discovery failure', as
       label: 'Personal',
       provider: 'openai-codex',
       billing: 'chatgpt-subscription',
-      models: [{ id: 'gpt', label: 'GPT' }],
+      models: [{ id: 'gpt', label: 'GPT', inputImages: true }],
       modelDiscovery: { stale: true, updatedAt: undefined },
       capabilities: { streaming: true, tools: true, images: true },
     },

@@ -9,6 +9,7 @@ import {
   CHAT_MAX_IMAGE_BYTES,
   chatAttachmentBytes,
   base64DecodedBytes,
+  MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
 } from '@mitzo/protocol';
 import { ChatStatusMessage, type ChatStatusAction } from './ChatStatusMessage';
 import { DiskFloorNotice } from './DiskFloorNotice';
@@ -94,6 +95,8 @@ interface Props {
   recipientRecovery?: boolean;
   /** A retained delivery route may support text and voice but no attachments. */
   textOnly?: boolean;
+  /** False when the selected model has no image input; attachments are blocked. */
+  imageInput?: boolean;
   settings?: ReactNode;
   sendLabel?: string;
   interruptLabel?: string;
@@ -259,6 +262,7 @@ function ChatInputContent({
   onClearReply,
   responders,
   textOnly = false,
+  imageInput,
   settings,
   sendLabel = 'Send message',
   interruptLabel = 'Interrupt and send now',
@@ -311,6 +315,8 @@ function ChatInputContent({
     composerCapabilities?.commands ??
     (boundedFirstCommand || guardedConversation ? 'unavailable' : 'legacy');
   const commandsDisabled = commandMode === 'unavailable' || textOnly;
+  /** A text-only model blocks attachments exactly like a text-only route. */
+  const attachmentsBlocked = textOnly || imageInput === false;
   const draftStorageKey = savedChatDraft
     ? chatDraftStorageKey(savedChatDraft.id)
     : suppliedDraftStorageKey;
@@ -537,6 +543,9 @@ function ChatInputContent({
       : undefined) ??
     (retainedPayloadUnsupported
       ? 'This shared route supports text and reviewed prompt context. Remove retained attachments, ordinary context and reply quotes before sending.'
+      : undefined) ??
+    (imageInput === false && images.length
+      ? `${MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE} Remove the attached images to send text.`
       : undefined) ??
     ((boundedFirstCommand || guardedConversation) && activeContextBlocks.length
       ? boundedFirstCommand
@@ -1188,7 +1197,7 @@ function ChatInputContent({
   }
 
   async function importFiles(files: File[]) {
-    if (textOnly || importPending.current?.scope === composerScope) return;
+    if (attachmentsBlocked || importPending.current?.scope === composerScope) return;
     const operation = { scope: composerScope };
     importPending.current = operation;
     setAttachmentImport({ scope: composerScope, busy: true });
@@ -1250,7 +1259,7 @@ function ChatInputContent({
   }
 
   async function handlePaste(e: React.ClipboardEvent) {
-    if (textOnly) return;
+    if (attachmentsBlocked) return;
     const remaining = MAX_IMAGE_ATTACHMENTS - displayedImages.length;
     if (remaining <= 0) return;
     const files = extractImageFiles(e.clipboardData.items, remaining);
@@ -1812,7 +1821,10 @@ function ChatInputContent({
               commandsDisabled={commandsDisabled}
               onAttach={() => fileInputRef.current?.click()}
               attachmentDisabled={
-                textOnly || importing || displayedImages.length >= MAX_IMAGE_ATTACHMENTS
+                attachmentsBlocked || importing || displayedImages.length >= MAX_IMAGE_ATTACHMENTS
+              }
+              attachmentDisabledReason={
+                imageInput === false ? MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE : undefined
               }
               onDismiss={() => textareaRef.current?.focus()}
               isolation={isolation}

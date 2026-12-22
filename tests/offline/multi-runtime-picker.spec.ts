@@ -671,6 +671,10 @@ for (const appearance of ['light', 'dark'] as const) {
       id: 'supported-next',
       label: 'Supported next',
       reasoningEfforts: ['low', 'high'],
+      // The draft keeps an image, and this spec exercises checkout identity
+      // with an image-capable model switch, so publish the capability the way
+      // a real catalog entry does.
+      inputImages: true,
     });
     const workspaceId = '00000000-0000-4000-8000-000000000100';
     const draftId = `prepared-model-${appearance}`;
