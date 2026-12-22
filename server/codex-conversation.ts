@@ -1,5 +1,10 @@
 import { qualifyToolResult } from './tool-failure-reporting.js';
-import { ToolFailureSchema, toolFailure, type ToolFailure } from '@mitzo/protocol';
+import {
+  MODEL_IMAGE_PLACEHOLDER,
+  ToolFailureSchema,
+  toolFailure,
+  type ToolFailure,
+} from '@mitzo/protocol';
 import {
   assertToolGuardCurrent,
   runGuardedTool,
@@ -71,6 +76,7 @@ import {
 } from './turn-usage-telemetry.js';
 import { CodexUserInput } from './codex-user-input.js';
 import type { AccountBinding, MitzoMode } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import type { ToolDefinition } from '@mitzo/harness';
 import {
   CodexHostToolRequestError,
@@ -3376,6 +3382,8 @@ export class CodexConversation {
           savedSourceContext,
           prompt: preparedPrompt,
           images: command.images,
+          // Consulted only for a command that carries images.
+          modelImages: !command.images?.length || modelAcceptsImagesForBinding(this.binding, model),
           sandboxPolicy: this.opts.turnSandboxPolicy,
           nativeExecution: active.nativeExecution,
           reasoningEffort: command.reasoningEffort,
@@ -5417,12 +5425,16 @@ export class CodexConversation {
               throw Error('Reply context unavailable');
             })()
           : input.text);
+      // The catalog is consulted only when the steer actually carries images.
+      const steerOmitImages =
+        !!input.images?.length &&
+        !modelAcceptsImagesForBinding(this.binding, active.command.model ?? this.binding!.model);
       const params = {
         threadId: target.threadId,
         expectedTurnId: target.turnId,
         input: [
-          { type: 'text', text },
-          ...(input.images ?? []).map((image) => ({
+          { type: 'text', text: text + (steerOmitImages ? `\n\n${MODEL_IMAGE_PLACEHOLDER}` : '') },
+          ...((steerOmitImages ? [] : input.images) ?? []).map((image) => ({
             type: 'image',
             url: `data:${image.mediaType};base64,${image.data}`,
           })),

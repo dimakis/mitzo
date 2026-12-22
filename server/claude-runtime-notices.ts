@@ -4,6 +4,7 @@ import {
   accountLimitFailure,
   CLAUDE_BILLING_CODE,
   classifyProviderFailure,
+  modelInputModalityFailure,
   sanitizedResetsAt,
   sanitizedUsageLimitType,
   usageExhaustedFailure,
@@ -189,6 +190,11 @@ export class ClaudeProviderSignals {
     correlationId: string;
     accountLabel?: string;
     now?: number;
+    /** Whether image blocks are part of the conversation history this turn
+     * re-sends; set by the query loop from its own delivery evidence. */
+    imageInTurn?: boolean;
+    /** Whether the model serving this turn accepts image input. */
+    modelTextOnly?: boolean;
   }): ProviderFailure | undefined {
     const now = context.now ?? Date.now();
     const limit = this.#rateLimit;
@@ -241,6 +247,19 @@ export class ClaudeProviderSignals {
         { code: 'authentication_error' },
         { correlationId: context.correlationId },
       );
+    // A provider rejection of multimodal input while images are in the history
+    // a text-only model re-receives is the modality failure, not an
+    // unclassified error: the provider rejects the request on every turn until
+    // the history is repaired. Only an explicit invalid_request classification
+    // or a reviewed 400/422 status qualifies, so an unrelated failure that
+    // merely coincides with an image in history keeps its own diagnosis.
+    // Definitive reviewed causes above keep their classification.
+    if (
+      context.imageInTurn &&
+      context.modelTextOnly &&
+      (error === 'invalid_request' || this.#retryStatus === 400 || this.#retryStatus === 422)
+    )
+      return modelInputModalityFailure(context.correlationId);
     return undefined;
   }
 

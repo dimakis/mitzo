@@ -5011,6 +5011,12 @@ async function sendInitialCodexTurn(options: Options, runtime: CodexConversation
   const dispatchCount = runtime.getTurnDispatchCount();
   try {
     options.session.abortController.signal.throwIfAborted();
+    // The command is admitted exactly as frozen: owned admission verifies the
+    // prompt and images against the admitted payload, so rewriting them here
+    // refuses the turn. The forward-only modality guard lives at the request
+    // boundary instead (codexTurnStartParams with modelImages): image blocks a
+    // text-only model cannot read never reach the Codex rollout, and the
+    // omission is recorded in the outgoing prompt text.
     const input = {
       id: options.messageId,
       prompt: options.prompt,

@@ -42,6 +42,7 @@ import {
 } from '../lib/chat-runtime-route';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
 import { chatComposerCapabilities } from '../lib/chat-composer-capabilities';
+import { modelAcceptsImageAttachments } from '../lib/model-image-input';
 import { isChatExecutionLocked } from '../lib/chat-runtime-selection';
 import { AgentSettingsFields } from '../components/AgentSettingsPicker';
 import { ChatExecutionPicker } from '../components/ChatExecutionPicker';
@@ -1451,6 +1452,16 @@ function ChatViewContent() {
       .find((account) => account.id === localRuntime.intent.account?.accountId)
       ?.models.find((model) => model.id === localRuntime.intent.account?.model)?.label ??
     localRuntime.intent.account?.model;
+  const runtimeModelAccount = runtimeModelAccounts(
+    localRuntime.intent,
+    localRuntime.inventory,
+  ).find((account) => account.id === localRuntime.intent.account?.accountId);
+  const modelImageInput = modelAcceptsImageAttachments({
+    provider:
+      localRuntime.intent.accountReference?.provider ?? runtimeModelAccount?.account.provider,
+    modelId: localRuntime.intent.account?.model,
+    models: runtimeModelAccount?.models,
+  });
   const agentHarness = localRuntime.bound
     ? localRuntime.binding?.harness.implementation
     : selectedRuntimeRoute(localRuntime.intent, localRuntime.inventory)?.harness;
@@ -2162,6 +2173,7 @@ function ChatViewContent() {
                       draftId: newChatDraft.draft.id,
                       blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
                     })}
+                    imageInput={modelImageInput}
                     steeringTargetCommandId={steerTarget}
                     replyTarget={
                       replySelection?.session === activeSessionId

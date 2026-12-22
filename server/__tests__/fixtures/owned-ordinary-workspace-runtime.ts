@@ -130,7 +130,18 @@ export async function ownedOrdinaryRuntimeFixture(
           ? { provider: 'keychain', service: 'offline-test', account: 'ordinary-work' }
           : loginRoot,
         ...(!options.api ? { email: 'fixture@example.test', planType: 'plus' } : {}),
-        models: [{ id: 'fixture-model', label: 'Offline model', reasoningEfforts: ['low'] }],
+        models: [
+          {
+            id: 'fixture-model',
+            label: 'Offline model',
+            reasoningEfforts: ['low'],
+            // The synthetic offline model is not in the shared allowlist, so
+            // without a declared modality it resolves conservatively to
+            // text-only and the composer blocks the image attachment flows
+            // these journeys exercise end to end.
+            inputModalities: ['text', 'image'],
+          },
+        ],
       },
     ]),
     { mode: 0o600 },

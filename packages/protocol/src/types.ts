@@ -29,6 +29,9 @@ export type ProviderFailureCategory =
   | 'policy'
   | 'context'
   | 'authentication'
+  /** The selected model cannot accept part of the request's input content
+   * (e.g. images for a text-only model). */
+  | 'input_modality'
   | 'unknown';
 
 /** Reviewed provider limit windows. Unknown native values are never persisted. */

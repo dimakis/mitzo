@@ -64,7 +64,10 @@ it('projects operator-qualified Responses configuration independently of target 
   });
   expect(JSON.stringify(profiles.harnessConnection(binding))).not.toContain('synthetic-connection');
   await profiles.refresh(true);
-  expect(profiles.catalog()[0].models).toEqual(api.models);
+  // The catalog projection derives the per-model image flag (unknown id: text-only).
+  expect(profiles.catalog()[0].models).toEqual(
+    api.models.map((model) => ({ ...model, inputImages: false })),
+  );
   expect(resolve).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
   expect(profiles.ordinaryLocalCodexInventory()[0].account.profileRevision).toBe(
