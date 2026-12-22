@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
 import type { ToolDefinition } from '@mitzo/harness';
 import type { WebSearchAccess } from './web-search-policy.js';
 import { codexResearchInstructions } from './research-instructions.js';
@@ -122,11 +123,18 @@ export function codexTurnStartParams(input: {
   attemptContext?: string | null;
   savedSourceContext?: string;
   images?: readonly { mediaType: string; data: string }[];
+  /** Whether the account catalog/allowlist resolved the selected model as
+   * image-capable; false drops the image items and notes the omission. */
+  modelImages: boolean;
   reasoningEffort?: string | null;
   sandboxPolicy?: Record<string, unknown>;
   additionalContext: CodexAdditionalContext;
   nativeExecution?: CodexNativeExecutionPolicy;
 }) {
+  // Forward-only modality guard: the Codex server owns its rollout history and
+  // Mitzo cannot rewrite it, so each outgoing request drops image blocks the
+  // selected model cannot read and records the omission in text instead.
+  const omitImages = !!input.images?.length && !input.modelImages;
   // This is the already admitted per-command policy, freshly selected by the
   // conversation owner. Projection performs no store/credential/helper reads.
   const additionalContext: CodexAdditionalContext = {
@@ -149,8 +157,11 @@ export function codexTurnStartParams(input: {
       : [
           ...(input.attemptContext ? [{ type: 'text', text: input.attemptContext }] : []),
           ...(input.savedSourceContext ? [{ type: 'text', text: input.savedSourceContext }] : []),
-          { type: 'text', text: input.prompt },
-          ...(input.images ?? []).map((image) => ({
+          {
+            type: 'text',
+            text: input.prompt + (omitImages ? `\n\n${MODEL_IMAGE_PLACEHOLDER}` : ''),
+          },
+          ...((omitImages ? [] : input.images) ?? []).map((image) => ({
             type: 'image',
             url: `data:${image.mediaType};base64,${image.data}`,
           })),

@@ -8,6 +8,7 @@ import { isPrivateCodexPath } from '../codex-private-path.js';
 import { sdkLaunchChild, sdkLaunchPayload } from './fixtures/sdk-launch-child.js';
 
 const mocked = vi.hoisted(() => ({ spawn: vi.fn() }));
+vi.mock('../temporary-tree-removal.js', () => import('./fixtures/in-process-tree-removal.js'));
 vi.mock('node:child_process', async (original) => ({
   ...(await original<object>()),
   spawn: mocked.spawn,

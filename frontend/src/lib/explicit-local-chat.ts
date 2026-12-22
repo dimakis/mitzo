@@ -38,6 +38,11 @@ const model = z.strictObject({
   label: z.string().min(1).max(256),
   reasoningEfforts: z.array(z.string().min(1).max(64)).max(16).optional(),
   defaultReasoningEffort: z.string().min(1).max(64).optional(),
+  inputImages: z.boolean().optional(),
+  inputModalities: z
+    .array(z.enum(['text', 'image']))
+    .max(2)
+    .optional(),
 });
 const modelDiscoveryFailure = z.strictObject({
   code: z.literal('claude_sign_in_unavailable'),

@@ -1,4 +1,5 @@
 import { afterAll, expect, it, vi } from 'vitest';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
 import { recordApplicationMessagingRuntime } from './fixtures/symposium-recording-runtime.js';
 import { createApplicationJourney } from './fixtures/symposium-application-journey.js';
 
@@ -90,7 +91,12 @@ it('delivers a reviewed fresh agent prompt through the actual app and projects i
       { timeout: 5000 },
     );
     const turn = requests.find((r) => r.method === 'turn/start')!;
-    expect(JSON.stringify(turn.params)).toContain('data:image/png;base64,aGVsbG8=');
+    // The joined chat's synthetic model is text-only (unknown id). The shared
+    // image is retained on the message and the admitted command, delivered
+    // rather than left uncertain, and only the outgoing turn request drops it
+    // and records the omission (incident image-to-text-only-model-bricks-chat).
+    expect(JSON.stringify(turn.params)).not.toContain('data:image/png;base64,aGVsbG8=');
+    expect(JSON.stringify(turn.params)).toContain(MODEL_IMAGE_PLACEHOLDER);
     expect(JSON.stringify(turn.params)).toContain('Synthetic design requirement');
     expect(JSON.stringify(turn.params)).toContain('Edited brief retained exactly');
     expect(JSON.stringify(turn.params)).toContain(input.text);

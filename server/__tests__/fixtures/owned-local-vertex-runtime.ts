@@ -31,6 +31,10 @@ export async function ownedVertexRuntimeFixture(
     personal?: boolean;
     anthropicApi?: boolean;
     modelIds?: readonly [string, string];
+    /** Declare both synthetic models image-capable. They are not in the shared
+     * allowlist, so by default they resolve text-only and image commands are
+     * refused at owned admission. */
+    imageInput?: boolean;
     managed?: boolean;
     preparationFingerprint?: string;
     tools?: AgentToolReference[];
@@ -130,11 +134,13 @@ export async function ownedVertexRuntimeFixture(
           id: options.modelIds?.[0] ?? 'fixture-model',
           label: 'Fixture model',
           reasoningEfforts: ['low'],
+          ...(options.imageInput ? { inputModalities: ['text', 'image'] } : {}),
         },
         {
           id: options.modelIds?.[1] ?? 'next-model',
           label: 'Next model',
           reasoningEfforts: ['high'],
+          ...(options.imageInput ? { inputModalities: ['text', 'image'] } : {}),
         },
       ],
     },

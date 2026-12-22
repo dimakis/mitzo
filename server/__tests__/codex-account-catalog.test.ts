@@ -27,7 +27,8 @@ it('binds the explicit subscription account without exposing credential referenc
         observedIdentity: null,
         configuredIdentity: { email: profile.email, planType: profile.planType },
       }),
-      models: profile.models,
+      // The catalog projection derives the per-model image flag (unknown id: text-only).
+      models: profile.models.map((model) => ({ ...model, inputImages: false })),
       modelDiscovery: { stale: false, updatedAt: undefined },
       capabilities: { streaming: true, tools: true, images: true },
     },
@@ -112,4 +113,36 @@ it('accepts discovered models without changing account binding identity', async 
     binding.profileRevision,
   );
   expect(profiles.resume(binding)).toEqual(binding);
+});
+it('keeps an operator-declared input modality when discovery replaces the configured models', async () => {
+  const { refreshModels } = await import('../model-catalog.js');
+  // Distinct profile: discovery is cached per profile and must not leak.
+  const configuration = {
+    ...profile,
+    id: 'declared-modality-account',
+    models: [{ id: 'luna', label: 'Luna', inputModalities: ['text', 'image'] }],
+  };
+  const profiles = new AccountProfiles([configuration], { codexEnabled: true });
+  // Configured: the declaration wins over the unknown-id text-only default.
+  expect(profiles.catalog()[0].models).toEqual([{ ...configuration.models[0], inputImages: true }]);
+  const key = JSON.stringify({
+    id: configuration.id,
+    label: configuration.label,
+    provider: configuration.provider,
+    credentialRef: configuration.credentialRef,
+    email: configuration.email,
+    planType: configuration.planType,
+    models: configuration.models,
+  });
+  // Discovery reports the same id without any modality declaration.
+  await refreshModels(key, async () => [
+    { id: 'luna', label: 'Luna discovered' },
+    { id: 'other', label: 'Other' },
+  ]);
+  expect(profiles.catalog()[0].models).toEqual([
+    { id: 'luna', label: 'Luna discovered', inputImages: true },
+    { id: 'other', label: 'Other', inputImages: false },
+  ]);
+  expect(profiles.modelAcceptsImages(configuration.id, 'luna')).toBe(true);
+  expect(profiles.modelAcceptsImages(configuration.id, 'other')).toBe(false);
 });
