@@ -658,6 +658,26 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').revision).toBe(revision);
   });
 
+  it('hands a row to the chat the seat moved the Watch to, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w1');
+    worker('mitzo', 'w2');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w1', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 3 });
+    // Without the hand-over, w1 (still a member) would keep the row.
+    feed.observed(observation('w2', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('w1');
+    // The seat reassigned the PR: PR Watch moved w1's Watch to w2.
+    feed.ownerAssigned(observation('w2', 1, { ci: 'pending' }), 'w1');
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w2',
+      authorChatId: 'w1',
+      ci: 'pending',
+      order: 3,
+    });
+  });
+
   // Behavior change (term 10, 15 Dec; Dimitri's 14 Dec principle that expiry
   // or loss never silently ends watching an open PR): a Stop used to close the
   // row of a PR that was still open. It now keeps it as watch-lost.

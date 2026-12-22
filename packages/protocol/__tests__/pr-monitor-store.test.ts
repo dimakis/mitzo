@@ -777,6 +777,221 @@ describe('one shared observation per pull request', () => {
     expect(s.prMonitor.read('ordinary:user', 'chat', id).supersededBy).toBeNull();
   });
 
+  describe('the seat reassigns a PR (transferOwner)', () => {
+    const execution = () => input().execution;
+    const transfer = (
+      s: EventStore,
+      to: string,
+      now = 6000,
+      covers = () => true,
+      checks: {
+        authorityLive?: (subscriptionId: string) => boolean;
+        eligibleOwner?: (conversationId: string) => boolean;
+      } = {},
+    ) =>
+      s.prMonitor.transferOwner({
+        operatorId: 'ordinary:user',
+        repository: 'Owner/Repo',
+        pr: 7,
+        to,
+        execution,
+        covers,
+        authorityLive: checks.authorityLive ?? (() => true),
+        eligibleOwner: checks.eligibleOwner ?? (() => true),
+        now,
+      });
+    const liveWatches = (s: EventStore) =>
+      ['chat', 'chat2', 'chat3', 'chat4'].flatMap((c) =>
+        s.prMonitor
+          .list('ordinary:user', c)
+          .filter((v) => {
+            const a = s.prMonitor.authority(v.subscription.id, 'pr-watch');
+            return v.subscription.lifecycle === 'watching' && a?.revokedAt === null;
+          })
+          .map(() => c),
+      );
+
+    it('moves the owner Watch with its wake state to a chat that never watched the PR', () => {
+      // mitzo-core#36: two former owners stayed live after the seat
+      // reassigned the PR; the new owner (chat3) had no Watch at all.
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // chat2 took the PR over most recently: it is the owner that moves.
+      (s as unknown as { db: import('better-sqlite3').Database }).db
+        .prepare(
+          `UPDATE pr_monitor_authorities SET data=json_set(data,'$.issuer.grantedAt',2) WHERE subscription_id=?`,
+        )
+        .run(second);
+      publishAs(s, 'chat2', second, 1000);
+      const pending = s.prMonitor.read('ordinary:user', 'chat2', second);
+      expect(pending.events.some((e) => e.disposition === 'actionable')).toBe(true);
+      const result = transfer(s, 'chat3');
+      expect(result.status).toBe('moved');
+      expect(result.subscriptionId).toBe(second);
+      expect(result.retired).toEqual([{ subscriptionId: id, conversationId: 'chat' }]);
+      // Exactly one owner, the new one.
+      expect(liveWatches(s)).toEqual(['chat3']);
+      // Its pending findings move with it: no wake is lost in the handover.
+      const moved = s.prMonitor.read('ordinary:user', 'chat3', second);
+      expect(moved.events).toEqual(pending.events);
+      expect(moved.baselinePending).toBe(false);
+      expect(s.prMonitor.authority(second, 'pr-watch')?.conversationId).toBe('chat3');
+      expect(s.prMonitor.list('ordinary:user', 'chat2')).toEqual([]);
+      const former = s.prMonitor.projection('ordinary:user', 'chat', id);
+      expect(former.supersededBy).toEqual({ conversationId: 'chat3', at: 6000 });
+      // Idempotent.
+      expect(transfer(s, 'chat3')).toMatchObject({ status: 'already_owner', retired: [] });
+    });
+
+    it('replaces the new owner’s retired row with the moved Watch, keeping its pending wakes', () => {
+      const s = twoWatches();
+      // chat2 owned the PR, then chat pushed it: chat2 retired.
+      s.prMonitor.retireSuperseded({
+        operatorId: 'ordinary:user',
+        keep: { conversationId: 'chat', subscriptionId: id },
+        now: 2000,
+        retire: () => true,
+      });
+      publishAs(s, 'chat', id, 3000);
+      const pending = s.prMonitor.read('ordinary:user', 'chat', id).events;
+      expect(pending.some((e) => e.disposition === 'actionable')).toBe(true);
+      expect(liveWatches(s)).toEqual(['chat']);
+      const result = transfer(s, 'chat2');
+      expect(result).toMatchObject({
+        status: 'moved',
+        subscriptionId: id,
+        movedFrom: 'chat',
+        replaced: second,
+        retired: [],
+      });
+      expect(liveWatches(s)).toEqual(['chat2']);
+      expect(s.prMonitor.subscriptionExists(second)).toBe(false);
+      // A pending red CI or Centaur finding still reaches the new owner.
+      expect(s.prMonitor.read('ordinary:user', 'chat2', id).events).toEqual(pending);
+    });
+
+    it('leaves everything as it is when the move would leave nobody watching', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // The Watch's connection does not serve the new owner's account.
+      expect(transfer(s, 'chat3', 6000, () => false)).toMatchObject({
+        status: 'skipped',
+        reason: 'connection_not_covered',
+        retired: [],
+      });
+      // The operator stopped the PR's Watch in the new owner's chat.
+      s.prMonitor.create('three', { ...input(), id: third, conversationId: 'chat3' });
+      startWatch(s, 'chat3', third);
+      const stopped = s.prMonitor.read('ordinary:user', 'chat3', third).subscription;
+      s.prMonitor.mutateAuthority({
+        requestId: 'stop',
+        fingerprint: 'stop',
+        operatorId: 'ordinary:user',
+        conversationId: 'chat3',
+        subscriptionId: third,
+        expectedRevision: stopped.revision,
+        expectedAuthorityRevision: 1,
+        kind: 'pr-watch',
+        change: (prior) => ({ ...prior!, revision: 2, revokedAt: 5000 }),
+        assertCurrent: () => undefined,
+      });
+      expect(transfer(s, 'chat3')).toMatchObject({
+        status: 'skipped',
+        reason: 'stopped_in_new_owner_chat',
+      });
+      // A source paused outside a Stop (removal preparation) is not running.
+      s.prMonitor.stopConversation('chat', 'stopped');
+      s.prMonitor.stopConversation('chat2', 'stopped');
+      expect(transfer(s, 'chat4').status).toBe('no_owner_watch');
+      expect(liveWatches(s)).toEqual([]);
+    });
+
+    it('retires other owners when the new owner already watches, leaving operator Watches', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      s.prMonitor.create('three', { ...input(), id: third, conversationId: 'chat3' });
+      startWatch(s, 'chat3', third, 'operator');
+      const result = transfer(s, 'chat2');
+      expect(result).toMatchObject({
+        status: 'already_owner',
+        retired: [{ subscriptionId: id, conversationId: 'chat' }],
+      });
+      expect(liveWatches(s).sort()).toEqual(['chat2', 'chat3']);
+    });
+
+    it('counts a Watch whose login lapsed as not live, on either side', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // chat2's login lapsed: chat (still live) is the owner that moves.
+      const lapsed = (id2: string) => id2 !== second;
+      expect(transfer(s, 'chat3', 6000, () => true, { authorityLive: lapsed })).toMatchObject({
+        status: 'moved',
+        subscriptionId: id,
+        movedFrom: 'chat',
+      });
+      // A new owner whose own Watch lapsed is not "already owner": the live
+      // Watch replaces it rather than its peers being retired for it.
+      const s2 = twoWatches();
+      expect(transfer(s2, 'chat2', 6000, () => true, { authorityLive: lapsed })).toMatchObject({
+        status: 'moved',
+        subscriptionId: id,
+        replaced: second,
+      });
+    });
+
+    it('moves and retires only owner Watches of the writing seat', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // Both owners are outside the seat (a typo, or another seat's PR).
+      expect(transfer(s, 'chat3', 6000, () => true, { eligibleOwner: () => false })).toMatchObject({
+        status: 'skipped',
+        reason: 'owner_outside_seat',
+        retired: [],
+      });
+      // chat is in the seat, chat2 is not: chat's Watch moves, chat2's stays.
+      expect(
+        transfer(s, 'chat3', 6000, () => true, { eligibleOwner: (c) => c !== 'chat2' }),
+      ).toMatchObject({ status: 'moved', subscriptionId: id, retired: [] });
+      expect(liveWatches(s).sort()).toEqual(['chat2', 'chat3']);
+    });
+
+    it('keeps one pending reassignment per PR, counting attempts until settled', () => {
+      const s = open();
+      const queue = (to: string, now: number) =>
+        s.prMonitor.queueOwnerTransfer({
+          operatorId: 'ordinary:user',
+          repository: 'Owner/Repo',
+          pr: 7,
+          to,
+          seatId: 'mitzo',
+          code: 'conversation_busy',
+          nextAt: (attempts) => now + attempts * 1000,
+          now,
+        });
+      expect(queue('chat3', 100)).toMatchObject({ attempts: 1, nextAt: 1100, requestedAt: 100 });
+      expect(queue('chat3', 200)).toMatchObject({ attempts: 2, nextAt: 2200, requestedAt: 100 });
+      expect(s.prMonitor.dueOwnerTransfers(2199)).toEqual([]);
+      expect(s.prMonitor.dueOwnerTransfers(2200).map((t) => t.to)).toEqual(['chat3']);
+      // A newer reassignment replaces it; settling the older target is a no-op.
+      expect(queue('chat4', 300)).toMatchObject({ attempts: 1, requestedAt: 300 });
+      expect(s.prMonitor.settleOwnerTransfer('ordinary:user', 'owner/repo', 7, 'chat3')).toBe(
+        false,
+      );
+      expect(s.prMonitor.settleOwnerTransfer('ordinary:user', 'OWNER/repo', 7, 'chat4')).toBe(true);
+      expect(s.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toEqual([]);
+    });
+
+    it('changes nothing without a live owner Watch to follow', () => {
+      const s = open();
+      expect(transfer(s, 'chat').status).toBe('not_watched');
+      s.prMonitor.create('one', input());
+      startWatch(s, 'chat', id, 'operator');
+      s.upsertSession({ sessionId: 'chat2' });
+      expect(transfer(s, 'chat2').status).toBe('no_owner_watch');
+      expect(liveWatches(s)).toEqual(['chat']);
+    });
+  });
+
   it('migrates per-Watch observations to one shared observation keeping the freshest', () => {
     const s = twoWatches();
     const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
