@@ -338,6 +338,40 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     );
 });
 
+it('keys the timers dismissal by its timer set, so a full-set dismissal hides a seat subset', () => {
+  // worker-a is in the Workers ledger (beforeEach); other-chat is unlinked.
+  let timers = [blockedTimer('t1', 'worker-a'), blockedTimer('t2', 'other-chat')];
+  const read = (scope: 'all' | 'seat') =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      blockedTimers: () => timers,
+      scope,
+      now: NOW,
+    });
+  const timersItem = (scope: 'all' | 'seat') =>
+    read(scope).items.find((item) => item.kind === 'resume');
+  const all = timersItem('all')!;
+  expect(timersItem('seat')!.fingerprint).not.toBe(all.fingerprint);
+  notifications.dismissNeedsYou({
+    itemId: all.id,
+    fingerprint: all.fingerprint!,
+    title: all.title,
+    actor: 'operator',
+  });
+  // Hidden in both scopes: the seat's timers are a subset of the dismissed set.
+  expect(timersItem('all')).toBeUndefined();
+  expect(timersItem('seat')).toBeUndefined();
+  expect(read('seat').dismissed?.map((item) => item.id)).toEqual([all.id]);
+  // A re-blocked timer has a new revision: the item shows again, and the
+  // dismissal is kept (it may belong to another scope) until the 14-day prune.
+  timers = [{ ...blockedTimer('t1', 'worker-a'), revision: 10 }, timers[1]!];
+  expect(timersItem('all')).toBeDefined();
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual([all.id]);
+});
+
 it('hides dismissed items until a derived item changes; the disk item has no dismissal', () => {
   approval('p1', 'worker-a');
   approval('p2', 'worker-a');

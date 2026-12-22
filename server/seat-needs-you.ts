@@ -100,6 +100,17 @@ function detail(item: MitzoNotification): string {
 export const RESUME_TIMERS_ITEM_ID = 'session-timers:resume-blocked';
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+/** The timers item's dismiss identity: its timer set at their revisions, not
+ * its scope-dependent wording. A resumed and re-blocked timer has a new
+ * revision, so it shows again. */
+function timerSetFingerprint(timers: SessionTimer[]): string {
+  const set = timers.map((timer) => `${timer.id}:${timer.revision}`).sort();
+  return createHash('sha256')
+    .update(JSON.stringify(['resume', set]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
 /** One "Resume N timers" item for every timer Mitzo stopped retrying. */
 function resumeItem(
   timers: SessionTimer[],
@@ -122,6 +133,7 @@ function resumeItem(
     {
       id: RESUME_TIMERS_ITEM_ID,
       kind: 'resume',
+      fingerprint: timerSetFingerprint(timers),
       title: `Resume ${plural(timers.length, 'timer')} in ${plural(chats.length, 'chat')}`,
       detail: `${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.${reason ? ` Last error: ${reason}` : ''}`,
       relation,
@@ -303,13 +315,15 @@ export function needsYouView(input: {
   const hidden: NeedsYouItem[] = (input.inbox.store.dismissedNeedsRows?.(now) ?? [])
     .filter(live)
     .map(fromRow);
+  const blocked = input.blockedTimers?.() ?? [];
+  const allTimers = blocked.length ? timerSetFingerprint(blocked) : undefined;
   const items = pending
     .filter(live)
     .map(fromRow)
     .concat(
       resumeItem(
         // Seat scope: one tap must never resume a timer outside the seat's chats.
-        (input.blockedTimers?.() ?? []).filter(
+        blocked.filter(
           (timer) =>
             scope === 'all' || termChats.has(timer.sessionId) || workerChats.has(timer.sessionId),
         ),
@@ -324,14 +338,17 @@ export function needsYouView(input: {
     .filter((item) => {
       const stored = dismissed.get(item.id);
       if (stored === undefined) return true;
-      if (stored === item.fingerprint) {
+      // The timers item is keyed by its timer set; a dismissal of the full set
+      // also hides a seat's subset of it.
+      const timers = item.id === RESUME_TIMERS_ITEM_ID;
+      if (stored === item.fingerprint || (timers && stored === allTimers)) {
         hidden.push(item);
         return false;
       }
       // A derived item that changed or recurred: its dismissal hides nothing
-      // now. Only a full (all-scope) read decides that: the timers item has one
-      // id but scope-dependent content. Old ones are pruned after 14 days.
-      if (stored !== ROW_FINGERPRINT && scope === 'all')
+      // now. The timers dismissal may come from another scope's subset, so it
+      // is never forgotten here; old ones are pruned after 14 days.
+      if (stored !== ROW_FINGERPRINT && !timers)
         input.inbox.store.forgetNeedsYouDismissal?.(item.id);
       return true;
     })
