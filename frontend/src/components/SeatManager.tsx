@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
+  READONLY_REVIEWER_PROFILE_ID,
+  READONLY_REVIEWER_PROFILE_REVISION,
   SEAT_REPOSITORIES_MAX,
   SEAT_SCOPE_MAX,
   SEAT_TITLE_MAX,
@@ -8,6 +10,7 @@ import {
   type SeatDetail,
   type SeatLabel,
   type SeatRecord,
+  type SeatReviewerAutoStartPolicy,
   type SeatRotationPolicy,
   type SeatSummary,
 } from '@mitzo/protocol';
@@ -332,10 +335,28 @@ interface Draft {
   /** Work seats only: whether the seat also reads personal data. */
   readsPersonal: boolean;
   rotation: SeatRotationPolicy;
+  reviewerAutoStart: ReviewerAutoStartDraft;
   symposiumProfileId: string;
   /** Paths are edited as comma-separated text. */
   repositories: RepositoryDraft[];
 }
+/** The `reviewerAutoStart` policy edited as form text; `enabled` false is off. */
+interface ReviewerAutoStartDraft {
+  enabled: boolean;
+  accountId: string;
+  model: string;
+  maxConcurrent: number;
+  idleMinutes: number;
+  cardLapseMinutes: number;
+}
+const REVIEWER_AUTO_START_OFF: ReviewerAutoStartDraft = {
+  enabled: false,
+  accountId: '',
+  model: '',
+  maxConcurrent: 3,
+  idleMinutes: 30,
+  cardLapseMinutes: 30,
+};
 interface RepositoryDraft {
   repo: string;
   paths: string;
@@ -371,6 +392,16 @@ function draftFrom(seat: SeatRecord | null): Draft {
     seatClass: seat?.seatClass ?? 'work',
     readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+    reviewerAutoStart: seat?.reviewerAutoStart
+      ? {
+          enabled: true,
+          accountId: seat.reviewerAutoStart.account.accountId,
+          model: seat.reviewerAutoStart.account.model,
+          maxConcurrent: seat.reviewerAutoStart.maxConcurrent,
+          idleMinutes: seat.reviewerAutoStart.idleMinutes,
+          cardLapseMinutes: seat.reviewerAutoStart.cardLapseMinutes,
+        }
+      : { ...REVIEWER_AUTO_START_OFF },
     symposiumProfileId: seat?.symposiumProfileId ?? '',
     repositories: (seat?.repositories ?? []).map((entry) => ({
       repo: entry.repo,
@@ -378,6 +409,45 @@ function draftFrom(seat: SeatRecord | null): Draft {
       mergeOrder: !!entry.mergeOrder,
     })),
   };
+}
+
+/** The `reviewerAutoStart` value to send, or null when off. Only a Local Mac
+ * Codex reviewer is qualified, so the provider and the built-in read-only
+ * reviewer profile revision are fixed, not form fields. */
+function reviewerAutoStartFor(draft: ReviewerAutoStartDraft): SeatReviewerAutoStartPolicy | null {
+  if (!draft.enabled) return null;
+  return {
+    account: {
+      accountId: draft.accountId.trim(),
+      provider: 'openai-codex',
+      profileRevision: String(READONLY_REVIEWER_PROFILE_REVISION),
+      model: draft.model.trim(),
+    },
+    maxConcurrent: draft.maxConcurrent,
+    idleMinutes: draft.idleMinutes,
+    cardLapseMinutes: draft.cardLapseMinutes,
+  };
+}
+
+/** True when the enabled policy fits the schema bounds and both required
+ * account fields are filled; the editor refuses to send anything else. */
+function reviewerAutoStartValid(draft: ReviewerAutoStartDraft): boolean {
+  if (!draft.enabled) return true;
+  return (
+    draft.accountId.trim().length > 0 &&
+    !/\s/.test(draft.accountId.trim()) &&
+    draft.model.trim().length > 0 &&
+    !/\s/.test(draft.model.trim()) &&
+    Number.isInteger(draft.maxConcurrent) &&
+    draft.maxConcurrent >= 1 &&
+    draft.maxConcurrent <= 3 &&
+    Number.isInteger(draft.idleMinutes) &&
+    draft.idleMinutes >= 5 &&
+    draft.idleMinutes <= 240 &&
+    Number.isInteger(draft.cardLapseMinutes) &&
+    draft.cardLapseMinutes >= 5 &&
+    draft.cardLapseMinutes <= 24 * 60
+  );
 }
 
 function labelsFor(draft: Draft): SeatLabel[] {
@@ -393,27 +463,30 @@ function ProfileField({ value, onChange }: { value: string; onChange: (value: st
   const options: SeatProfileOption[] = profiles.value ?? [];
   const known = !value || options.some((option) => option.profileId === value);
   return (
-    <label className="seat-field" htmlFor="seat-edit-profile">
-      <span>Symposium profile (optional)</span>
-      <select
-        id="seat-edit-profile"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      >
-        <option value="">None</option>
-        {!known && <option value={value}>{value} (not in the library)</option>}
-        {options.map((option) => (
-          <option key={option.profileId} value={option.profileId}>
-            {option.name}
-          </option>
-        ))}
-      </select>
-      {profiles.error && !profiles.value && (
-        <small className="seat-error" role="alert">
-          Profiles couldn’t be read. The current choice is kept.
-        </small>
-      )}
-    </label>
+    <>
+      <label className="seat-field" htmlFor="seat-edit-profile">
+        <span>Symposium profile (optional)</span>
+        <select
+          id="seat-edit-profile"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          <option value="">None</option>
+          {!known && <option value={value}>{value} (not in the library)</option>}
+          {options.map((option) => (
+            <option key={option.profileId} value={option.profileId}>
+              {option.name}
+            </option>
+          ))}
+        </select>
+        {profiles.error && !profiles.value && (
+          <small className="seat-error" role="alert">
+            Profiles couldn’t be read. The current choice is kept.
+          </small>
+        )}
+      </label>
+      <small className="workspace-muted seat-field-note">Stored only; not used yet.</small>
+    </>
   );
 }
 
@@ -443,12 +516,21 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       setMessage({ error: true, text: 'Write each repository as owner/name.' });
       return;
     }
+    if (!reviewerAutoStartValid(draft.reviewerAutoStart)) {
+      setBusy(false);
+      setMessage({
+        error: true,
+        text: 'Fill the reviewer account id and model (no spaces), keep at most 3 live reviewers, idle stop 5-240 and card lapse 5-1440 minutes.',
+      });
+      return;
+    }
     const body = {
       repositories,
       title: draft.title.trim(),
       scope: draft.scope.trim(),
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
+      reviewerAutoStart: reviewerAutoStartFor(draft.reviewerAutoStart),
       symposiumProfileId: draft.symposiumProfileId || null,
       // The Telos item is the seat's own (created at its first handover);
       // Seat info's picker changes it, so the editor never sends it.
@@ -582,6 +664,126 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
             </select>
           </label>
         </div>
+      </fieldset>
+      <fieldset className="seat-fieldset">
+        <legend>Reviewer auto-start</legend>
+        <label className="seat-choice">
+          <input
+            type="checkbox"
+            checked={draft.reviewerAutoStart.enabled}
+            onChange={(event) =>
+              update('reviewerAutoStart', {
+                ...draft.reviewerAutoStart,
+                enabled: event.target.checked,
+              })
+            }
+          />
+          <span>
+            <b>Start reviewers without a card</b>
+            <small>
+              Starts a read-only Local Mac Codex reviewer, without an approval card, for a seat
+              worker's pull request when the PR author is a different model family. Claude reviewers
+              aren't qualified yet, so a Codex-authored PR keeps the card.
+            </small>
+          </span>
+        </label>
+        {draft.reviewerAutoStart.enabled && (
+          <div className="seat-inline-form">
+            <label className="seat-field" htmlFor="seat-edit-reviewer-account">
+              <span>Reviewer account id</span>
+              <input
+                id="seat-edit-reviewer-account"
+                value={draft.reviewerAutoStart.accountId}
+                placeholder="a SessionAccounts account id"
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    accountId: event.target.value,
+                  })
+                }
+              />
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-model">
+              <span>Model</span>
+              <input
+                id="seat-edit-reviewer-model"
+                value={draft.reviewerAutoStart.model}
+                placeholder="the model New chat uses on that account"
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    model: event.target.value,
+                  })
+                }
+              />
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-concurrent">
+              <span>At most</span>
+              <select
+                id="seat-edit-reviewer-concurrent"
+                value={draft.reviewerAutoStart.maxConcurrent}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    maxConcurrent: Number(event.target.value),
+                  })
+                }
+              >
+                {[1, 2, 3].map((count) => (
+                  <option key={count} value={count}>
+                    {count} live reviewer{count > 1 ? 's' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-idle">
+              <span>Idle stop (minutes)</span>
+              <input
+                id="seat-edit-reviewer-idle"
+                type="number"
+                min={5}
+                max={240}
+                step={1}
+                value={draft.reviewerAutoStart.idleMinutes}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    idleMinutes: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-lapse">
+              <span>Card lapse (minutes)</span>
+              <input
+                id="seat-edit-reviewer-lapse"
+                type="number"
+                min={5}
+                max={1440}
+                step={1}
+                value={draft.reviewerAutoStart.cardLapseMinutes}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    cardLapseMinutes: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+          </div>
+        )}
+        <small className="workspace-muted">
+          Always the built-in {READONLY_REVIEWER_PROFILE_ID} profile (revision{' '}
+          {READONLY_REVIEWER_PROFILE_REVISION}) on the Local Mac Codex host; the proposing worker's
+          runtime choices are ignored. Off is the default: every reviewer proposal is an approval
+          card.
+        </small>
       </fieldset>
       <fieldset className="seat-fieldset">
         <legend>Repositories</legend>

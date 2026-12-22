@@ -174,7 +174,7 @@ describe('Seat editor', () => {
     });
     fireEvent.click(screen.getByRole('radio', { name: /Personal/ }));
     expect(screen.getByText('Personal only. A personal seat can’t read work data.')).toBeTruthy();
-    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /Also read personal data/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('New term'), { target: { value: 'manual' } });
     fireEvent.change(screen.getByLabelText('At context use'), { target: { value: '60' } });
     // Latest revision of each saved profile, by name.
@@ -194,6 +194,7 @@ describe('Seat editor', () => {
         seatClass: 'personal',
         readableLabels: ['personal'],
         rotation: { mode: 'manual', contextPercent: 60 },
+        reviewerAutoStart: null,
         symposiumProfileId: 'coach',
       },
     ]);
@@ -228,6 +229,7 @@ describe('Seat editor', () => {
         scope: seatSummaryFixture.seat.scope,
         readableLabels: ['work'],
         rotation: { mode: 'auto', contextPercent: 75 },
+        reviewerAutoStart: null,
         symposiumProfileId: null,
         expectedRevision: 4,
       },
@@ -342,6 +344,93 @@ describe('Seat editor', () => {
     await settle();
     expect(posted('PATCH', '/api/seats/mitzo')[0]).not.toHaveProperty('telosItemId');
     expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
+  });
+
+  it('sends reviewerAutoStart null when the toggle is off, and round-trips an enabled policy', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    // Off by default, and the fields stay hidden.
+    expect(
+      (screen.getByRole('checkbox', { name: /Start reviewers without a card/ }) as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+    expect(screen.queryByLabelText('Reviewer account id')).toBeNull();
+    expect(
+      screen.getByText(/Off is the default: every reviewer proposal is an approval card/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ reviewerAutoStart: null });
+  });
+
+  it('enables the policy, refuses an empty account, then sends the configured policy', async () => {
+    const policy = {
+      account: {
+        accountId: 'codex-main',
+        provider: 'openai-codex',
+        profileRevision: '1',
+        model: 'gpt-review',
+      },
+      maxConcurrent: 2,
+      idleMinutes: 20,
+      cardLapseMinutes: 45,
+    };
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, reviewerAutoStart: policy },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    // An existing policy opens enabled with its values.
+    expect(
+      (screen.getByRole('checkbox', { name: /Start reviewers without a card/ }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect((screen.getByLabelText('Reviewer account id') as HTMLInputElement).value).toBe(
+      'codex-main',
+    );
+    expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('gpt-review');
+    expect((screen.getByLabelText('At most') as HTMLSelectElement).value).toBe('2');
+    expect((screen.getByLabelText('Idle stop (minutes)') as HTMLInputElement).value).toBe('20');
+    expect((screen.getByLabelText('Card lapse (minutes)') as HTMLInputElement).value).toBe('45');
+    // Clearing the account is refused before anything is sent.
+    fireEvent.change(screen.getByLabelText('Reviewer account id'), { target: { value: '  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toMatch(/Fill the reviewer account id and model/);
+    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([]);
+    fireEvent.change(screen.getByLabelText('Reviewer account id'), {
+      target: { value: 'codex-main' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    // The provider and profile revision are fixed, not form fields.
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      reviewerAutoStart: policy,
+      expectedRevision: 0,
+    });
+    // Turning it off sends null.
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[1]).toMatchObject({ reviewerAutoStart: null });
+  });
+
+  it('labels the Symposium profile field as stored but unused', async () => {
+    render(<SeatEditorDialog seatId={null} back="manage" onClose={() => {}} />);
+    await settle();
+    expect(screen.getByText('Stored only; not used yet.')).toBeTruthy();
   });
 });
 
