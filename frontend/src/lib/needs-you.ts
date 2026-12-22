@@ -41,13 +41,6 @@ export interface NeedsYouEntry {
   fingerprint?: string;
 }
 
-/** A dismissed item, as GET /api/notifications/needs-you/dismissed lists it. */
-export interface NeedsYouDismissal {
-  itemId: string;
-  title: string;
-  dismissedAt: number;
-}
-
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
   question: 'Question',

@@ -5,6 +5,7 @@ import { UiIcon } from './UiIcon';
 import { useNotifications } from './NotificationProvider';
 import { RequestDetail } from '../pages/NotificationsView';
 import { apiFetch } from '../lib/api-fetch';
+import { NeedsYouDismissalApiClient, type NeedsYouDismissal } from '@mitzo/client';
 import { interactiveRespondRequest } from '@mitzo/protocol';
 import {
   NEEDS_YOU_URGENT_MS,
@@ -17,7 +18,6 @@ import {
   resumeOutcomeCopy,
   sortNeedsYou,
   type NeedsYouDecision,
-  type NeedsYouDismissal,
   type NeedsYouEntry,
   type ResumeTimersResult,
   withDiskEntry,
@@ -27,6 +27,7 @@ import type { LiveRead } from '../hooks/useLiveRead';
 import type { InboxNeeds } from '../hooks/useCosSeat';
 
 const INITIAL_ROWS = 5;
+const dismissals = new NeedsYouDismissalApiClient(apiFetch);
 const decided: Record<NeedsYouDecision, string> = { once: 'Allowed once', deny: 'Denied' };
 
 function Row({
@@ -290,10 +291,7 @@ export const NeedsYouList = forwardRef<
 
   async function loadDismissed() {
     try {
-      const response = await apiFetch('/api/notifications/needs-you/dismissed');
-      if (!response.ok) throw new Error(`http_${response.status}`);
-      const body = (await response.json()) as { items?: NeedsYouDismissal[] };
-      setDismissed(body.items ?? []);
+      setDismissed(await dismissals.list());
     } catch (error) {
       console.warn('Needs you dismissed list failed', {
         stage: 'today_needs_you_dismissed',
@@ -315,17 +313,15 @@ export const NeedsYouList = forwardRef<
     setErrors(({ [item.id]: _cleared, ...rest }) => rest);
     let status = 0;
     try {
-      const response = await apiFetch(`/api/notifications/needs-you/${action}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          action === 'dismiss'
-            ? { itemId: item.id, fingerprint: item.fingerprint, title: item.title }
-            : { itemId: item.id },
-        ),
-      });
-      status = response.status;
-      if (response.ok) {
+      const outcome =
+        action === 'dismiss'
+          ? await dismissals.dismiss({
+              itemId: item.id,
+              fingerprint: item.fingerprint ?? '',
+              title: item.title,
+            })
+          : await dismissals.restore(item.id);
+      if (outcome.ok) {
         setNotice(
           action === 'dismiss'
             ? `Dismissed: ${item.title}. Restore it from Dismissed.`
@@ -335,8 +331,7 @@ export const NeedsYouList = forwardRef<
         if (showDismissed) void loadDismissed();
         return;
       }
-    } catch {
-      status = 0;
+      status = outcome.status;
     } finally {
       setBusy(null);
       refreshAll();
