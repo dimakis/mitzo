@@ -80,13 +80,13 @@ for (const theme of ['dark', 'light'])
     await expect(page.getByRole('menuitem', { name: 'Reply' })).toBeFocused();
     const levels = page.getByRole('group', { name: 'React to this message' });
     for (const label of ['Very good', 'Good', "Don't like it", 'Very bad']) {
-      const box = (await levels.getByRole('button', { name: label }).boundingBox())!;
+      const box = (await levels.getByRole('button', { name: label, exact: true }).boundingBox())!;
       expect(box.height).toBeGreaterThanOrEqual(44);
     }
     await page.screenshot({ path: info.outputPath(`message-reactions-menu-${theme}.png`) });
 
-    await levels.getByRole('button', { name: 'Very bad' }).click();
-    await page.getByRole('button', { name: 'Wrong' }).click();
+    await levels.getByRole('button', { name: 'Very bad', exact: true }).click();
+    await page.getByRole('button', { name: 'Wrong', exact: true }).click();
     await page.getByLabel('Why (optional, one line)').fill('ignored the stacking order');
     await page.screenshot({ path: info.outputPath(`message-reactions-details-${theme}.png`) });
     await page.getByRole('button', { name: 'Save details' }).click();
