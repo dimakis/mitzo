@@ -10,6 +10,7 @@ import {
   screen,
   within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MessageActionsContext } from '../../lib/message-actions-context';
 import { MessageActions } from '../MessageActions';
 import type { MessageReaction, ReactionChange } from '../../lib/message-reactions';
@@ -160,6 +161,62 @@ it('keeps a change made while the chat’s reactions are loading', async () => {
   expect(result.current.reactions.a2.level).toBe(1);
   await act(() => saving);
   expect(result.current.loadState).toBe('ready');
+});
+
+it('keeps a save or clear that settled before the load returned', async () => {
+  let load!: (r: Response) => void;
+  apiFetch
+    .mockReturnValueOnce(new Promise<Response>((resolve) => (load = resolve)))
+    .mockResolvedValueOnce(json({ current: { level: 1, tags: [], why: null } }))
+    .mockResolvedValueOnce(json({ current: null }));
+  const { result } = renderHook(() => useMessageReactions('c1'));
+  await act(() => result.current.react('a1', { level: 1 }));
+  await act(() => result.current.react('a2', null));
+  await act(async () => {
+    load(
+      json({
+        reactions: {
+          a1: { level: -2, tags: [], why: null },
+          a2: { level: 2, tags: [], why: null },
+          a3: { level: 2, tags: [], why: null },
+        },
+      }),
+    );
+  });
+  expect(result.current.reactions).toEqual({
+    a1: { level: 1, tags: [], why: null },
+    a3: { level: 2, tags: [], why: null },
+  });
+});
+
+it('lets the load decide a message whose only change was refused', async () => {
+  let load!: (r: Response) => void;
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  apiFetch
+    .mockReturnValueOnce(new Promise<Response>((resolve) => (load = resolve)))
+    .mockResolvedValueOnce(json({}, 503));
+  const { result } = renderHook(() => useMessageReactions('c1'));
+  await act(() => result.current.react('a1', { level: 1 }));
+  await act(async () => {
+    load(json({ reactions: { a1: { level: -1, tags: [], why: null } } }));
+  });
+  expect(result.current.reactions.a1.level).toBe(-1);
+});
+
+it('reaches and activates a reaction from the keyboard', async () => {
+  const user = userEvent.setup();
+  const onReact = vi.fn();
+  render(<Harness onReact={onReact} />);
+  await user.click(screen.getByRole('button', { name: 'Message actions' }));
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Reply' }));
+  await user.tab({ shift: true });
+  expect(screen.getByRole('menu', { name: 'Message actions' })).toBeDefined();
+  expect(document.activeElement).toBe(levels().getByRole('button', { name: 'Very bad' }));
+  await user.keyboard('{Enter}');
+  expect(onReact).toHaveBeenLastCalledWith({ level: -2 });
+  // Tabbing back past the reactions and the items leaves the panel and closes it.
+  for (let i = 0; i < 20 && screen.queryByRole('menu'); i += 1) await user.tab();
+  expect(screen.queryByRole('menu')).toBeNull();
 });
 
 function stubObserver() {

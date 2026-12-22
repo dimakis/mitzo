@@ -213,13 +213,20 @@ export function MessageActions({
             ref={panel}
             className="message-actions-menu"
             onKeyDown={(event) => {
-              // The reaction section (outside role=menu) keeps native keys.
-              const inMenu =
-                event.target instanceof Element && !!event.target.closest('[role="menu"]');
               if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
                 close();
+              } else if (event.key === 'Tab') {
+                // Tab moves natively between the reaction section and the menu
+                // items; the menu closes only when focus leaves the whole panel.
+                const focusable = Array.from(
+                  panel.current?.querySelectorAll<HTMLElement>(
+                    'button:not(:disabled), input:not(:disabled)',
+                  ) ?? [],
+                );
+                const edge = event.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+                if (event.target === edge) close(false);
               } else if (event.target instanceof HTMLInputElement) {
                 return;
               } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
@@ -237,7 +244,7 @@ export function MessageActions({
                       ? items.length - 1
                       : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
                 ]?.focus();
-              } else if (event.key === 'Tab' && inMenu) close(false);
+              }
             }}
           >
             {message.timestamp !== undefined && (

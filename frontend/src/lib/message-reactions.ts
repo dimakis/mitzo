@@ -49,8 +49,11 @@ export function useMessageReactions(conversationId: string | undefined) {
   const [failed, setFailed] = useState<string | null>(null);
   const confirmed = useRef<Reactions>({});
   const latest = useRef(new Map<string, number>());
-  const inFlight = useRef(new Map<string, number>());
   const queues = useRef(new Map<string, Promise<unknown>>());
+  // Messages changed in this chat since it opened, and the server's reply for
+  // each (null = cleared). Both are newer than any load still in flight.
+  const changed = useRef(new Set<string>());
+  const settled = useRef(new Map<string, MessageReaction | null>());
   const [attempt, setAttempt] = useState(0);
   const generation = useRef(0);
 
@@ -60,19 +63,21 @@ export function useMessageReactions(conversationId: string | undefined) {
     setFailed(null);
     confirmed.current = {};
     latest.current = new Map();
-    inFlight.current = new Map();
     queues.current = new Map();
+    changed.current = new Set();
+    settled.current = new Map();
     if (!conversationId) return;
     setLoadState('loading');
     const controller = new AbortController();
     api.load(conversationId, controller.signal).then(
       (loaded) => {
-        confirmed.current = { ...loaded, ...confirmed.current };
-        // A change made while loading wins over the loaded value.
+        let base: Reactions = { ...loaded };
+        for (const [id, value] of settled.current) base = withValue(base, id, value);
+        confirmed.current = base;
+        // A change made or saved while loading wins over the loaded snapshot.
         setReactions((current) => {
-          let next: Reactions = { ...loaded };
-          for (const [id, count] of inFlight.current)
-            if (count > 0) next = withValue(next, id, current[id] ?? null);
+          let next = base;
+          for (const id of changed.current) next = withValue(next, id, current[id] ?? null);
           return next;
         });
         setLoadState('ready');
@@ -96,7 +101,7 @@ export function useMessageReactions(conversationId: string | undefined) {
       const owner = generation.current;
       const seq = (latest.current.get(messageId) ?? 0) + 1;
       latest.current.set(messageId, seq);
-      inFlight.current.set(messageId, (inFlight.current.get(messageId) ?? 0) + 1);
+      changed.current.add(messageId);
       setFailed(null);
       setReactions((current) =>
         withValue(current, messageId, change ? { tags: [], why: null, ...change } : null),
@@ -113,6 +118,7 @@ export function useMessageReactions(conversationId: string | undefined) {
       try {
         const saved = await send;
         if (generation.current !== owner) return;
+        settled.current.set(messageId, saved);
         confirmed.current = withValue(confirmed.current, messageId, saved);
         if (current()) setReactions((state) => withValue(state, messageId, saved));
       } catch (error) {
@@ -123,14 +129,13 @@ export function useMessageReactions(conversationId: string | undefined) {
           error: String(error),
         });
         if (current()) {
+          // Nothing of ours reached the server: a load still in flight decides.
+          if (!settled.current.has(messageId)) changed.current.delete(messageId);
           setReactions((state) =>
             withValue(state, messageId, confirmed.current[messageId] ?? null),
           );
           setFailed(messageId);
         }
-      } finally {
-        if (generation.current === owner)
-          inFlight.current.set(messageId, (inFlight.current.get(messageId) ?? 1) - 1);
       }
     },
     [conversationId],
