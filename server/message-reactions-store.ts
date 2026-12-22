@@ -102,7 +102,7 @@ export class MessageReactionsStore {
         why TEXT, label TEXT NOT NULL CHECK (label IN ('work','personal')), seat_id TEXT,
         agent_profile TEXT, model TEXT, account_id TEXT, trace_id TEXT, message_at INTEGER,
         created_at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_reaction_events_window ON reaction_events (label, created_at);
+      CREATE INDEX IF NOT EXISTS idx_reaction_events_window ON reaction_events (created_at);
       CREATE INDEX IF NOT EXISTS idx_reaction_events_message
         ON reaction_events (conversation_id, operator_id, message_id, seq);
       CREATE TRIGGER IF NOT EXISTS reaction_events_no_update BEFORE UPDATE ON reaction_events
@@ -114,7 +114,7 @@ export class MessageReactionsStore {
         label TEXT NOT NULL CHECK (label IN ('work','personal')), seat_id TEXT,
         first_viewed_at INTEGER NOT NULL,
         PRIMARY KEY (conversation_id, message_id, operator_id));
-      CREATE INDEX IF NOT EXISTS idx_message_views_window ON message_views (label, first_viewed_at);
+      CREATE INDEX IF NOT EXISTS idx_message_views_window ON message_views (first_viewed_at);
     `);
   }
 
@@ -280,35 +280,68 @@ export class MessageReactionsStore {
     )();
   }
 
-  /** S2 read: one label only, never a mixed read. from inclusive, to exclusive. */
-  window(input: { label: DataLabel; from: number; to: number }): {
+  /**
+   * S2 read: one label only, never a mixed read. from inclusive, to exclusive.
+   * The label is effective at read time: a row is personal if it was written
+   * personal or its chat is personal now (a chat can join a personal seat
+   * later). labelOf gives the chat's current label; a chat whose label cannot
+   * be resolved is left out of every read and listed in unresolved.
+   */
+  window(input: {
+    label: DataLabel;
+    from: number;
+    to: number;
+    labelOf: (conversationId: string) => DataLabel;
+  }): {
     reactions: ReactionEvent[];
     views: MessageView[];
     truncated: boolean;
+    unresolved: string[];
   } {
     const label = DataLabel.parse(input.label);
+    const current = new Map<string, DataLabel | null>();
+    const unresolved = new Set<string>();
+    const effective = (row: Row): DataLabel | null => {
+      const id = row.conversation_id as string;
+      if (!current.has(id)) {
+        try {
+          current.set(id, DataLabel.parse(input.labelOf(id)));
+        } catch {
+          current.set(id, null);
+          unresolved.add(id);
+        }
+      }
+      const now = current.get(id);
+      if (!now) return null;
+      return row.label === 'personal' || now === 'personal' ? 'personal' : 'work';
+    };
     const reactions = this.db
       .prepare(
-        `SELECT * FROM reaction_events WHERE label=? AND created_at>=? AND created_at<?
+        `SELECT * FROM reaction_events WHERE created_at>=? AND created_at<?
          ORDER BY seq LIMIT ?`,
       )
-      .all(label, input.from, input.to, WINDOW_LIMIT + 1) as Row[];
+      .all(input.from, input.to, WINDOW_LIMIT + 1) as Row[];
     const views = this.db
       .prepare(
         `SELECT v.*, t.trace_id, t.model, t.account_id, t.agent_profile FROM message_views v
          LEFT JOIN message_turns t
            ON t.conversation_id = v.conversation_id AND t.message_id = v.message_id
-         WHERE v.label=? AND v.first_viewed_at>=? AND v.first_viewed_at<?
+         WHERE v.first_viewed_at>=? AND v.first_viewed_at<?
          ORDER BY v.first_viewed_at, v.conversation_id, v.message_id LIMIT ?`,
       )
-      .all(label, input.from, input.to, WINDOW_LIMIT + 1) as Row[];
+      .all(input.from, input.to, WINDOW_LIMIT + 1) as Row[];
+    const keep = (row: Row) => effective(row) === label;
+    // Filter before reading `unresolved`: resolution happens while filtering.
+    const keptReactions = reactions.slice(0, WINDOW_LIMIT).filter(keep);
+    const keptViews = views.slice(0, WINDOW_LIMIT).filter(keep);
     return {
-      reactions: reactions.slice(0, WINDOW_LIMIT).map(toEvent),
-      views: views.slice(0, WINDOW_LIMIT).map((row) => ({
+      unresolved: [...unresolved].sort(),
+      reactions: keptReactions.map((row) => ({ ...toEvent(row), label })),
+      views: keptViews.map((row) => ({
         conversationId: row.conversation_id as string,
         messageId: row.message_id as string,
         operatorId: row.operator_id as string,
-        label: row.label as DataLabel,
+        label,
         seatId: str(row.seat_id),
         agentProfile: str(row.agent_profile),
         model: str(row.model),

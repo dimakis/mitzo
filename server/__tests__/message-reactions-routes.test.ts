@@ -57,7 +57,9 @@ it('refuses every reaction route without operator authentication', async () => {
     request(app).get('/api/message-reactions?label=work&from=0&to=10'),
   ];
   for (const call of calls) expect((await call).status).toBe(403);
-  expect(store.window({ label: 'work', from: 0, to: Date.now() + 1 }).reactions).toEqual([]);
+  expect(
+    store.window({ label: 'work', from: 0, to: Date.now() + 1, labelOf: () => 'work' }).reactions,
+  ).toEqual([]);
 });
 
 it('sets, changes and removes a reaction on an assistant message', async () => {

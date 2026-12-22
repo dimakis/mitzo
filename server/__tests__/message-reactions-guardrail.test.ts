@@ -9,7 +9,11 @@ import { recordMessageTurn, setMessageTurnSink } from '../message-turn-binding.j
  * operator routes; the model loop may only write a message's trace binding.
  */
 const root = resolve(import.meta.dirname, '../..');
-const READERS = new Set(['server/app.ts', 'server/message-reactions-routes.ts']);
+const READERS = new Set([
+  'server/app.ts',
+  'server/message-reactions-routes.ts',
+  'server/message-reactions-context.ts',
+]);
 const BINDING_WRITERS = new Set(['server/query-loop.ts', 'server/app.ts']);
 
 function sources(dir: string): string[] {
