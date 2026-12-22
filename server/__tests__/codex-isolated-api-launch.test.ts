@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { agentProcessCommand } from '../agent-process-tier.js';
+import { launchedCommand } from './fixtures/launched-command.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 const processes = vi.hoisted(() => ({
   spawn: vi.fn(),
@@ -112,13 +112,10 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The executable a spawn runs, once its scheduling-tier launcher is checked. */
 function launchedExecutable([command, argv]: unknown[]) {
-  const full = [command, ...(argv as string[])];
-  const [launcher, prefix] = agentProcessCommand('', []);
-  const before = [launcher, ...prefix].slice(0, -1);
-  expect(full.slice(0, before.length)).toEqual(before);
-  return full[before.length];
+  const launched = launchedCommand(command as string, argv as string[]);
+  expect(launched.clamped).toBe(process.platform === 'darwin');
+  return launched.command;
 }
 
 it('authenticates the existing API account over private RPC without secrets in argv or process environment', async () => {
