@@ -24,6 +24,7 @@ import {
   SeatRepositories,
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
+  type SeatWorkerRotationPolicyInput,
   SeatWorkerRetirementPolicy,
   SeatReviewerAutoStartPolicy,
   type SeatWorkerRetirement,
@@ -1219,7 +1220,7 @@ export class SeatStore {
     seatClass?: SeatClass;
     readableLabels?: SeatCreateInput['readableLabels'];
     rotation?: SeatRotationPolicy;
-    workerRotation?: SeatWorkerRotationPolicy;
+    workerRotation?: SeatWorkerRotationPolicyInput;
     workerRetirement?: SeatWorkerRetirementPolicy;
     reviewerAutoStart?: SeatReviewerAutoStartPolicy | null;
     symposiumProfileId?: string | null;
@@ -3198,6 +3199,9 @@ export class SeatStore {
             add.prPendingSince !== undefined ? add.prPendingSince : (moves.prPendingSince ?? null),
           prIncident: add.prIncident ?? moves.prIncident ?? false,
           ...((add.flushResolved ?? moves.flushResolved) ? { flushResolved: true } : {}),
+          ...((add.predecessorClosedAt ?? moves.predecessorClosedAt)
+            ? { predecessorClosedAt: add.predecessorClosedAt ?? moves.predecessorClosedAt }
+            : {}),
         };
         this.db
           .prepare('UPDATE seat_rotations SET moves=?, updated_at=? WHERE id=?')
@@ -3267,6 +3271,18 @@ export class SeatStore {
         return this.rotation(id);
       })
       .immediate();
+  }
+
+  /** Completed worker rotations whose every move landed and whose predecessor
+   * runtime is not closed yet (retirement's last step). */
+  predecessorClosePendingRotations(): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='worker' AND state='completed' AND json_extract(moves, '$.prPendingSince') IS NULL AND json_extract(moves, '$.predecessorClosedAt') IS NULL",
+        )
+        .all() as RotationRow[]
+    ).map(rotation);
   }
 
   /** Completed rotations (term or worker) whose PR Watch has not bound the new chat yet. */

@@ -154,6 +154,8 @@ export const SeatWorkerRotationPolicy = z.strictObject({
     .default(SEAT_WORKER_ROTATION_COMPACTIONS),
 });
 export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
+/** What a client may send: `compactions` may be omitted (the default). */
+export type SeatWorkerRotationPolicyInput = z.input<typeof SeatWorkerRotationPolicy>;
 /** The worker default (decision 9), separate from the term default: a seat
  * that never chose follows it, so a term-default change must not move it. */
 export const SEAT_WORKER_ROTATION_CONTEXT_PERCENT = 65;
@@ -305,7 +307,8 @@ export const SeatUpdateInput = z.strictObject({
   /** Owned repositories and merge-order ownership; replaces the list. */
   repositories: SeatRepositories.optional(),
 });
-export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
+/** Input type: a worker policy may omit `compactions`; the store parses it. */
+export type SeatUpdateInput = z.input<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
 export const SeatOrderInput = z.strictObject({
   order: z.array(seatIdInput).max(200),
@@ -691,6 +694,10 @@ export interface NeedsYouItem {
    *   period, with no live member watching them to take them over.
    * worker_held: a worker held for its rotation for 15 min or more while its
    *   successor cannot start; `cancel` ends the rotation and releases it.
+   * worker_rotation_due: a worker due to rotate under a manual worker policy;
+   *   `rotate` starts it.
+   * worker_telos_reassign: a rotated worker's Telos item still names its
+   *   predecessor (decision 6); reassign it with the reviewed replace-owner flow.
    */
   kind:
     | 'approval'
@@ -700,7 +707,9 @@ export interface NeedsYouItem {
     | 'disk'
     | 'merge_ready'
     | 'orphaned_prs'
-    | 'worker_held';
+    | 'worker_held'
+    | 'worker_rotation_due'
+    | 'worker_telos_reassign';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -738,6 +747,10 @@ export interface NeedsYouItem {
   disk?: { freeBytes: number; floorBytes: number; href: string };
   /** kind `worker_held` only: POST `path` (operator) to cancel the rotation. */
   cancel?: { method: 'POST'; path: string };
+  /** kind `worker_rotation_due` only: POST `path` (operator) to rotate the worker now. */
+  rotate?: { method: 'POST'; path: string };
+  /** kind `worker_telos_reassign` only: the item and the chats to swap. */
+  telos?: { itemId: string; fromChatId: string; toChatId: string };
   /**
    * kind `question` only: its live card expired before anyone answered it.
    * Answer it in the chat; it stays here until dismissed in Inbox.
@@ -753,7 +766,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held' | 'worker_rotation'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -1118,6 +1131,9 @@ export interface SeatRotationMoves {
   prIncident?: boolean;
   /** Worker rotations: the flush Incident was resolved by the successor's first report. */
   flushResolved?: boolean;
+  /** Worker rotations: when the retired predecessor's runtime was closed
+   * (after every move landed and it was idle). */
+  predecessorClosedAt?: number | null;
 }
 export interface SeatRotationReceipt {
   /** Handover id shown in the new chat: h-<first 8 hex of the rotation id>. */
@@ -1191,6 +1207,25 @@ export interface SeatRotationStatus {
   rotation: SeatRotation | null;
   /** "Settle and continue" stays disabled until settling a stuck seat turn is supported. */
   settleAvailable: false;
+}
+/**
+ * One worker's rotation state (Seat info's Workers meters, the Rotate action
+ * and the Needs you item for a due manual rotation). Derived at read time.
+ */
+export interface SeatWorkerRotationStatus {
+  chatId: string;
+  /** Context use (0..1), null when not reported. */
+  context: number | null;
+  /** Completed compactions in this generation; null when not reported. */
+  compactions: number | null;
+  /** Due now (automatic seats start it on the next tick). */
+  trigger: SeatRotationTrigger | null;
+  reason: string | null;
+  /** Why a due rotation waits; ineligible: nothing for a successor to continue
+   * (or not observable), so it is shown but never rotated automatically. */
+  waiting: 'min_term' | 'busy' | 'manual' | 'landing' | 'stuck' | 'ineligible' | null;
+  /** The open rotation, or the latest one when none is open. */
+  rotation: SeatRotation | null;
 }
 /**
  * A chat's place in a seat: the current term, a former (read-only) term, or a

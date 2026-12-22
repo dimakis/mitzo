@@ -183,7 +183,8 @@ read. Measured in the PR, not assumed.
 
 `SeatRecord.workerRotation: SeatWorkerRotationPolicy | null` (null means the
 default). `SeatWorkerRotationPolicy` is a **separate** strict schema,
-`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. `SeatRotationPolicy`
+`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90, compactions: 1..50}`
+(`compactions` defaults to 10, so a policy stored before it existed keeps working). `SeatRotationPolicy`
 (terms) stays `auto | manual`, so no term can be switched off by accident. The
 default is `{auto, 65}` (decisions 1 and 2).
 
@@ -223,10 +224,19 @@ shows as due, and the operator starts it (see Approval).
 | Trigger      | When                                                                                             |
 | ------------ | ------------------------------------------------------------------------------------------------ |
 | `context`    | `fraction` at or above the seat's `workerRotation.contextPercent`, at an idle boundary           |
-| `compaction` | a completed compaction since the worker's generation started, at an idle boundary                |
+| `compaction` | the seat's compaction limit (default 10) reached in the worker's generation, at an idle boundary |
 | `stuck`      | not for workers (decision 7); a stuck worker is shown in its runtime state and Needs you instead |
 | `manual`     | the operator taps Rotate worker (Seat info, or the Needs you item for a due manual rotation)     |
 
+- **Compaction limit (activation, 22 Dec 2026):** a worker rotates after the
+  seat's `compactions` limit in one generation, not after its first compaction.
+  Open models misreport their context window (Telos S9), so they compact
+  repeatedly while the meter reads 56–82% and the `context` trigger never fires;
+  the count catches them. The default, 10, is the seat's rule
+  `compaction-rotation-symposium-cap-2026-12-18` (Dimitri, 18 Dec 2026: "any
+  worker past 10 compactions rotates at its next boundary"). A limit of 1 is the
+  original per-compaction rule. Codex chats report no compactions (`null`), so
+  only the `context` trigger applies to them. Terms are unchanged.
 - **Idle boundary:** no turn running, no approval pending (`busy` from the same
   observation). A rotation never starts mid-turn.
 - **Generation start:** the worker's registration time, or the moment its
@@ -774,9 +784,22 @@ the same custody operation applies.
    table, the `rotation` author, the read-only guard and the `seatRetired`
    filter landed early, with idle retirement and orphaned-PR hand-over (term 8
    relaying Dimitri, 10 Dec 2026); see "Worker retirement, orphaned PRs and
-   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage and
-   the runtime close remain.
-5. **UI and activation:** Workers meters, Seat info lineage and the Worker
+   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage landed
+   with B1 (#1643); the activation PR adds its end-to-end test (a two-step
+   lineage) and the runtime close: each tick closes the predecessor of a
+   completed worker rotation once every move landed (PR Watch no longer
+   pending) and it runs no turn, through `closePredecessor` (stop the live
+   runtime, mark the chat inactive, `closedBy: 'auto'`; never removal), recorded
+   as `moves.predecessorClosedAt`. #1675's chat retirement fence joins that port
+   when it lands.
+5. **UI and activation:** server side in the activation PR: `workerRotation:
+true` in composition, the compaction limit, `POST
+/api/seats/:id/workers/:chatId/rotate` (Rotate worker; any policy, since
+   `off` only stops automatic evaluation), per-worker status on `GET
+/api/seats/:id/rotation` (`workers`), and the Needs you items
+   `worker_rotation_due` (manual policy) and `worker_telos_reassign` (for 24 h
+   after a rotation whose row carries a Telos item). The UI follows in its own PR.
+   Originally planned: Workers meters, Seat info lineage and the Worker
    rotation editor (mode and threshold, with the bounds and the warning above
    80%), the manual Rotate action and Needs you items (manual rotation, Telos
    reassignment); switch the default to `auto` at 65%. The schema bounds and

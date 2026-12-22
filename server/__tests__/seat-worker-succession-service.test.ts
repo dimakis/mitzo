@@ -14,6 +14,7 @@ import {
   type SeatWorkerFlushState,
 } from '../seat-rotation.js';
 import type { AuthSession } from '../interactive-auth-core.js';
+import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
 
 // Worker rotation S3b (docs/features/worker-rotation.md): the successor's
 // launch, commit, moves and receipt, the hold's deferral rule, and the
@@ -35,6 +36,7 @@ let resume: ReturnType<typeof vi.fn<(launch: SeatTermLaunch) => Promise<void>>>;
 let movePrWatch: ReturnType<typeof vi.fn<SeatRotationPorts['movePrWatch']>>;
 let moveCheckIns: ReturnType<typeof vi.fn<SeatRotationPorts['moveCheckIns']>>;
 let closeChat: ReturnType<typeof vi.fn<(chatId: string, reason: string) => void>>;
+let closePredecessor: ReturnType<typeof vi.fn<(chatId: string, reason: string) => void>>;
 let deliverFlush: ReturnType<
   typeof vi.fn<NonNullable<SeatRotationPorts['workers']>['deliverFlush']>
 >;
@@ -43,6 +45,8 @@ let service: SeatRotationService;
 let successor: string;
 /** w1 compacted since the observation's start time. */
 let compacted: boolean;
+/** Context use per chat; only w1 is due unless a test says otherwise. */
+let observedContext: Map<string, number>;
 
 /** The launcher prepares `successor` and hands it to onPrepared before dispatch. */
 const prepares = async (launch: SeatTermLaunch) => launch.onPrepared(successor);
@@ -69,6 +73,7 @@ beforeEach(() => {
   authority = auth;
   successor = 'w1-next';
   compacted = false;
+  observedContext = new Map([['w1', 0.9]]);
   configure = vi.fn(() => ({ account: 'same' }));
   start = vi.fn(prepares);
   inspect = vi.fn();
@@ -85,6 +90,7 @@ beforeEach(() => {
     .mockReturnValueOnce({ timers: ['t-1'], queuedMessages: 1, detached: [] })
     .mockReturnValue({ timers: [], queuedMessages: 0, detached: [] });
   closeChat = vi.fn();
+  closePredecessor = vi.fn();
   deliverFlush = vi.fn<NonNullable<SeatRotationPorts['workers']>['deliverFlush']>((input) => {
     flushStates.set(input.deliveryId, 'pending');
   });
@@ -93,12 +99,13 @@ beforeEach(() => {
     launcher: { configure, start, inspect, resume },
     // Only w1 is due; the term never is.
     observe: (chatId) => ({
-      context: chatId === 'w1' ? 0.9 : 0.2,
+      context: observedContext.get(chatId) ?? 0.2,
       compacted: chatId === 'w1' && compacted,
       busy: false,
       stuckSince: null,
     }),
-    authority: () => authority,
+    // Like production: the seat's own operator consent first.
+    authority: (seatId) => (seats.rotationAuthority(seatId) as AuthSession | null) ?? authority,
     handover: () => {
       throw new Error('no term rotation in these tests');
     },
@@ -110,6 +117,7 @@ beforeEach(() => {
       flushState: (id) => flushStates.get(id) ?? 'absent',
       cancelFlush: vi.fn(),
       closeChat,
+      closePredecessor,
     },
     now: () => clock.value,
   };
@@ -530,7 +538,200 @@ describe('onPrepared and the commit', () => {
   });
 });
 
+describe('Rotate worker (the operator starts it) and worker status', () => {
+  it('rotates a worker that is not due, under the operator login, once', async () => {
+    observedContext.set('w1', 0.3);
+    authority = null; // No seat authority yet: the tap's login becomes it.
+    const rotation = service.rotateWorkerNow('cos', 'w1', auth);
+    expect(rotation).toMatchObject({ subject: 'worker', fromChatId: 'w1', trigger: 'manual' });
+    expect(seats.rotationAuthority('cos')).toMatchObject({ id: auth.id });
+    // A second tap (or a tick) reuses the open rotation.
+    expect(service.rotateWorkerNow('cos', 'w1', auth).id).toBe(rotation.id);
+    await vi.waitFor(() => expect(deliverFlush).toHaveBeenCalledTimes(1));
+  });
+
+  it('works for an off seat too: off only stops automatic evaluation', () => {
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'off', contextPercent: 65, compactions: 10 },
+    });
+    expect(service.rotateWorkerNow('cos', 'w1', auth).trigger).toBe('manual');
+  });
+
+  it('refuses a chat that is not a worker of the seat, and a successor that cannot launch', () => {
+    expect(() => service.rotateWorkerNow('cos', 'term-1', auth)).toThrow(
+      expect.objectContaining({ code: 'seat_not_found' }),
+    );
+    configure.mockImplementation(() => {
+      throw new Error('The current term is not a Local Mac ordinary chat');
+    });
+    expect(() => service.rotateWorkerNow('cos', 'w1', auth)).toThrow(
+      expect.objectContaining({
+        code: 'worker_rotation_conflict',
+        details: expect.objectContaining({ cause: 'launch_unavailable' }),
+      }),
+    );
+    expect(deliverFlush).not.toHaveBeenCalled();
+    expect(rotationOf()).toBeNull();
+  });
+
+  it('reports each worker: context, compactions, due state and its rotation', async () => {
+    expect(service.workerStatus('cos')).toEqual([
+      {
+        chatId: 'w1',
+        context: 0.9,
+        compactions: null,
+        trigger: 'context',
+        reason: 'context 90% (rule: 65%)',
+        waiting: null,
+        rotation: null,
+      },
+    ]);
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'manual', contextPercent: 65, compactions: 10 },
+    });
+    expect(service.workerStatus('cos')[0]).toMatchObject({ trigger: null, waiting: 'manual' });
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'off', contextPercent: 65, compactions: 10 },
+    });
+    // Off: still shown (the meters), never due.
+    expect(service.workerStatus('cos')[0]).toMatchObject({
+      context: 0.9,
+      trigger: null,
+      waiting: null,
+    });
+  });
+
+  it('raises one Needs you item per worker due under a manual policy, with the Rotate action', () => {
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'manual', contextPercent: 65, compactions: 10 },
+    });
+    expect(service.dueWorkerItems('cos', clock.value)).toEqual([
+      expect.objectContaining({
+        id: 'worker-rotation-due:cos:w1',
+        kind: 'worker_rotation_due',
+        relation: 'worker',
+        title: 'Worker due to rotate',
+        detail: expect.stringContaining('context 90% (rule: 65%)'),
+        chat: expect.objectContaining({ id: 'w1' }),
+        rotate: { method: 'POST', path: '/api/seats/cos/workers/w1/rotate' },
+      }),
+    ]);
+    // Automatic seats start it themselves: no item.
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
+    });
+    expect(service.dueWorkerItems('cos', clock.value)).toEqual([]);
+  });
+
+  it('asks the operator to reassign a rotated worker’s Telos item for a day (decision 6)', async () => {
+    await service.tick();
+    const rotation = rotationOf();
+    report('w1', { lastReport: 'flushed', telosItemId: '9023449ff7a06d01' });
+    flushStates.set(derivedUuid(`${rotation.id}:flush:1`), 'settled');
+    await service.tick();
+    const completedAt = seats.rotation(rotation.id).receipt!.completedAt;
+    expect(service.dueWorkerItems('cos', clock.value)).toEqual([
+      expect.objectContaining({
+        id: `worker-telos-reassign:cos:${rotation.id}`,
+        kind: 'worker_telos_reassign',
+        chat: expect.objectContaining({ id: 'w1-next' }),
+        telos: { itemId: '9023449ff7a06d01', fromChatId: 'w1', toChatId: 'w1-next' },
+        expiresAt: completedAt + 24 * HOUR,
+      }),
+    ]);
+    expect(service.dueWorkerItems('cos', completedAt + 24 * HOUR)).toEqual([]);
+  });
+});
+
 describe('after the commit', () => {
+  // Retirement (docs/features/worker-rotation.md): once the moves land, the
+  // predecessor's runtime is closed so a retired chat holds no memory.
+  it('closes the predecessor once its moves landed, exactly once', async () => {
+    const rotation = await flushed();
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('completed');
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(1);
+    expect(closePredecessor).toHaveBeenCalledWith('w1', expect.stringContaining('w1-next'));
+    expect(seats.rotationPlan(rotation.id).moves.predecessorClosedAt).toBe(clock.value);
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes peer messages and timers for the retired predecessor to the live end of its lineage', async () => {
+    await flushed();
+    await service.tick();
+    installSeatTermGuard(seats);
+    // A stale replyTo names a message in the predecessor's chat: dropped.
+    expect(
+      routeSeatSend({
+        operation: 'send',
+        recipientConversationId: 'w1',
+        text: 'CI is green on #1518',
+        replyTo: 'old-message',
+      }),
+    ).toEqual({
+      operation: 'send',
+      recipientConversationId: 'w1-next',
+      text: 'CI is green on #1518',
+    });
+    expect(seats.routeRecipient('w1')).toMatchObject({ chatId: 'w1-next', forwardedFrom: 'w1' });
+    // Its successor rotates too: a message to the first chat reaches the newest.
+    successor = 'w1-third';
+    observedContext.set('w1-next', 0.9);
+    clock.value += HOUR;
+    await service.tick();
+    const second = seats.latestWorkerRotation('w1-next')!;
+    report('w1-next', { lastReport: 'flushed' });
+    flushStates.set(derivedUuid(`${second.id}:flush:1`), 'settled');
+    await service.tick();
+    expect(seats.rotation(second.id).state).toBe('completed');
+    expect(seats.routeRecipient('w1')).toMatchObject({ chatId: 'w1-third', forwardedFrom: 'w1' });
+    expect(() => assertSeatTermWritable('w1')).toThrow(/w1-third|rotated/);
+  });
+
+  it('keeps the predecessor open while its PR Watch move is pending', async () => {
+    movePrWatch.mockReturnValue({ moved: [], autoFixRevoked: [], skipped: [], pending: true });
+    await flushed();
+    await service.tick();
+    await service.tick();
+    expect(closePredecessor).not.toHaveBeenCalled();
+    movePrWatch.mockReturnValue({
+      moved: ['sub-1'],
+      autoFixRevoked: [],
+      skipped: [],
+      pending: false,
+    });
+    await service.tick();
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(1);
+  });
+
+  it('never stops a running turn: a busy predecessor is closed at its next idle tick', async () => {
+    await flushed();
+    await service.tick();
+    const observe = ports.observe;
+    ports.observe = (chatId, since) => ({ ...observe(chatId, since), busy: chatId === 'w1' });
+    await service.tick();
+    expect(closePredecessor).not.toHaveBeenCalled();
+    ports.observe = observe;
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a failed close on the next tick without recording it closed', async () => {
+    const rotation = await flushed();
+    await service.tick();
+    closePredecessor.mockImplementationOnce(() => {
+      throw new Error('registry unavailable');
+    });
+    await service.tick();
+    expect(seats.rotationPlan(rotation.id).moves.predecessorClosedAt ?? null).toBeNull();
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(2);
+    expect(seats.rotationPlan(rotation.id).moves.predecessorClosedAt).toBe(clock.value);
+  });
+
   it('retries a pending PR Watch move each tick and opens an Incident after 30 min', async () => {
     movePrWatch.mockReturnValue({ moved: [], autoFixRevoked: [], skipped: [], pending: true });
     const rotation = await flushed();

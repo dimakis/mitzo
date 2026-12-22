@@ -162,6 +162,9 @@ export function needsYouView(input: {
   /** Workers held 15 min or more for a rotation whose successor cannot start
    * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
   heldItems?: (now: number) => NeedsYouItem[];
+  /** Workers due under a manual worker policy, and Telos items to reassign
+   * after a rotation (SeatRotationService.dueWorkerItems); its own source. */
+  rotationItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -209,6 +212,17 @@ export function needsYouView(input: {
     log.error('Held-worker items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'worker_held_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.rotationItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('worker_rotation');
+    log.error('Worker rotation items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'worker_rotation_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });

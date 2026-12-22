@@ -138,7 +138,11 @@ export function createSeatWorkerRotationPorts(deps: {
     'enqueueRotation' | 'cancelRotation' | 'delivery' | 'list'
   >;
   getSession(chatId: string): { isHidden?: boolean; lastSpeakerAt?: number | null } | undefined;
-  upsertSession(meta: { sessionId: string; isActive: boolean; closedBy: 'abandoned' }): void;
+  upsertSession(meta: {
+    sessionId: string;
+    isActive: boolean;
+    closedBy: 'abandoned' | 'auto';
+  }): void;
   /** Running PR Watch subscriptions of the chat. */
   prWatches(chatId: string): number;
   /** A turn is running or waiting for an approval in the chat. */
@@ -207,6 +211,20 @@ export function createSeatWorkerRotationPorts(deps: {
       log.info('Prepared successor chat closed; it ran nothing', {
         stage: 'worker_rotation_commit',
         code: 'worker_successor_closed',
+        chatId,
+        reason,
+        stoppedRuntime: !!live,
+      });
+    },
+    closePredecessor(chatId, reason) {
+      // Its turn is idle (the service checks); stopping the runtime frees its
+      // memory and the chat stays readable, routed to its successor.
+      const live = deps.findLive(chatId);
+      if (live) deps.abort(live.clientId);
+      deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'auto' });
+      log.info('Retired worker chat closed', {
+        stage: 'worker_rotation_retire',
+        code: 'worker_predecessor_runtime_closed',
         chatId,
         reason,
         stoppedRuntime: !!live,

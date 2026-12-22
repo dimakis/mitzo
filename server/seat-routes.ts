@@ -635,6 +635,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
         workerReceipts: deps.seats.workerRotationReceipts(id),
+        workers: rotation?.workerStatus(id) ?? [],
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
@@ -672,6 +673,24 @@ export function seatRouter(deps: SeatRouteDeps) {
       deps.changed?.(id);
     } catch (error) {
       fail(res, error, 'worker_rotation_cancel', id);
+    }
+  });
+  /** Rotate worker (Seat info, Needs you due item): the operator starts the
+   * worker's rotation now; their login becomes the seat's rotation authority.
+   * Idempotent: an open rotation is returned, not doubled. */
+  router.post('/:id/workers/:chatId/rotate', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const chatId = String(req.params.chatId ?? '');
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    const login = operatorLogin(res);
+    if (!login) return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.status(202).json(rotation.rotateWorkerNow(id, chatId, login));
+      deps.changed?.(id);
+    } catch (error) {
+      fail(res, error, 'worker_rotation_start', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

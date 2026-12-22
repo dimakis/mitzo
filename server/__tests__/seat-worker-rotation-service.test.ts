@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SEAT_WORKER_FLUSH_LIMIT_MS, type SeatWorkerRotationPolicy } from '@mitzo/protocol';
+import { SEAT_WORKER_FLUSH_LIMIT_MS, type SeatWorkerRotationPolicyInput } from '@mitzo/protocol';
 import Database from 'better-sqlite3';
 import { SeatStore } from '../seat-store.js';
 import {
@@ -85,6 +85,7 @@ beforeEach(() => {
       if (flushStates.get(deliveryId) === 'pending') flushStates.set(deliveryId, 'refused');
     }),
     closeChat: vi.fn(),
+    closePredecessor: vi.fn(),
   };
   const ports: SeatRotationPorts = {
     seats,
@@ -116,7 +117,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const setPolicy = (workerRotation: SeatWorkerRotationPolicy) =>
+const setPolicy = (workerRotation: SeatWorkerRotationPolicyInput) =>
   seats.updateSeat('cos', { workerRotation, expectedRevision: seats.seat('cos').revision });
 const open = (chatId: string) => seats.openWorkerRotation(chatId);
 const report = (chatId: string, data: Record<string, unknown> = {}) =>

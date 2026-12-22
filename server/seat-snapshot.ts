@@ -58,6 +58,8 @@ function needsYouCounts(view: NeedsYouView) {
     merge_ready: 0,
     orphaned_prs: 0,
     worker_held: 0,
+    worker_rotation_due: 0,
+    worker_telos_reassign: 0,
   };
   const byRelation = { seat: 0, worker: 0, unlinked: 0 };
   for (const item of view.items) {

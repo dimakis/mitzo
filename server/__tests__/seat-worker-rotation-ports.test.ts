@@ -151,4 +151,21 @@ describe('the production worker rotation port', () => {
       closedBy: 'abandoned',
     });
   });
+
+  it('closes a retired predecessor through its runtime, as an automatic close (never removal)', () => {
+    ports.closePredecessor('live', 'Rotated to w1-next (handover h-1)');
+    expect(abort).toHaveBeenCalledWith('client-live');
+    expect(upsertSession).toHaveBeenCalledWith({
+      sessionId: 'live',
+      isActive: false,
+      closedBy: 'auto',
+    });
+    ports.closePredecessor('cold', 'Rotated to w1-next (handover h-1)');
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(upsertSession).toHaveBeenLastCalledWith({
+      sessionId: 'cold',
+      isActive: false,
+      closedBy: 'auto',
+    });
+  });
 });
