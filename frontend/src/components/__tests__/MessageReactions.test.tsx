@@ -1,8 +1,16 @@
 // @vitest-environment jsdom
 import { useContext, useState } from 'react';
-import { MessageActionsContext } from '../../lib/message-actions-context';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from '@testing-library/react';
+import { MessageActionsContext } from '../../lib/message-actions-context';
 import { MessageActions } from '../MessageActions';
 import type { MessageReaction, ReactionChange } from '../../lib/message-reactions';
 
@@ -11,10 +19,12 @@ vi.mock('../../lib/api-fetch', () => ({ apiFetch: (...args: unknown[]) => apiFet
 const { useMessageReactions, useMessageViews } = await import('../../lib/message-reactions');
 
 const message = { messageId: 'a1', role: 'assistant' as const, text: 'Answer', timestamp: 1 };
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 beforeEach(() => apiFetch.mockReset());
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 function Footer() {
@@ -39,35 +49,42 @@ function Harness({ onReact }: { onReact: (change: ReactionChange) => void }) {
     </MessageActions>
   );
 }
-const openMenu = () =>
-  fireEvent.contextMenu(screen.getByText('Answer'), { clientX: 10, clientY: 10 });
+const levels = () => within(screen.getByRole('group', { name: 'React to this message' }));
+
+it('keeps initial focus on Reply and the reactions outside the menu', () => {
+  render(<Harness onReact={vi.fn()} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Message actions' }));
+  expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Reply' }));
+  const menu = screen.getByRole('menu', { name: 'Message actions' });
+  expect(within(menu).queryByRole('button', { name: 'Very good' })).toBeNull();
+  fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+  expect(document.activeElement?.getAttribute('role')).toBe('menuitem');
+});
 
 it('offers exactly four levels; tapping the active one removes it', () => {
   const onReact = vi.fn();
   render(<Harness onReact={onReact} />);
-  openMenu();
-  const levels = screen.getAllByRole('menuitemradio');
-  expect(levels.map((b) => b.getAttribute('aria-label'))).toEqual([
-    'Very good',
-    'Good',
-    "Don't like it",
-    'Very bad',
-  ]);
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Very good' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Message actions' }));
+  expect(
+    levels()
+      .getAllByRole('button')
+      .map((b) => b.getAttribute('aria-label')),
+  ).toEqual(['Very good', 'Good', "Don't like it", 'Very bad']);
+  fireEvent.click(levels().getByRole('button', { name: 'Very good' }));
   expect(onReact).toHaveBeenLastCalledWith({ level: 2 });
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Good' }));
+  fireEvent.click(levels().getByRole('button', { name: 'Good' }));
   expect(onReact).toHaveBeenLastCalledWith({ level: 1 });
   expect(screen.queryByLabelText('Why (optional, one line)')).toBeNull();
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Good' }));
+  fireEvent.click(levels().getByRole('button', { name: 'Good' }));
   expect(onReact).toHaveBeenLastCalledWith(null);
   expect(screen.getByRole('button', { name: 'Message actions' })).toBeDefined();
 });
 
-it('lets a negative reaction add optional tags and a one-line why', () => {
+it('adds tags and a one-line why, now or later, and keeps the ⋯ affordance', () => {
   const onReact = vi.fn();
   render(<Harness onReact={onReact} />);
-  openMenu();
-  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Very bad' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Message actions' }));
+  fireEvent.click(levels().getByRole('button', { name: 'Very bad' }));
   expect(onReact).toHaveBeenLastCalledWith({ level: -2 });
   fireEvent.click(screen.getByRole('button', { name: 'Wrong' }));
   fireEvent.change(screen.getByLabelText('Why (optional, one line)'), {
@@ -79,31 +96,74 @@ it('lets a negative reaction add optional tags and a one-line why', () => {
     tags: ['wrong'],
     why: 'ignored the brief',
   });
-  expect(screen.getByRole('button', { name: 'Message actions, reacted Very bad' })).toBeDefined();
+  const trigger = screen.getByRole('button', { name: 'Message actions, reacted Very bad' });
+  expect(trigger.querySelector('svg')).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit details' }));
+  expect(screen.getByRole('button', { name: 'Wrong', pressed: true })).toBeDefined();
+  expect((screen.getByLabelText('Why (optional, one line)') as HTMLInputElement).value).toBe(
+    'ignored the brief',
+  );
 });
 
-it('reverts an optimistic reaction the server refused', async () => {
+it('reverts only the latest refused change and keeps the server’s final state', async () => {
+  let failFirst!: (r: Response) => void;
   apiFetch
-    .mockResolvedValueOnce(new Response(JSON.stringify({ reactions: {} }), { status: 200 }))
-    .mockResolvedValueOnce(new Response('{}', { status: 503 }));
+    .mockResolvedValueOnce(json({ reactions: {} }))
+    .mockReturnValueOnce(new Promise<Response>((resolve) => (failFirst = resolve)))
+    .mockResolvedValueOnce(json({ current: { level: 2, tags: [], why: null } }))
+    .mockResolvedValueOnce(json({}, 503));
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const { result } = renderHook(() => useMessageReactions('c1'));
   await act(async () => {});
-  await act(() => result.current.react('a1', { level: 2 }));
-  expect(result.current.reactions).toEqual({});
+  let first!: Promise<void>, second!: Promise<void>;
+  act(() => {
+    first = result.current.react('a1', { level: 1 });
+    second = result.current.react('a1', { level: 2 });
+  });
+  expect(result.current.reactions.a1.level).toBe(2);
+  await act(async () => {
+    failFirst(json({}, 503));
+    await first;
+    await second;
+  });
+  // The earlier 👍 failed after ❤️ was queued; ❤️ is what the server holds.
+  expect(result.current.reactions.a1.level).toBe(2);
+  expect(result.current.failed).toBeNull();
+  expect(apiFetch.mock.calls.map((c) => c[1]?.method ?? 'GET')).toEqual(['GET', 'PUT', 'PUT']);
+  await act(() => result.current.react('a1', null));
+  expect(result.current.reactions.a1.level).toBe(2);
   expect(result.current.failed).toBe('a1');
   expect(warn).toHaveBeenCalledWith(
     '[mitzo] Reaction not saved',
     expect.objectContaining({ code: 'reaction_save_failed', messageId: 'a1' }),
   );
-  const [url, init] = apiFetch.mock.calls[1];
-  expect(url).toBe('/api/message-reactions/c1/a1');
-  expect(JSON.parse(init.body)).toMatchObject({ level: 2, requestId: expect.any(String) });
 });
 
-it('records each first view once, batched into one request', async () => {
-  vi.useFakeTimers();
-  apiFetch.mockResolvedValue(new Response('{"recorded":2}', { status: 200 }));
+it('keeps a change made while the chat’s reactions are loading', async () => {
+  let load!: (r: Response) => void;
+  apiFetch
+    .mockReturnValueOnce(new Promise<Response>((resolve) => (load = resolve)))
+    .mockResolvedValueOnce(json({ current: { level: -1, tags: [], why: null } }));
+  const { result } = renderHook(() => useMessageReactions('c1'));
+  let saving!: Promise<void>;
+  act(() => {
+    saving = result.current.react('a1', { level: -1 });
+  });
+  await act(async () => {
+    load(
+      json({
+        reactions: { a1: { level: 2, tags: [], why: null }, a2: { level: 1, tags: [], why: null } },
+      }),
+    );
+  });
+  expect(result.current.reactions.a1.level).toBe(-1);
+  expect(result.current.reactions.a2.level).toBe(1);
+  await act(() => saving);
+  expect(result.current.loadState).toBe('ready');
+});
+
+function stubObserver() {
+  const observed: Element[] = [];
   let notify: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void = () => {};
   vi.stubGlobal(
     'IntersectionObserver',
@@ -111,24 +171,57 @@ it('records each first view once, batched into one request', async () => {
       constructor(callback: typeof notify) {
         notify = callback;
       }
-      observe() {}
+      observe(element: Element) {
+        observed.push(element);
+      }
       unobserve() {}
       disconnect() {}
     },
   );
-  const { result } = renderHook(() => useMessageViews('c1'));
+  return { observed, notify: (entries: Parameters<typeof notify>[0]) => notify(entries) };
+}
+
+it('observes messages registered before the observer exists and batches first views', async () => {
+  vi.useFakeTimers();
+  apiFetch.mockResolvedValue(json({ recorded: 2 }));
+  const io = stubObserver();
+  const { result, rerender } = renderHook(({ id }) => useMessageViews(id), {
+    initialProps: { id: undefined as string | undefined },
+  });
   const [one, two] = [document.createElement('div'), document.createElement('div')];
-  result.current(one, 'a1');
-  result.current(two, 'a2');
-  notify([
+  const observe = result.current;
+  observe(one, 'a1');
+  observe(two, 'a2');
+  rerender({ id: 'c1' });
+  expect(result.current).toBe(observe);
+  expect(io.observed).toEqual([one, two]);
+  io.notify([
     { target: one, isIntersecting: true },
     { target: two, isIntersecting: true },
   ]);
-  notify([{ target: one, isIntersecting: true }]);
+  io.notify([{ target: one, isIntersecting: true }]);
   expect(apiFetch).not.toHaveBeenCalled();
   await act(async () => vi.advanceTimersByTime(3000));
   expect(apiFetch).toHaveBeenCalledTimes(1);
   expect(apiFetch.mock.calls[0][0]).toBe('/api/message-reactions/c1/views');
   expect(JSON.parse(apiFetch.mock.calls[0][1].body)).toEqual({ messageIds: ['a1', 'a2'] });
-  vi.unstubAllGlobals();
+});
+
+it('sends every pending view when the page is hidden', async () => {
+  apiFetch.mockResolvedValue(json({ recorded: 100 }));
+  const io = stubObserver();
+  const { result } = renderHook(() => useMessageViews('c1'));
+  const elements = Array.from({ length: 150 }, (_, i) => {
+    const element = document.createElement('div');
+    result.current(element, `m${i}`);
+    return element;
+  });
+  io.notify(elements.map((target) => ({ target, isIntersecting: true })));
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  await act(async () => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  expect(apiFetch.mock.calls.map(([, init]) => JSON.parse(init.body).messageIds.length)).toEqual([
+    100, 50,
+  ]);
 });

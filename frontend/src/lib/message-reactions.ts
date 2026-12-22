@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  MessageReactionsApiClient,
+  type MessageReaction,
+  type MessageReactionChange,
+  type MessageReactionLevel,
+  type MessageReactionTag,
+} from '@mitzo/client';
 import { apiFetch } from './api-fetch';
 
 /** Operator feedback on agent messages. Never sent to an agent. */
-export type ReactionLevel = 2 | 1 | -1 | -2;
+export type { MessageReaction };
+export type ReactionLevel = MessageReactionLevel;
+export type ReactionTag = MessageReactionTag;
+export type ReactionChange = MessageReactionChange;
 export const REACTIONS: ReadonlyArray<{ level: ReactionLevel; emoji: string; label: string }> = [
   { level: 2, emoji: '❤️', label: 'Very good' },
   { level: 1, emoji: '👍', label: 'Good' },
   { level: -1, emoji: '👎', label: "Don't like it" },
   { level: -2, emoji: '😠', label: 'Very bad' },
 ];
-export const REACTION_TAGS = [
+export const REACTION_TAGS: ReadonlyArray<readonly [ReactionTag, string]> = [
   ['concise', 'Concise'],
   ['caught_it', 'Caught it'],
   ['decision_ready', 'Decision-ready'],
@@ -17,150 +27,188 @@ export const REACTION_TAGS = [
   ['wrong', 'Wrong'],
   ['lazy', 'Lazy'],
   ['sycophantic', 'Sycophantic'],
-] as const;
-export type ReactionTag = (typeof REACTION_TAGS)[number][0];
-export interface MessageReaction {
-  level: ReactionLevel;
-  tags: ReactionTag[];
-  why: string | null;
-}
-export type ReactionChange = { level: ReactionLevel; tags?: ReactionTag[]; why?: string } | null;
+];
 
-const path = (conversationId: string) =>
-  `/api/message-reactions/${encodeURIComponent(conversationId)}`;
+const api = new MessageReactionsApiClient(apiFetch);
+type Reactions = Record<string, MessageReaction>;
+const withValue = (current: Reactions, messageId: string, value: MessageReaction | null) => {
+  const next = { ...current };
+  if (value) next[messageId] = value;
+  else delete next[messageId];
+  return next;
+};
 
-/** The operator's reactions in one chat, with optimistic changes that revert on failure. */
+/**
+ * The operator's reactions in one chat. Changes apply optimistically and are
+ * sent in order per message; only the latest change of a message may settle
+ * or revert it, so the screen follows the server's final state.
+ */
 export function useMessageReactions(conversationId: string | undefined) {
-  const [reactions, setReactions] = useState<Record<string, MessageReaction>>({});
+  const [reactions, setReactions] = useState<Reactions>({});
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [failed, setFailed] = useState<string | null>(null);
+  const confirmed = useRef<Reactions>({});
+  const latest = useRef(new Map<string, number>());
+  const inFlight = useRef(new Map<string, number>());
+  const queues = useRef(new Map<string, Promise<unknown>>());
+  const [attempt, setAttempt] = useState(0);
+  const generation = useRef(0);
+
   useEffect(() => {
+    generation.current += 1;
     setReactions({});
+    setFailed(null);
+    confirmed.current = {};
+    latest.current = new Map();
+    inFlight.current = new Map();
+    queues.current = new Map();
     if (!conversationId) return;
-    let live = true;
-    apiFetch(path(conversationId))
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const body = (await response.json()) as { reactions: Record<string, MessageReaction> };
-        if (live) setReactions(body.reactions);
-      })
-      .catch((error: unknown) =>
+    setLoadState('loading');
+    const controller = new AbortController();
+    api.load(conversationId, controller.signal).then(
+      (loaded) => {
+        confirmed.current = { ...loaded, ...confirmed.current };
+        // A change made while loading wins over the loaded value.
+        setReactions((current) => {
+          let next: Reactions = { ...loaded };
+          for (const [id, count] of inFlight.current)
+            if (count > 0) next = withValue(next, id, current[id] ?? null);
+          return next;
+        });
+        setLoadState('ready');
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted) return;
+        setLoadState('failed');
         console.warn('[mitzo] Reactions not loaded', {
           code: 'reactions_load_failed',
           conversationId,
           error: String(error),
-        }),
-      );
-    return () => {
-      live = false;
-    };
-  }, [conversationId]);
+        });
+      },
+    );
+    return () => controller.abort();
+  }, [conversationId, attempt]);
 
   const react = useCallback(
     async (messageId: string, change: ReactionChange) => {
       if (!conversationId) return;
-      let previous: MessageReaction | undefined;
-      const apply = (value: MessageReaction | undefined) =>
-        setReactions((current) => {
-          previous = current[messageId];
-          const next = { ...current };
-          if (value) next[messageId] = value;
-          else delete next[messageId];
-          return next;
-        });
-      apply(change ? { tags: [], why: null, ...change } : undefined);
+      const owner = generation.current;
+      const seq = (latest.current.get(messageId) ?? 0) + 1;
+      latest.current.set(messageId, seq);
+      inFlight.current.set(messageId, (inFlight.current.get(messageId) ?? 0) + 1);
       setFailed(null);
+      setReactions((current) =>
+        withValue(current, messageId, change ? { tags: [], why: null, ...change } : null),
+      );
+      const send = (queues.current.get(messageId) ?? Promise.resolve()).then(() =>
+        api.react(conversationId, messageId, change, crypto.randomUUID()),
+      );
+      queues.current.set(
+        messageId,
+        send.catch(() => undefined),
+      );
+      // A late reply from a chat the operator has left settles nothing here.
+      const current = () => generation.current === owner && latest.current.get(messageId) === seq;
       try {
-        const response = await apiFetch(
-          `${path(conversationId)}/${encodeURIComponent(messageId)}`,
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ requestId: crypto.randomUUID(), level: null, ...change }),
-          },
-        );
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const saved = await send;
+        if (generation.current !== owner) return;
+        confirmed.current = withValue(confirmed.current, messageId, saved);
+        if (current()) setReactions((state) => withValue(state, messageId, saved));
       } catch (error) {
-        apply(previous);
-        setFailed(messageId);
         console.warn('[mitzo] Reaction not saved', {
           code: 'reaction_save_failed',
           conversationId,
           messageId,
           error: String(error),
         });
+        if (current()) {
+          setReactions((state) =>
+            withValue(state, messageId, confirmed.current[messageId] ?? null),
+          );
+          setFailed(messageId);
+        }
+      } finally {
+        if (generation.current === owner)
+          inFlight.current.set(messageId, (inFlight.current.get(messageId) ?? 1) - 1);
       }
     },
     [conversationId],
   );
-  return { reactions, react, failed };
+  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  return { reactions, react, failed, loadState, reload };
 }
 
 const FLUSH_MS = 3000;
 
-/** First-visibility tracking for agent messages: one observer, deduplicated, batched. */
+/**
+ * First-visibility tracking for agent messages: one observer per chat,
+ * deduplicated and sent in batches. observe(element, id) is stable; React
+ * calls it with null when the message unmounts.
+ */
 export function useMessageViews(conversationId: string | undefined) {
   const seen = useRef(new Set<string>());
   const pending = useRef(new Set<string>());
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const observer = useRef<IntersectionObserver | null>(null);
+  const registered = useRef(new Map<string, Element>());
   const ids = useRef(new WeakMap<Element, string>());
+  const observer = useRef<IntersectionObserver | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flush = useCallback(() => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-    const messageIds = [...pending.current].slice(0, 100);
-    messageIds.forEach((id) => pending.current.delete(id));
+    const messageIds = [...pending.current];
+    pending.current.clear();
     if (!conversationId || !messageIds.length) return;
-    apiFetch(`${path(conversationId)}/views`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messageIds }),
-      keepalive: true,
-    })
-      .then((response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      })
-      .catch((error: unknown) =>
-        console.warn('[mitzo] Message views not recorded', {
-          code: 'message_views_failed',
-          conversationId,
-          count: messageIds.length,
-          error: String(error),
-        }),
-      );
-    if (pending.current.size) timer.current = setTimeout(flush, FLUSH_MS);
+    api.recordViews(conversationId, messageIds).catch((error: unknown) =>
+      console.warn('[mitzo] Message views not recorded', {
+        code: 'message_views_failed',
+        conversationId,
+        count: messageIds.length,
+        error: String(error),
+      }),
+    );
   }, [conversationId]);
 
   useEffect(() => {
     seen.current = new Set();
     pending.current = new Set();
-    if (typeof IntersectionObserver === 'undefined') return;
-    observer.current = new IntersectionObserver(
+    if (!conversationId || typeof IntersectionObserver === 'undefined') return;
+    const current = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           const id = ids.current.get(entry.target);
           if (!entry.isIntersecting || !id || seen.current.has(id)) continue;
           seen.current.add(id);
           pending.current.add(id);
-          observer.current?.unobserve(entry.target);
+          current.unobserve(entry.target);
         }
         if (pending.current.size && !timer.current) timer.current = setTimeout(flush, FLUSH_MS);
       },
       { threshold: 0.5 },
     );
+    observer.current = current;
+    // Messages that mounted before this effect ran are observed now.
+    for (const element of registered.current.values()) current.observe(element);
     const hidden = () => document.visibilityState === 'hidden' && flush();
     document.addEventListener('visibilitychange', hidden);
     return () => {
       document.removeEventListener('visibilitychange', hidden);
-      observer.current?.disconnect();
+      current.disconnect();
       observer.current = null;
       flush();
     };
-  }, [flush]);
+  }, [conversationId, flush]);
 
   return useCallback((element: Element | null, messageId: string) => {
-    if (!element || seen.current.has(messageId)) return;
+    const previous = registered.current.get(messageId);
+    if (previous && previous !== element) {
+      observer.current?.unobserve(previous);
+      registered.current.delete(messageId);
+    }
+    if (!element) return;
+    registered.current.set(messageId, element);
     ids.current.set(element, messageId);
-    observer.current?.observe(element);
+    if (!seen.current.has(messageId)) observer.current?.observe(element);
   }, []);
 }

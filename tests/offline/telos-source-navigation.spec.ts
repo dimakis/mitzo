@@ -1,5 +1,6 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { openChatSetting, settingRow, settingsHome } from '../support/chat-settings';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
@@ -195,6 +196,8 @@ for (const { theme, sourceStatus } of sourceCases)
         return route.fulfill({
           json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
         });
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       if (path.startsWith('/api/')) {
         unexpected.push(path);
         return route.fulfill({

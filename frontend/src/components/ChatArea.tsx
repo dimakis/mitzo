@@ -369,13 +369,13 @@ export function ChatArea({
             ? {
                 current: messageReactions.reactions[message.messageId],
                 failed: messageReactions.failed === message.messageId,
+                unavailable: messageReactions.loadState === 'failed',
+                onRetry: messageReactions.reload,
                 onReact: (change) => void messageReactions.react(message.messageId, change),
               }
             : undefined
         }
-        observeView={
-          reactable ? (element) => observeMessageView(element, message.messageId) : undefined
-        }
+        observeView={reactable ? observeMessageView : undefined}
         message={{
           messageId: message.messageId,
           role: message.role,

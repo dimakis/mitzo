@@ -434,6 +434,15 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Retain message reaction visual evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: message-reaction-visuals-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/offline/**/message-reactions-*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Retain PR Watch visual evidence
         if: always()
         uses: actions/upload-artifact@v7

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MessageReplyContext } from '@mitzo/protocol';
 import type { ReadAloudProps } from './MessageBubble';
@@ -32,11 +32,19 @@ export function MessageActions({
   authorName?: string;
   /** Operator reaction on an agent message; absent for user messages. */
   reaction?: MessageReactionProps;
-  /** Records this agent message's first visibility (batched by the caller). */
-  observeView?: (element: Element | null) => void;
+  /** Stable first-visibility registration for agent messages (batched by the caller). */
+  observeView?: (element: Element | null, messageId: string) => void;
   children: ReactNode;
 }) {
   const reacted = reaction?.current && REACTIONS.find((r) => r.level === reaction.current!.level);
+  const messageId = message.messageId;
+  const ownerRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      owner.current = element;
+      observeView?.(element, messageId);
+    },
+    [observeView, messageId],
+  );
   const owner = useRef<HTMLDivElement>(null),
     panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -88,16 +96,14 @@ export function MessageActions({
       rect = el.getBoundingClientRect();
     el.style.left = Math.max(8, Math.min(menu.x, innerWidth - rect.width - 8)) + 'px';
     el.style.top = Math.max(8, Math.min(menu.y, innerHeight - rect.height - 8)) + 'px';
-    el.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    // Initial focus stays on Reply: Enter must never record a reaction by habit.
+    el.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
   }, [menu]);
   const interactive = (target: EventTarget) =>
     target instanceof Element && !!target.closest(INTERACTIVE);
   return (
     <div
-      ref={(element) => {
-        owner.current = element;
-        observeView?.(element);
-      }}
+      ref={ownerRef}
       className={`message-actions-target${message.role === 'user' ? ' message-actions-target--user' : ''}`}
       tabIndex={onReply ? 0 : undefined}
       aria-label={`Message from ${message.role === 'user' ? 'you' : (authorName ?? 'Mitzo')}`}
@@ -178,13 +184,12 @@ export function MessageActions({
                 open(rect.left, rect.bottom);
               }}
             >
-              {reacted ? (
+              {reacted && (
                 <span className="message-reaction-badge" aria-hidden="true">
                   {reacted.emoji}
                 </span>
-              ) : (
-                <UiIcon name="more" size={16} />
               )}
+              <UiIcon name="more" size={16} />
             </button>
           ) : null
         }
@@ -199,25 +204,22 @@ export function MessageActions({
           <div
             ref={panel}
             className="message-actions-menu"
-            role="menu"
-            aria-label="Message actions"
             onKeyDown={(event) => {
-              // The reaction details own their text field and chips.
-              if (
-                event.key !== 'Escape' &&
-                event.target instanceof Element &&
-                event.target.closest('.message-reaction-details')
-              )
-                return;
+              // The reaction section (outside role=menu) keeps native keys.
+              const inMenu =
+                event.target instanceof Element && !!event.target.closest('[role="menu"]');
               if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
                 close();
+              } else if (event.target instanceof HTMLInputElement) {
+                return;
               } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
                 event.preventDefault();
                 const items = Array.from(
-                    panel.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ??
-                      [],
+                    panel.current?.querySelectorAll<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    ) ?? [],
                   ),
                   at = items.indexOf(document.activeElement as HTMLButtonElement);
                 items[
@@ -227,7 +229,7 @@ export function MessageActions({
                       ? items.length - 1
                       : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
                 ]?.focus();
-              } else if (event.key === 'Tab') close(false);
+              } else if (event.key === 'Tab' && inMenu) close(false);
             }}
           >
             {message.timestamp !== undefined && (
@@ -239,49 +241,51 @@ export function MessageActions({
               </time>
             )}
             {reaction && <MessageReactionPicker key={message.messageId} {...reaction} />}
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                close(false);
-                onReply?.(message);
-              }}
-            >
-              <UiIcon name="back" size={16} />
-              Reply
-            </button>
-            {onForward && (
+            <div className="message-actions-items" role="menu" aria-label="Message actions">
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
                   close(false);
-                  onForward();
+                  onReply?.(message);
                 }}
               >
-                <UiIcon name="share" size={16} />
-                Forward to agents
+                <UiIcon name="back" size={16} />
+                Reply
               </button>
-            )}
-            <button type="button" role="menuitem" onClick={() => void copy(message.text)}>
-              <UiIcon name={copied ? 'check' : 'copy'} size={16} />
-              {copied ? 'Copied' : 'Copy text'}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!readAloud}
-              onClick={() => {
-                if (readAloud) {
-                  if (readAloud.active) readAloud.onStop();
-                  else readAloud.onSpeak(message.text);
-                }
-                close();
-              }}
-            >
-              <UiIcon name="volume" size={16} />
-              {readAloud?.active ? 'Stop reading' : 'Read aloud'}
-            </button>
+              {onForward && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close(false);
+                    onForward();
+                  }}
+                >
+                  <UiIcon name="share" size={16} />
+                  Forward to agents
+                </button>
+              )}
+              <button type="button" role="menuitem" onClick={() => void copy(message.text)}>
+                <UiIcon name={copied ? 'check' : 'copy'} size={16} />
+                {copied ? 'Copied' : 'Copy text'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!readAloud}
+                onClick={() => {
+                  if (readAloud) {
+                    if (readAloud.active) readAloud.onStop();
+                    else readAloud.onSpeak(message.text);
+                  }
+                  close();
+                }}
+              >
+                <UiIcon name="volume" size={16} />
+                {readAloud?.active ? 'Stop reading' : 'Read aloud'}
+              </button>
+            </div>
           </div>
         </MotionPresence>,
         document.body,

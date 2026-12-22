@@ -11,6 +11,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: var(--space-1);
   flex-shrink: 0;
   min-width: var(--control-height);
   min-height: var(--control-height);
@@ -51,7 +52,7 @@
   font-size: var(--text-xs);
   line-height: 1.5;
 }
-.message-actions-menu > button {
+.message-actions-items > button {
   display: flex;
   align-items: center;
   gap: var(--space-3);
@@ -66,14 +67,14 @@
   font: inherit;
   cursor: pointer;
 }
-.message-actions-menu > button:hover {
+.message-actions-items > button:hover {
   background: var(--hover);
 }
-.message-actions-menu > button:disabled {
+.message-actions-items > button:disabled {
   opacity: 0.45;
   cursor: default;
 }
-.message-actions-menu > button:focus-visible {
+.message-actions-items > button:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: -2px;
 }
