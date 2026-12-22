@@ -21,6 +21,7 @@ import {
   validatePath,
 } from './sandbox-authority.js';
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
+import { agentProcessCommand } from './agent-process-tier.js';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -884,9 +885,13 @@ async function runSandboxedCommand(
       // No await between revalidating authority and handing policy to the child.
       authority.verify();
       if (privateHelper) options.beforeSpawn?.();
+      const target = repositoryCommand ? '/bin/sh' : process.execPath;
+      const targetArgs = repositoryCommand ? ['-c', repositoryCommand] : [...workerArgs, settings];
+      // Private helpers are the server's own short reads and keep its tier.
       const child = spawn(
-        repositoryCommand ? '/bin/sh' : process.execPath,
-        repositoryCommand ? ['-c', repositoryCommand] : [...workerArgs, settings],
+        ...(privateHelper
+          ? ([target, targetArgs] as const)
+          : agentProcessCommand(target, targetArgs)),
         {
           cwd: options.cwd,
           env,

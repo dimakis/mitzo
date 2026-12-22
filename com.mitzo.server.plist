@@ -14,6 +14,11 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <!-- Unset, launchd throttles the server to the same tier as its agents'
+         commands, and their CPU load stalls every chat. Agent processes are
+         clamped below this by server/agent-process-tier.ts. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>ThrottleInterval</key>
     <integer>30</integer>
     <key>StandardOutPath</key>
