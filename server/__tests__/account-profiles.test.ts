@@ -13,6 +13,28 @@ import {
 } from '../account-profiles.js';
 import { V2SendMessage } from '@mitzo/protocol';
 
+// Pass-through logger that records structured warnings, so diagnostics
+// emitted by module-level loggers can be asserted.
+const loggedWarnings = vi.hoisted(
+  () => [] as { module: string; message: string; ctx?: Record<string, unknown> }[],
+);
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          loggedWarnings.push({ module, message, ctx });
+          logger.warn(message, ctx);
+        },
+      };
+    },
+  };
+});
+
 const brokerDiscovery = vi.hoisted(() => ({
   ensure: vi.fn(),
   initialize: vi.fn(),
@@ -897,12 +919,23 @@ describe('model image input support', () => {
       // An account missing from the loaded catalog falls back to the reviewed
       // allowlist: a multimodal id resolves permissive with a structured
       // account-unresolved warning, and a text-only id stays conservative.
+      loggedWarnings.length = 0;
       expect(
         modelAcceptsImagesForBinding(
           { accountId: 'absent', provider: 'anthropic-vertex' },
           'claude-sonnet-4-6',
         ),
       ).toBe(true);
+      expect(loggedWarnings).toContainEqual(
+        expect.objectContaining({
+          ctx: expect.objectContaining({
+            code: 'model_modality_account_unresolved',
+            stage: 'model_selection',
+            accountId: 'absent',
+            provider: 'anthropic-vertex',
+          }),
+        }),
+      );
       expect(
         modelAcceptsImagesForBinding(
           { accountId: 'absent', provider: 'anthropic-vertex' },

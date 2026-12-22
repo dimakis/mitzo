@@ -310,12 +310,17 @@ export async function createSdkToolLibrary(
             // history, where they cannot be rewritten afterwards on every
             // runtime: a text-only model receives the reviewed placeholder
             // instead of the bytes.
-            const modelImages = modelAcceptsImagesForBinding(
-              options.session.accountBinding,
-              options.session.model ?? options.session.accountBinding?.model,
-            );
+            // Resolved only when the result carries images, so ordinary text
+            // results never reload the account catalog.
+            const items = codexToolResultContentItems(result);
+            const modelImages =
+              !items.some((item) => item.type !== 'inputText') ||
+              modelAcceptsImagesForBinding(
+                options.session.accountBinding,
+                options.session.model ?? options.session.accountBinding?.model,
+              );
             return copyCallbackOutcome(result, {
-              content: codexToolResultContentItems(result).map((item) => {
+              content: items.map((item) => {
                 if (item.type === 'inputText') return { type: 'text' as const, text: item.text };
                 if (!modelImages) return { type: 'text' as const, text: MODEL_IMAGE_PLACEHOLDER };
                 const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/.exec(item.imageUrl)!;

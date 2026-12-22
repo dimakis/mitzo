@@ -10,6 +10,8 @@ import {
   redactImageBlocks,
   repairSdkSessionHistory,
 } from '../model-input-history.js';
+import { ClaudeProviderSignals } from '../claude-runtime-notices.js';
+import { LIMIT_SESSION, syntheticLimitReply } from './fixtures/claude-usage-limit.js';
 
 const userTurn = (extra: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -379,6 +381,23 @@ describe('createSdkHistoryImageRepair', () => {
     expect(await readFile(join(projectDir, 'session-9.jsonl'), 'utf8')).not.toContain(
       'PRIVATE_BYTES',
     );
+  });
+
+  it('keeps a later unrelated refusal on a text-only model out of the modality diagnosis after a repair', async () => {
+    // The query loop feeds this same flag to the failure classifier as
+    // imageInTurn. Before the repair an invalid_request on a text-only model is
+    // the modality refusal; after a completed repair the history carries no
+    // image, so the same refusal keeps its own (unclassified) diagnosis.
+    const classify = (imageInTurn: boolean) => {
+      const signals = new ClaudeProviderSignals();
+      signals.observe(syntheticLimitReply('invalid_request'), LIMIT_SESSION, 'anthropic-api');
+      return signals.classify({ correlationId: 'turn-2', imageInTurn, modelTextOnly: true });
+    };
+    await writeHistory([userTurn(), assistantTurn()]);
+    const flag = { current: true };
+    expect(classify(flag.current)).toMatchObject({ code: 'model_input_modality_unsupported' });
+    await repairHook(flag)();
+    expect(classify(flag.current)).toBeUndefined();
   });
 
   it('clears the evidence after a clean scan, and keeps it when the history is absent', async () => {

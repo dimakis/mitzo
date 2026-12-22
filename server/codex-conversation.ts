@@ -3260,7 +3260,8 @@ export class CodexConversation {
           savedSourceContext,
           prompt: preparedPrompt,
           images: command.images,
-          modelImages: modelAcceptsImagesForBinding(this.binding, model),
+          // Consulted only for a command that carries images.
+          modelImages: !command.images?.length || modelAcceptsImagesForBinding(this.binding, model),
           sandboxPolicy: this.opts.turnSandboxPolicy,
           nativeExecution: active.nativeExecution,
           reasoningEffort: command.reasoningEffort,
@@ -5292,11 +5293,10 @@ export class CodexConversation {
               throw Error('Reply context unavailable');
             })()
           : input.text);
-      const steerModelImages = modelAcceptsImagesForBinding(
-        this.binding,
-        active.command.model ?? this.binding!.model,
-      );
-      const steerOmitImages = !!input.images?.length && !steerModelImages;
+      // The catalog is consulted only when the steer actually carries images.
+      const steerOmitImages =
+        !!input.images?.length &&
+        !modelAcceptsImagesForBinding(this.binding, active.command.model ?? this.binding!.model);
       const params = {
         threadId: target.threadId,
         expectedTurnId: target.turnId,
