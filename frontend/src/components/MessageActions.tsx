@@ -92,12 +92,20 @@ export function MessageActions({
   }, [menu]);
   useLayoutEffect(() => {
     if (!menu || !panel.current) return;
-    const el = panel.current,
-      rect = el.getBoundingClientRect();
-    el.style.left = Math.max(8, Math.min(menu.x, innerWidth - rect.width - 8)) + 'px';
-    el.style.top = Math.max(8, Math.min(menu.y, innerHeight - rect.height - 8)) + 'px';
+    const el = panel.current;
+    // Unscaled sizes (the open motion scales the box). Re-clamped whenever the
+    // panel grows, e.g. reaction details opening, so it never leaves the viewport.
+    const place = () => {
+      el.style.left = Math.max(8, Math.min(menu.x, innerWidth - el.offsetWidth - 8)) + 'px';
+      el.style.top = Math.max(8, Math.min(menu.y, innerHeight - el.offsetHeight - 8)) + 'px';
+    };
+    place();
     // Initial focus stays on Reply: Enter must never record a reaction by habit.
     el.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    if (typeof ResizeObserver === 'undefined') return;
+    const resized = new ResizeObserver(place);
+    resized.observe(el);
+    return () => resized.disconnect();
   }, [menu]);
   const interactive = (target: EventTarget) =>
     target instanceof Element && !!target.closest(INTERACTIVE);

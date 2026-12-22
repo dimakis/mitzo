@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/message-reactions.tsx')],
@@ -79,10 +80,10 @@ for (const theme of ['dark', 'light'])
     await actions.click();
     await expect(page.getByRole('menuitem', { name: 'Reply' })).toBeFocused();
     const levels = page.getByRole('group', { name: 'React to this message' });
-    for (const label of ['Very good', 'Good', "Don't like it", 'Very bad']) {
-      const box = (await levels.getByRole('button', { name: label, exact: true }).boundingBox())!;
-      expect(box.height).toBeGreaterThanOrEqual(44);
-    }
+    // Measure after the open motion; its scale leaves sub-pixel sizes mid-flight.
+    await expectMotionSettled(page.locator('.message-actions-menu'));
+    for (const label of ['Very good', 'Good', "Don't like it", 'Very bad'])
+      await expectTapTargetHeight(levels.getByRole('button', { name: label, exact: true }));
     await page.screenshot({ path: info.outputPath(`message-reactions-menu-${theme}.png`) });
 
     await levels.getByRole('button', { name: 'Very bad', exact: true }).click();

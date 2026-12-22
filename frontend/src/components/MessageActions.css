@@ -36,6 +36,9 @@
   position: fixed;
   z-index: 120;
   width: min(calc(100vw - var(--space-4)), calc(var(--control-height) * 7));
+  /* Reaction details can make the menu taller than a phone screen. */
+  max-height: calc(100dvh - var(--space-4));
+  overflow-y: auto;
   padding: var(--space-1);
   background: var(--color-surface);
   border: 1px solid var(--color-border);

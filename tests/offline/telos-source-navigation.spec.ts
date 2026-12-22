@@ -88,6 +88,8 @@ for (const { theme, sourceStatus } of sourceCases)
         });
         return route.fulfill({ json: [{ ...data.work.links[0], itemId: 'studio' }] });
       }
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       expect(route.request().method()).toBe('GET');
       if (path === '/api/telos/work/items/studio/record')
         return route.fulfill({ json: data.record });
@@ -196,8 +198,6 @@ for (const { theme, sourceStatus } of sourceCases)
         return route.fulfill({
           json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
         });
-      const reactions = fulfillMessageReactions(route, path);
-      if (reactions) return reactions;
       if (path.startsWith('/api/')) {
         unexpected.push(path);
         return route.fulfill({
