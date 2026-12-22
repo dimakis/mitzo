@@ -130,7 +130,7 @@ describe('seat closing a worker row', () => {
       key: chatId,
       data: { chatId, role: 'w', state: 'busy' },
     });
-    const retire = vi.fn();
+    const retire = vi.fn((_chatId: string): 'retired' | 'gone' => 'retired');
     const closed = createSeatClosedWorkerRetirement({ seats, retire });
     return { seats, write, row, retire, closed };
   };
@@ -186,6 +186,33 @@ describe('seat closing a worker row', () => {
     write([f.row('w5')]);
     write([{ key: 'w5', op: 'close' }]);
     expect(f.closed.reconcile()).toEqual(['w5']);
+    f.seats.close();
+  });
+
+  it('drops a closed chat that no longer exists instead of retrying it every sync', () => {
+    const f = seatFixture();
+    expect(f.closed.reconcile()).toEqual([]);
+    f.write([f.row('w6')]);
+    f.write([{ key: 'w6', op: 'close' }]);
+    f.retire.mockReturnValueOnce('gone');
+    expect(f.closed.reconcile()).toEqual([]);
+    expect(f.closed.reconcile()).toEqual([]);
+    expect(f.retire).toHaveBeenCalledTimes(1);
+    f.seats.close();
+  });
+
+  it('never replays the history of a seat whose first read failed', () => {
+    const f = seatFixture();
+    f.write([f.row('w7')]);
+    f.write([{ key: 'w7', op: 'close' }]);
+    // The seat's first read fails (storage busy), so no cursor is set.
+    vi.spyOn(f.seats, 'ledgerRevisions').mockImplementationOnce(() => {
+      throw Error('SQLITE_BUSY');
+    });
+    expect(f.closed.reconcile()).toEqual([]);
+    // Readable again: it starts from its current revision, not from 0.
+    expect(f.closed.reconcile()).toEqual([]);
+    expect(f.retire).not.toHaveBeenCalled();
     f.seats.close();
   });
 });

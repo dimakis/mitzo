@@ -1195,8 +1195,9 @@ idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
   how many to restart. If the prompt queue is not running, Retire reports
   `prompt_queue_unavailable` rather than apparent success. The seat-close pass
   advances a seat's cursor only after reading it, retries a failed retirement
-  on the next pass, and reads a seat created after start from its first
-  revision. Reassign a closed worker's PRs first (the Workers row of their new
+  on the next pass (a chat that no longer exists is logged once and dropped),
+  and reads a seat created after start from its first revision; a seat present
+  at start never replays its history, even when its first read failed. Reassign a closed worker's PRs first (the Workers row of their new
   owner moves their Watch); a closed owner's Merge queue rows otherwise pass
   to a live watcher or show as watch-lost.
 - **Read-only after a rotation.** Only a rotated worker (lineage with a

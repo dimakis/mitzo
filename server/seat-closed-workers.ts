@@ -24,19 +24,24 @@ const HOST_AUTHORS = new Set<string>([LIFECYCLE_AUTHOR, PR_WATCH_AUTHOR, ROTATIO
  */
 export function createSeatClosedWorkerRetirement(deps: {
   seats: Pick<SeatStore, 'seats' | 'history' | 'ledgerRevisions' | 'memberships'>;
-  retire(chatId: string): void;
+  /** 'gone': the chat no longer exists; final, never retried. Throws to retry. */
+  retire(chatId: string): 'retired' | 'gone';
 }) {
   const cursors = new Map<string, number>();
   const retry = new Set<string>();
-  let started = false;
+  /** Seats present at the first pass: never read from their history, even if
+   * that first read failed (they start from their revision when readable). */
+  let initialSeats: Set<string> | null = null;
   return {
     reconcile(): string[] {
       const closed = new Set<string>(retry);
-      for (const seat of deps.seats.seats()) {
+      const seats = deps.seats.seats();
+      initialSeats ??= new Set(seats.map((seat) => seat.id));
+      for (const seat of seats) {
         if (seat.archivedAt !== null) continue;
         try {
           const current = deps.seats.ledgerRevisions(seat.id).workers;
-          const from = cursors.get(seat.id) ?? (started ? 0 : current);
+          const from = cursors.get(seat.id) ?? (initialSeats.has(seat.id) ? current : 0);
           const found: string[] = [];
           for (let after: number | null = from; after !== null && after < current;) {
             const page = deps.seats.history(seat.id, 'workers', after);
@@ -60,13 +65,19 @@ export function createSeatClosedWorkerRetirement(deps: {
           });
         }
       }
-      started = true;
       const retired: string[] = [];
       for (const chatId of closed) {
         retry.delete(chatId);
         if (deps.seats.memberships(chatId).some((m) => m.role !== 'former_term')) continue;
         try {
-          deps.retire(chatId);
+          if (deps.retire(chatId) === 'gone') {
+            log.info('A closed seat worker no longer exists; nothing to retire', {
+              stage: 'seat_worker_close',
+              code: 'seat_worker_gone',
+              conversationId: chatId,
+            });
+            continue;
+          }
           retired.push(chatId);
         } catch (error) {
           retry.add(chatId);

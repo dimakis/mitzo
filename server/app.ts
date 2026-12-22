@@ -6399,10 +6399,9 @@ seatPrFeedRef.current = createSeatPrFeed({
 let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
 const seatClosedWorkers = createSeatClosedWorkerRetirement({
   seats: seatStore,
-  retire: (chatId) => {
-    const receipt = chatRetirement.retire(chatId, 'seat');
-    if (receipt.status === 'unavailable') throw Error('conversation_unavailable');
-  },
+  // A chat no longer known (deleted or never registered) is final: 'gone'.
+  retire: (chatId) =>
+    chatRetirement.retire(chatId, 'seat').status === 'unavailable' ? 'gone' : 'retired',
 });
 const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
