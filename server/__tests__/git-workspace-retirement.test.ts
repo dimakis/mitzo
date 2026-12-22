@@ -166,6 +166,53 @@ describe('git workspace retirement', () => {
     expect(git(main, 'worktree', 'list', '--porcelain')).not.toContain(linked);
   });
 
+  describe('a retirement that fails before deleting', () => {
+    it('removes its partial snapshot and keeps the workspace when the patch is too large', async () => {
+      const f = await fixture();
+      const path = await f.clone('too-large');
+      await writeFile(join(path, 'README.md'), 'an uncommitted change larger than the limit\n');
+      await expect(
+        retireGitWorkspace(path, {
+          archiveRoot: f.archives,
+          operationId: 'op-big',
+          maxPatchBytes: 16,
+        }),
+      ).rejects.toMatchObject({ code: 'patch_too_large' });
+      expect(await exists(join(f.archives, 'op-big'))).toBe(false);
+      expect(await readFile(join(path, 'README.md'), 'utf8')).toContain('uncommitted change');
+    });
+
+    it('removes its snapshot when the owner withdraws before deletion', async () => {
+      const f = await fixture();
+      const path = await f.clone('withdrawn');
+      await writeFile(join(path, 'README.md'), 'dirty\n');
+      await expect(
+        retireGitWorkspace(path, {
+          archiveRoot: f.archives,
+          operationId: 'op-fence',
+          assertCurrent: async (stage) => {
+            if (stage === 'before-remove') throw new Error('owner changed');
+          },
+        }),
+      ).rejects.toThrow('owner changed');
+      expect(await exists(join(f.archives, 'op-fence'))).toBe(false);
+      expect(await exists(path)).toBe(true);
+    });
+
+    it('never removes a snapshot directory it did not create', async () => {
+      const f = await fixture();
+      const path = await f.clone('collision');
+      await writeFile(join(path, 'README.md'), 'dirty\n');
+      await mkdir(join(f.archives, 'op-taken'), { recursive: true });
+      await writeFile(join(f.archives, 'op-taken', 'manifest.json'), '{}');
+      await expect(
+        retireGitWorkspace(path, { archiveRoot: f.archives, operationId: 'op-taken' }),
+      ).rejects.toMatchObject({ code: 'EEXIST' });
+      expect(await readFile(join(f.archives, 'op-taken', 'manifest.json'), 'utf8')).toBe('{}');
+      expect(await exists(path)).toBe(true);
+    });
+  });
+
   it('keeps unpushed and dirty work as bundle plus patch, never caches, and restores it', async () => {
     const f = await fixture();
     const path = await f.clone('dirty');

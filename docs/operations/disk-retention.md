@@ -194,6 +194,10 @@ Retirement (`server/git-workspace-retirement.ts`) never byte-copies a workspace.
   includes, credential helpers and so on), submodules, locked worktrees and
   over-large ignored data are refused and kept.
 - The workspace is deleted only if a fresh inspection still matches the snapshot.
+- A retirement that fails before anything is deleted removes its own snapshot,
+  so a workspace that is refused on every sweep (for example `patch_too_large`,
+  over 256 MiB of uncommitted changes) does not leave a partial snapshot each
+  time. Once deletion has begun the snapshot is kept, as it may be the only copy.
 
 Owned repository tasks (independent clones and linked worktrees) retire through
 `RepositoryWorkspaces.retireTask`, which journals the snapshot receipt and keeps
