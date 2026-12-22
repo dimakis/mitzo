@@ -36,7 +36,7 @@ export interface SeatRuntimeViewDeps {
   blockedTimers?(seatId: string): SessionTimer[];
   diskFloor?(): DiskFloorReading | undefined;
   /** Worker rotation's Needs you items (manual rotation due, Telos reassign). */
-  rotationItems?(seatId: string, now: number): NeedsYouItem[];
+  rotationItems?(seatId: string, now: number): { items: NeedsYouItem[]; unavailable: boolean };
   changed?(seatId: string): void;
   now?(): number;
 }

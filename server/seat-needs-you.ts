@@ -163,8 +163,9 @@ export function needsYouView(input: {
    * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
   heldItems?: (now: number) => NeedsYouItem[];
   /** Workers due under a manual worker policy, and Telos items to reassign
-   * after a rotation (SeatRotationService.dueWorkerItems); its own source. */
-  rotationItems?: (now: number) => NeedsYouItem[];
+   * after a rotation (SeatRotationService.dueWorkerItems); its own source.
+   * `unavailable`: some worker could not be read, so its item may be missing. */
+  rotationItems?: (now: number) => { items: NeedsYouItem[]; unavailable: boolean };
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -217,7 +218,11 @@ export function needsYouView(input: {
     });
   }
   try {
-    seatItems = seatItems.concat(input.rotationItems?.(now) ?? []);
+    const rotation = input.rotationItems?.(now);
+    seatItems = seatItems.concat(rotation?.items ?? []);
+    // Partial: the readable workers' items stay; the source is still named
+    // (each unreadable worker was logged where it failed).
+    if (rotation?.unavailable) unavailable.push('worker_rotation');
   } catch (error) {
     unavailable.push('worker_rotation');
     log.error('Worker rotation items unavailable for Needs you', {

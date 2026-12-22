@@ -6452,7 +6452,8 @@ const seatRuntimeViews = createSeatRuntimeViews({
   seats: seatStore,
   runtime: { ...seatChatRuntime, activities: () => overviewEmitter?.getSnapshot() ?? [] },
   inbox: notificationCenter,
-  rotationItems: (seatId, now) => seatRotation?.dueWorkerItems(seatId, now) ?? [],
+  rotationItems: (seatId, now) =>
+    seatRotation?.dueWorkerItems(seatId, now) ?? { items: [], unavailable: false },
   sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
   watchCurrent: seatWatchCurrent,
   watches: (chatId) =>

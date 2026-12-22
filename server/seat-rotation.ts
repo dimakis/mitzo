@@ -1706,14 +1706,18 @@ export class SeatRotationService {
    * now), and for a day after a rotation, a Telos item still naming the
    * predecessor (decision 6: the operator reassigns it through the reviewed
    * replace-owner flow; rotation never moves Telos ownership itself).
+   * `unavailable`: a worker could not be read (logged in workerStatus), so
+   * its item may be missing; Needs you names the source instead of hiding it.
    */
-  dueWorkerItems(seatId: string, now: number): NeedsYouItem[] {
+  dueWorkerItems(seatId: string, now: number): { items: NeedsYouItem[]; unavailable: boolean } {
     const seats = this.ports.seats;
     const base = `/api/seats/${encodeURIComponent(seatId)}/workers`;
     // Only a manual policy makes a rotation wait for the operator: skip the
     // per-worker reads otherwise (Needs you runs on every seat read).
     const manual = seats.seat(seatId).workerRotation.mode === 'manual';
-    const due = (manual ? this.workerStatus(seatId) : [])
+    const statuses = manual ? this.workerStatus(seatId) : [];
+    const unavailable = statuses.some((worker) => worker.waiting === 'unavailable');
+    const due = statuses
       .filter((worker) => worker.waiting === 'manual' && !hasOpenRotation(worker))
       .map((worker): NeedsYouItem => ({
         id: `worker-rotation-due:${seatId}:${worker.chatId}`,
@@ -1764,7 +1768,7 @@ export class SeatRotationService {
           },
         ];
       });
-    return [...due, ...telos];
+    return { items: [...due, ...telos], unavailable };
   }
 
   cancelWorkerRotation(seatId: string, chatId: string): SeatRotation {
