@@ -209,8 +209,7 @@ import { JIRA_API_ENDPOINT } from './connections-gateway.js';
 import { HOST_TOOL_INSTRUCTIONS, TOOL_FAILURE_INSTRUCTIONS } from './session-permission-policy.js';
 import { createNativeHooks } from './native-hooks.js';
 import { requestCodexUserInput } from './codex-user-input.js';
-import { loadAccountProfiles, modelAcceptsImagesForBinding } from './account-profiles.js';
-import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
+import { loadAccountProfiles } from './account-profiles.js';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -5003,22 +5002,19 @@ async function sendInitialCodexTurn(options: Options, runtime: CodexConversation
   const dispatchCount = runtime.getTurnDispatchCount();
   try {
     options.session.abortController.signal.throwIfAborted();
-    // Forward-only modality guard: image blocks the selected model cannot read
-    // never enter the Codex runtime's admitted command (its rollout history
-    // cannot be rewritten later), so they are dropped before admission and the
-    // omission is recorded in the prompt text.
-    const modelImages = modelAcceptsImagesForBinding(options.binding, options.model);
-    const images = modelImages ? options.images : undefined;
+    // The command is admitted exactly as frozen: owned admission verifies the
+    // prompt and images against the admitted payload, so rewriting them here
+    // refuses the turn. The forward-only modality guard lives at the request
+    // boundary instead (codexTurnStartParams with modelImages): image blocks a
+    // text-only model cannot read never reach the Codex rollout, and the
+    // omission is recorded in the outgoing prompt text.
     const input = {
       id: options.messageId,
-      prompt:
-        !modelImages && options.images?.length
-          ? `${options.prompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
-          : options.prompt,
+      prompt: options.prompt,
       intent: options.intent,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
-      images,
+      images: options.images,
     };
     // Owned admission persists consumption only after this function returns.
     // Queue first; recovery and provider dispatch belong to the post-commit owner.
