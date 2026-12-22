@@ -829,10 +829,15 @@ export function rowToSession(row: SessionRow): SessionMeta {
     goalId: row.goal_id ?? null,
     telosTaskId: row.telos_task_id ?? null,
     closedBy: (row.closed_by as SessionMeta['closedBy']) ?? null,
-    retired:
-      row.retired_at != null
-        ? { at: row.retired_at, by: row.retired_by === 'seat' ? 'seat' : 'operator' }
-        : null,
+    // Present only on a retired chat (most chats never are).
+    ...(row.retired_at != null
+      ? {
+          retired: {
+            at: row.retired_at,
+            by: row.retired_by === 'seat' ? ('seat' as const) : ('operator' as const),
+          },
+        }
+      : {}),
     lastSpeaker: (row.last_speaker as SessionMeta['lastSpeaker']) ?? null,
     lastSpeakerAt: row.last_speaker_at ?? null,
     state: (row.state as SessionMeta['state']) ?? null,

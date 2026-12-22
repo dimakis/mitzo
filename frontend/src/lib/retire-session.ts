@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { apiFetch } from './api-fetch';
 
 /**
@@ -7,7 +8,7 @@ import { apiFetch } from './api-fetch';
  */
 export async function setSessionRetired(sessionId: string, retired: boolean): Promise<void> {
   const res = await apiFetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/${retired ? 'retire' : 'reopen'}`,
+    retired ? sessionRoutes.retire(sessionId) : sessionRoutes.reopen(sessionId),
     { method: 'POST' },
   );
   if (!res.ok) {
