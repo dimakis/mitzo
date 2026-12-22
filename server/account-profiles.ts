@@ -323,6 +323,24 @@ function routingRevision(profile: z.infer<typeof Profile>): string {
     .digest('hex');
 }
 
+/** Resolve one model's image-input capability for a profile. An operator
+ * declaration on the model itself wins; otherwise the declaration for the same
+ * id on the configured profile applies. Discovery replaces the configured model
+ * list and carries no declaration, so without this fallback an operator-declared
+ * modality would be silently dropped as soon as discovery runs. */
+function profileModelAcceptsImages(
+  profile: { provider: string; models: { id: string; inputModalities?: unknown }[] },
+  model: { id: string; inputModalities?: unknown },
+): boolean {
+  const inputModalities =
+    model.inputModalities ??
+    profile.models.find((candidate) => candidate.id === model.id)?.inputModalities;
+  return modelAcceptsImages(
+    { images: modelCatalogProviderImages(profile.provider) },
+    { id: model.id, inputModalities },
+  );
+}
+
 function supportedModels(profile: z.infer<typeof Profile>, models: z.infer<typeof CatalogModel>[]) {
   // API sessions always expose tools. Nano models reject requests that include
   // tool_search, so reject both current and dated aliases before execution.
@@ -334,10 +352,7 @@ function supportedModels(profile: z.infer<typeof Profile>, models: z.infer<typeo
   // composer can gate attachments without re-deriving modality client-side.
   return admitted.map((model) => ({
     ...model,
-    inputImages: modelAcceptsImages(
-      { images: modelCatalogProviderImages(profile.provider) },
-      model,
-    ),
+    inputImages: profileModelAcceptsImages(profile, model),
   }));
 }
 
@@ -502,10 +517,7 @@ export class AccountProfiles {
             // same derivation the catalog uses, so the composer gates
             // attachments for local Claude/Vertex/API chats without
             // re-deriving modality client-side.
-            inputImages: modelAcceptsImages(
-              { images: modelCatalogProviderImages(profile.provider) },
-              model,
-            ),
+            inputImages: profileModelAcceptsImages(profile, model),
           })),
           modelDiscovery: {
             source: discovered?.models ? ('cached' as const) : ('configured' as const),
@@ -525,14 +537,13 @@ export class AccountProfiles {
     // on this one derived value. Operator-declared inputModalities never
     // cross the boundary; the derived flag carries their effect.
     const projectModel = (
-      provider: string,
       model: {
         id: string;
         label: string;
         reasoningEfforts?: string[];
         defaultReasoningEffort?: string;
-        inputModalities?: unknown;
       },
+      inputImages: boolean,
     ) => ({
       id: model.id,
       label: model.label,
@@ -540,10 +551,7 @@ export class AccountProfiles {
       ...(model.defaultReasoningEffort
         ? { defaultReasoningEffort: model.defaultReasoningEffort }
         : {}),
-      inputImages: modelAcceptsImages(
-        { images: modelCatalogProviderImages(provider) },
-        model as { id: string; inputModalities?: unknown },
-      ),
+      inputImages,
     });
     const subscriptions = this.ordinaryLocalCodexAccounts().map((account) => {
       const profile = this.profiles.find((candidate) => candidate.id === account.accountId)!;
@@ -554,7 +562,7 @@ export class AccountProfiles {
         planType,
         label: profile.label,
         models: structuredClone(discovered?.models ?? profile.models).map((model) =>
-          projectModel(profile.provider, model),
+          projectModel(model, profileModelAcceptsImages(profile, model)),
         ),
         modelDiscovery: {
           source: discovered?.models ? ('cached' as const) : ('configured' as const),
@@ -569,7 +577,8 @@ export class AccountProfiles {
           ...this.ordinaryApiInventory().map((account) => ({
             ...account,
             planType: 'api' as const,
-            models: account.models.map((model) => projectModel('openai', model)),
+            // supportedModels already resolved each model against its profile.
+            models: account.models.map((model) => projectModel(model, model.inputImages)),
           })),
         ]
       : subscriptions;
@@ -1336,10 +1345,7 @@ export class AccountProfiles {
     const entry =
       models.find((candidate) => candidate.id === model) ??
       models.find((candidate) => candidate.id === normalizeModelSpecId(model));
-    return (
-      entry?.inputImages ??
-      modelAcceptsImages({ images: modelCatalogProviderImages(profile.provider) }, { id: model })
-    );
+    return entry?.inputImages ?? profileModelAcceptsImages(profile, { id: model });
   }
 
   resume(binding: AccountBinding): AccountBinding {
