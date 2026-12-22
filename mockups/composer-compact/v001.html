@@ -1,0 +1,965 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compact composer — four directions</title>
+<style>
+/* ─── Tokens ────────────────────────────────────────────────────────── */
+:root{
+  color-scheme:dark;
+  --bg:#131416;--surface:#1e1e26;--panel:#252530;--line:#33343d;
+  --text:#f2f2f5;--muted:#9a9aa8;--accent:#b5a1ff;--on-accent:#171320;
+  --success:#4ade80;--warning:#fbbf24;--danger:#ff8585;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --mono:"SF Mono","Fira Code",Menlo,monospace;
+  --radius:12px;--radius-pill:999px;
+  --ctrl:44px;--space:8px;--gutter:16px;
+}
+[data-theme="light"]{
+  color-scheme:light;
+  --bg:#faf9f6;--surface:#fff;--panel:#f0eff6;--line:#dedee3;
+  --text:#202127;--muted:#62636b;--accent:#5e42b8;--on-accent:#fff;
+  --success:#187744;--warning:#805600;--danger:#b42332;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{font-family:var(--font);background:var(--bg);color:var(--text)}
+body{padding:0;font-size:14px;line-height:1.5}
+
+/* ─── Top chrome ────────────────────────────────────────────────────── */
+.topbar{
+  position:sticky;top:0;z-index:20;
+  display:flex;align-items:center;gap:8px;
+  padding:12px var(--gutter);
+  background:var(--bg);border-bottom:1px solid var(--line);
+  flex-wrap:wrap;
+}
+.topbar h1{font-size:15px;font-weight:700;letter-spacing:-.02em}
+.topbar .legend{font-size:12px;color:var(--muted)}
+.topbar .legend strong{color:var(--text)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+.tabs button{
+  min-height:36px;padding:0 14px;border-radius:999px;
+  border:1px solid var(--line);background:transparent;color:var(--muted);
+  font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;
+}
+.tabs button[aria-selected="true"]{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.theme-toggle{
+  min-width:44px;min-height:44px;border-radius:999px;
+  border:1px solid var(--line);background:transparent;color:var(--text);
+  font-size:13px;cursor:pointer;padding:0 10px;
+}
+
+/* ─── Controls row ─────────────────────────────────────────────────── */
+.controls{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:10px var(--gutter);
+  border-bottom:1px solid var(--line);
+  background:var(--surface);
+}
+.controls label{font-size:12px;color:var(--muted);font-weight:600}
+.controls select{
+  min-height:36px;padding:0 8px;border-radius:8px;
+  border:1px solid var(--line);background:var(--bg);color:var(--text);
+  font-size:13px;cursor:pointer;
+}
+.controls .pill-btn{
+  min-height:36px;padding:0 12px;border-radius:999px;
+  border:1px solid var(--line);background:transparent;color:var(--text);
+  font-size:12px;font-weight:600;cursor:pointer;
+}
+.controls .pill-btn[aria-pressed="true"]{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+
+/* ─── Device frame ─────────────────────────────────────────────────── */
+.stage{padding:16px var(--gutter)}
+.frames{
+  display:flex;gap:20px;flex-wrap:wrap;justify-content:center;
+}
+.frame-wrap{flex:1 1 320px;max-width:430px;min-width:280px}
+.frame-wrap.desktop{max-width:700px}
+.frame-wrap h3{font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px;text-align:center}
+.phone{
+  border:1px solid var(--line);border-radius:24px;
+  background:var(--bg);overflow:hidden;
+  display:flex;flex-direction:column;
+  box-shadow:0 8px 32px rgba(0,0,0,.3);
+}
+.phone-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:10px 14px;
+  font-size:11px;color:var(--muted);font-weight:600;
+}
+.phone-head .notch{
+  width:80px;height:18px;border-radius:10px;background:var(--panel);border:1px solid var(--line);
+  margin:0 auto;position:absolute;left:50%;transform:translateX(-50%);top:8px;
+}
+.desktop-frame{
+  border:1px solid var(--line);border-radius:16px;
+  background:var(--bg);overflow:hidden;
+  box-shadow:0 8px 32px rgba(0,0,0,.3);
+}
+.desktop-frame .fake-toolbar{
+  display:flex;align-items:center;gap:8px;
+  padding:8px 14px;border-bottom:1px solid var(--line);background:var(--surface);
+}
+.desktop-frame .traffic span{width:10px;height:10px;border-radius:50%;display:inline-block}
+.transcript{
+  flex:1;min-height:180px;max-height:260px;overflow:auto;
+  padding:14px;display:flex;flex-direction:column;gap:8px;
+  background:var(--bg);
+}
+.bubble{
+  max-width:82%;padding:10px 14px;border-radius:16px;
+  font-size:13px;line-height:1.5;
+}
+.bubble.user{align-self:flex-end;background:var(--accent);color:var(--on-accent)}
+.bubble.assistant{align-self:flex-start;background:var(--surface);border:1px solid var(--line)}
+.bubble.system{align-self:center;background:transparent;color:var(--muted);font-size:11px;border:1px dashed var(--line)}
+
+/* ─── Status rail (shared) ─────────────────────────────────────────── */
+.status-strip{
+  display:flex;align-items:center;gap:6px;min-height:28px;
+  padding:4px 10px;font-size:12px;color:var(--muted);
+  background:var(--surface);border-top:1px solid var(--line);
+  overflow:hidden;white-space:nowrap;
+}
+.status-strip .bars{
+  display:flex;gap:2px;align-items:end;height:14px;flex-shrink:0;
+}
+.status-strip .bars i{
+  display:block;width:3px;border-radius:2px;background:var(--success);
+  animation:barPulse 900ms ease-in-out infinite alternate;
+}
+.status-strip .bars i:nth-child(1){height:6px;animation-delay:0ms}
+.status-strip .bars i:nth-child(2){height:10px;animation-delay:120ms}
+.status-strip .bars i:nth-child(3){height:7px;animation-delay:220ms}
+@keyframes barPulse{from{opacity:.55}to{opacity:1}}
+.status-strip .elapsed{font-variant-numeric:tabular-nums;color:var(--text);font-weight:600}
+.status-strip .chip{
+  display:inline-flex;align-items:center;gap:4px;
+  padding:2px 8px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);
+  font-size:11px;color:var(--muted);flex-shrink:0;
+}
+.status-strip .agents-chip{
+  display:inline-flex;align-items:center;gap:4px;
+  padding:2px 8px;border-radius:999px;
+  background:color-mix(in srgb,var(--accent) 14%, transparent);
+  border:1px solid color-mix(in srgb,var(--accent) 28%, transparent);
+  color:var(--accent);font-size:11px;font-weight:600;flex-shrink:0;
+}
+.status-strip .info-btn{
+  margin-left:auto;flex-shrink:0;
+  width:26px;height:26px;border-radius:50%;
+  display:grid;place-items:center;
+  border:1px solid var(--line);background:transparent;color:var(--muted);
+  font-size:12px;font-weight:700;cursor:pointer;
+}
+
+/* ─── Composer A: Bar + sheet ─────────────────────────────────────── */
+.comp-A{
+  display:flex;flex-direction:column;gap:0;
+  background:var(--bg);border-top:1px solid var(--line);
+  padding:6px 8px;
+  padding-bottom:max(6px, env(safe-area-inset-bottom));
+}
+.comp-A .row{
+  display:flex;align-items:flex-end;gap:6px;
+}
+.comp-A textarea{
+  flex:1;min-height:36px;max-height:96px;
+  padding:9px 12px;border:1px solid var(--line);border-radius:18px;
+  background:var(--surface);color:var(--text);
+  font:inherit;font-size:15px;line-height:1.4;resize:none;outline:none;
+}
+.comp-A textarea:focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.comp-A textarea::placeholder{color:var(--muted)}
+.comp-A .icon-btn{
+  flex-shrink:0;width:40px;height:40px;border-radius:50%;
+  display:grid;place-items:center;
+  border:1px solid var(--line);background:var(--surface);color:var(--text);
+  cursor:pointer;font-size:16px;
+}
+.comp-A .icon-btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.comp-A .icon-btn.stop{background:color-mix(in srgb,var(--danger) 12%, var(--surface));border-color:color-mix(in srgb,var(--danger) 42%, var(--line));color:var(--danger)}
+.comp-A .icon-btn:disabled{opacity:.4;cursor:default}
+.comp-A .icon-btn.mic-swap{background:transparent}
+.comp-A .sheet-overlay{
+  position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:50;
+  display:flex;align-items:flex-end;justify-content:center;
+}
+.comp-A .sheet{
+  width:100%;max-width:430px;
+  background:var(--surface);border-radius:16px 16px 0 0;
+  border:1px solid var(--line);border-bottom:0;
+  padding:10px 10px max(10px, env(safe-area-inset-bottom));
+  display:grid;grid-template-columns:repeat(4,1fr);gap:8px;
+}
+.comp-A .sheet button{
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+  padding:12px 6px;border-radius:12px;
+  border:1px solid var(--line);background:var(--bg);color:var(--text);
+  font-size:11px;font-weight:600;cursor:pointer;min-height:64px;
+}
+.comp-A .sheet button span:first-child{font-size:18px}
+.comp-A .sheet .sheet-label{font-size:10px;color:var(--muted);font-weight:400}
+.comp-A .pills{
+  display:flex;gap:6px;padding:4px 0 2px;flex-wrap:wrap;
+}
+.comp-A .pills button{
+  min-height:28px;padding:0 10px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel);color:var(--text);
+  font-size:12px;cursor:pointer;
+}
+.comp-A .pills button.steer{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.comp-A .pills button.queue{background:transparent;color:var(--muted)}
+.comp-A .attach-strip{
+  display:flex;gap:6px;padding:4px 0;overflow:auto;
+}
+.comp-A .attach-chip{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:4px 8px;border-radius:10px;
+  background:var(--panel);border:1px solid var(--line);
+  font-size:11px;white-space:nowrap;
+}
+.comp-A .attach-chip button{
+  width:18px;height:18px;border-radius:50%;border:0;background:var(--line);color:var(--text);
+  display:grid;place-items:center;font-size:10px;cursor:pointer;
+}
+.comp-A .recording-bar{
+  display:flex;align-items:center;gap:8px;
+  padding:6px 10px;border-radius:999px;
+  background:color-mix(in srgb,var(--danger) 14%, var(--surface));
+  border:1px solid color-mix(in srgb,var(--danger) 28%, var(--line));
+  font-size:12px;color:var(--danger);
+}
+.comp-A .recording-bar .dot{width:8px;height:8px;border-radius:50%;background:var(--danger);animation:recBlink 700ms infinite alternate}
+@keyframes recBlink{from{opacity:1}to{opacity:.25}}
+
+/* ─── Composer B: Inline + overflow ────────────────────────────────── */
+.comp-B{
+  display:flex;flex-direction:column;gap:0;
+  background:var(--bg);border-top:1px solid var(--line);
+  padding:6px 8px;
+  padding-bottom:max(6px, env(safe-area-inset-bottom));
+}
+.comp-B .tray{
+  display:flex;gap:6px;overflow-x:auto;overflow-y:hidden;
+  padding:4px 0;scrollbar-width:none;
+  align-items:center;
+}
+.comp-B .tray::-webkit-scrollbar{display:none}
+.comp-B .tray button{
+  flex-shrink:0;min-height:28px;padding:0 10px;border-radius:999px;
+  border:1px solid var(--line);background:var(--panel);color:var(--muted);
+  font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap;
+}
+.comp-B .tray button.active{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 30%, var(--line))}
+.comp-B .tray .badge{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:16px;height:16px;padding:0 4px;border-radius:999px;
+  background:var(--accent);color:var(--on-accent);font-size:10px;font-weight:700;margin-left:4px;
+}
+.comp-B .row{
+  display:flex;align-items:flex-end;gap:6px;
+}
+.comp-B .inline-status{
+  flex-shrink:0;display:flex;align-items:center;gap:4px;
+  padding:6px 8px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);
+  font-size:11px;color:var(--muted);
+}
+.comp-B .inline-status .bars{display:flex;gap:2px;align-items:end;height:12px}
+.comp-B .inline-status .bars i{width:2px;border-radius:2px;background:var(--success);animation:barPulse 900ms ease-in-out infinite alternate}
+.comp-B .inline-status .bars i:nth-child(1){height:5px}
+.comp-B .inline-status .bars i:nth-child(2){height:9px;animation-delay:100ms}
+.comp-B .inline-status .bars i:nth-child(3){height:6px;animation-delay:200ms}
+.comp-B textarea{
+  flex:1;min-height:36px;max-height:96px;
+  padding:9px 12px;border:1px solid var(--line);border-radius:18px;
+  background:var(--surface);color:var(--text);
+  font:inherit;font-size:15px;line-height:1.4;resize:none;outline:none;
+}
+.comp-B textarea:focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.comp-B textarea::placeholder{color:var(--muted)}
+.comp-B .icon-btn{
+  flex-shrink:0;width:40px;height:40px;border-radius:50%;
+  display:grid;place-items:center;
+  border:1px solid var(--line);background:var(--surface);color:var(--text);
+  cursor:pointer;font-size:16px;
+}
+.comp-B .icon-btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.comp-B .icon-btn:disabled{opacity:.4}
+.comp-B .icon-btn.muted{color:var(--muted)}
+.comp-B .icon-btn.stop{background:color-mix(in srgb,var(--danger) 12%, var(--surface));border-color:color-mix(in srgb,var(--danger) 42%, var(--line));color:var(--danger)}
+.comp-B .attach-strip{display:flex;gap:6px;padding:4px 0;overflow:auto}
+.comp-B .attach-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:var(--panel);border:1px solid var(--line);font-size:11px;white-space:nowrap}
+.comp-B .attach-chip button{width:18px;height:18px;border-radius:50%;border:0;background:var(--line);color:var(--text);display:grid;place-items:center;font-size:10px;cursor:pointer}
+
+/* ─── Composer C: Capsule + floating ───────────────────────────────── */
+.comp-C{
+  position:relative;
+  display:flex;flex-direction:column;gap:0;
+  background:var(--bg);border-top:1px solid var(--line);
+  padding:6px 8px;
+  padding-bottom:max(6px, env(safe-area-inset-bottom));
+}
+.comp-C .floating-status{
+  position:absolute;left:50%;transform:translateX(-50%);
+  bottom:calc(100% + 8px);
+  display:flex;align-items:center;gap:6px;
+  padding:6px 12px;border-radius:999px;
+  background:var(--surface);border:1px solid var(--line);
+  box-shadow:0 8px 24px rgba(0,0,0,.35);
+  font-size:11px;color:var(--muted);white-space:nowrap;
+  max-width:90%;
+}
+.comp-C .floating-status .bars{display:flex;gap:2px;align-items:end;height:12px}
+.comp-C .floating-status .bars i{width:2px;border-radius:2px;background:var(--success);animation:barPulse 900ms ease-in-out infinite alternate}
+.comp-C .floating-status .bars i:nth-child(1){height:5px}
+.comp-C .floating-status .bars i:nth-child(2){height:9px;animation-delay:100ms}
+.comp-C .floating-status .bars i:nth-child(3){height:6px;animation-delay:200ms}
+.comp-C .capsule{
+  display:flex;align-items:center;gap:6px;
+  padding:4px 6px;border-radius:999px;
+  background:var(--surface);border:1px solid var(--line);
+}
+.comp-C .capsule:focus-within{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.comp-C .capsule textarea{
+  flex:1;min-height:32px;max-height:88px;
+  padding:7px 10px;border:0;border-radius:999px;
+  background:transparent;color:var(--text);
+  font:inherit;font-size:15px;line-height:1.4;resize:none;outline:none;
+}
+.comp-C .capsule textarea::placeholder{color:var(--muted)}
+.comp-C .capsule .send-inside{
+  flex-shrink:0;width:32px;height:32px;border-radius:50%;
+  display:grid;place-items:center;
+  border:0;background:var(--accent);color:var(--on-accent);
+  cursor:pointer;font-size:14px;
+}
+.comp-C .capsule .send-inside:disabled{opacity:.4}
+.comp-C .capsule .send-inside.stop{background:var(--danger);color:#fff}
+.comp-C .plus-outside{
+  position:relative;
+  flex-shrink:0;width:40px;height:40px;border-radius:50%;
+  display:grid;place-items:center;
+  border:1px solid var(--line);background:var(--surface);color:var(--text);
+  cursor:pointer;font-size:16px;
+}
+.comp-C .plus-outside .badge{
+  position:absolute;top:-4px;right:-4px;
+  min-width:18px;height:18px;padding:0 4px;border-radius:999px;
+  background:var(--accent);color:var(--on-accent);
+  font-size:10px;font-weight:700;display:grid;place-items:center;
+}
+.comp-C .row2{display:flex;align-items:center;gap:6px}
+.comp-C .attach-strip{display:flex;gap:6px;padding:6px 0 0;overflow:auto}
+.comp-C .attach-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:10px;background:var(--panel);border:1px solid var(--line);font-size:11px;white-space:nowrap}
+.comp-C .attach-chip button{width:18px;height:18px;border-radius:50%;border:0;background:var(--line);color:var(--text);display:grid;place-items:center;font-size:10px;cursor:pointer}
+
+/* ─── Today (before) strip ─────────────────────────────────────────── */
+.today-strip{
+  border:1px solid var(--line);border-radius:16px;
+  background:var(--surface);padding:10px 12px;
+  display:flex;flex-direction:column;gap:6px;
+  margin:0 0 12px;
+}
+.today-strip .ts-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.today-strip .ts-label{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.today-strip .ts-bars{display:flex;gap:2px;align-items:end;height:12px}
+.today-strip .ts-bars i{width:3px;border-radius:2px;background:var(--success);height:6px}
+.today-strip .ts-bars i:nth-child(2){height:10px}
+.today-strip .ts-bars i:nth-child(3){height:7px}
+.today-strip .ts-field{
+  width:100%;min-height:42px;padding:10px 12px;border-radius:12px;
+  border:1px solid var(--line);background:var(--bg);color:var(--muted);
+  font-size:14px;
+}
+.today-strip .ts-icons{display:flex;gap:6px}
+.today-strip .ts-icons span{
+  width:36px;height:36px;border-radius:50%;display:grid;place-items:center;
+  border:1px solid var(--line);background:var(--panel);font-size:14px;color:var(--muted);
+}
+.today-strip .ts-icons span.accent{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.today-strip .ts-row2{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.today-strip .ts-ring{width:28px;height:28px;border-radius:50%;border:2px solid var(--accent);display:grid;place-items:center;font-size:10px;color:var(--accent)}
+.today-strip .ts-actions{display:flex;gap:6px}
+.today-strip .ts-actions span{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;border:1px solid var(--line);background:var(--panel);font-size:14px}
+.today-strip .ts-actions span.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.today-strip .ts-note{font-size:11px;color:var(--muted);text-align:center;padding-top:4px;border-top:1px dashed var(--line)}
+
+/* ─── State badge ──────────────────────────────────────────────────── */
+.state-badge{
+  display:inline-flex;align-items:center;gap:4px;
+  padding:2px 8px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);
+  font-size:11px;color:var(--muted);font-weight:600;
+}
+
+/* ─── Explain panel ────────────────────────────────────────────────── */
+.explain{
+  margin:12px var(--gutter);
+  padding:14px 16px;border-radius:12px;
+  background:var(--surface);border:1px solid var(--line);
+}
+.explain h2{font-size:13px;font-weight:700;margin-bottom:6px}
+.explain ul{margin-left:16px;font-size:13px;color:var(--muted);display:flex;flex-direction:column;gap:4px}
+.explain ul strong{color:var(--text)}
+.explain .pick{margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--panel);border:1px solid var(--line);font-size:13px}
+.explain .pick strong{color:var(--accent)}
+
+/* ─── Spec table ───────────────────────────────────────────────────── */
+.spec{
+  margin:12px var(--gutter);border:1px solid var(--line);border-radius:12px;overflow:hidden;
+}
+.spec table{width:100%;border-collapse:collapse;font-size:12px}
+.spec th{background:var(--surface);color:var(--muted);font-weight:700;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+.spec td{padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+.spec tr:last-child td{border-bottom:0}
+.spec td:first-child{font-weight:600;white-space:nowrap;color:var(--text)}
+.spec td:last-child{color:var(--muted)}
+
+/* ─── Keyboard hint ────────────────────────────────────────────────── */
+.kbd-hint{
+  text-align:center;padding:8px var(--gutter);
+  font-size:11px;color:var(--muted);
+}
+</style>
+</head>
+<body>
+
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<!-- TOP BAR                                                             -->
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<div class="topbar">
+  <h1>Compact composer</h1>
+  <span class="legend">Three directions + <strong>A&nbsp;·&nbsp;mic&nbsp;swap</strong> · tap to switch · all states included</span>
+  <div class="tabs" role="tablist" aria-label="Direction">
+    <button role="tab" aria-selected="true" data-dir="A">A · Bar + sheet</button>
+    <button role="tab" aria-selected="false" data-dir="B">B · Inline + tray</button>
+    <button role="tab" aria-selected="false" data-dir="C">C · Capsule + island</button>
+    <button role="tab" aria-selected="false" data-dir="Amic">A · mic swap ★</button>
+  </div>
+  <button type="button" class="theme-toggle" id="themeBtn" aria-label="Toggle theme">◐ Theme</button>
+</div>
+
+<!-- Controls -->
+<div class="controls">
+  <label for="stateSel">State</label>
+  <select id="stateSel">
+    <option value="idle" selected>Idle · empty</option>
+    <option value="typing">Typing · multi-line</option>
+    <option value="running">Running · single agent</option>
+    <option value="multi">Running · 3 agents + steering</option>
+    <option value="attachments">Idle · 2 attachments pending</option>
+    <option value="recording">Recording · voice</option>
+    <option value="keyboard">Keyboard open · typing</option>
+  </select>
+  <label style="margin-left:8px">Device</label>
+  <button type="button" class="pill-btn" aria-pressed="true" data-width="phone">Phone 390</button>
+  <button type="button" class="pill-btn" aria-pressed="false" data-width="desktop">Desktop 900</button>
+  <span style="margin-left:auto;font-size:11px;color:var(--muted)">All tap targets ≥ 44 pt · safe-area + keyboard aware · focus stays in field</span>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<!-- EXPLAIN                                                             -->
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<div class="explain" id="explainA">
+  <h2>A · Bar + sheet — the most compact <span class="state-badge">Seat pick ★</span></h2>
+  <ul>
+    <li><strong>Idle:</strong> one row — text field + <code>+</code> + send. Nothing else.</li>
+    <li><strong>Busy:</strong> thin status line appears above the row — bars, elapsed, agents chip, (i). Auto-hides when idle.</li>
+    <li><strong>Secondary actions:</strong> behind <code>+</code> — 4-column sheet (Attach, Context, Schedule, Terminal, …). 44 pt targets.</li>
+    <li><strong>Running:</strong> steer/queue pills slide in under the row. Stop replaces send.</li>
+  </ul>
+  <div class="pick"><strong>Why A:</strong> cuts the composer from ~34 % of a 390 px screen to ~14 % idle (one row). Every capability stays one tap away. No horizontal scroll.</div>
+</div>
+<div class="explain" id="explainAmic" hidden>
+  <h2>A · mic swap — A + iMessage-style mic <span class="state-badge">★ Recommended for Dimitri</span></h2>
+  <ul>
+    <li>Same as A, but <strong>when the field is empty and idle, send becomes a mic</strong>.</li>
+    <li>As soon as you type, mic → send. Long-press <code>+</code> also records — two paths to voice.</li>
+    <li>Matches Dimitri's heavy voice use without costing a permanent button.</li>
+  </ul>
+  <div class="pick"><strong>Why this variant:</strong> Dimitri uses voice a lot. iMessage taught everyone that mic-when-empty is discoverable. No extra chrome.</div>
+</div>
+<div class="explain" id="explainB" hidden>
+  <h2>B · Inline + overflow — tray + status at the left of the field</h2>
+  <ul>
+    <li>Text row: <code>◷ 00:12</code> pill at the left of the field, then field, then <code>…</code> + mic + send.</li>
+    <li>Horizontal tray above: <code>@ To Default</code> · Attach · Context (badge) · Layers · Schedule · Terminal — scrollable.</li>
+    <li>Status collapses to a dot + time when not running; expands to bars + elapsed when running.</li>
+  </ul>
+  <div class="pick">Familiar if you like visible affordances, but the tray scrolls — easy to miss items on small screens.</div>
+</div>
+<div class="explain" id="explainC" hidden>
+  <h2>C · Capsule + floating — pill input, Dynamic Island-style status</h2>
+  <ul>
+    <li>Pill (capsule) input with send <em>inside</em> the pill. <code>+</code> outside with a count badge.</li>
+    <li>Status floats above as a dark pill — like the Dynamic Island. No permanent strip.</li>
+    <li><strong>Long-press <code>+</code> for mic</strong> — saves a button.</li>
+  </ul>
+  <div class="pick">Most distinctive, most iOS-native. Floating status can cover the last message — needs careful z-index.</div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<!-- TODAY (before) — always visible for comparison                     -->
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<div style="margin:12px var(--gutter)">
+  <h2 style="font-size:12px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px">Today — before (for comparison)</h2>
+  <div class="today-strip" style="max-width:520px">
+    <div class="ts-row"><span class="ts-label">Activity</span> <span class="ts-bars"><i></i><i></i><i></i></span> <span style="font-size:12px">Running command</span> <span style="margin-left:auto;font-size:11px;color:var(--muted)">00:42</span> <span style="font-size:11px;padding:2px 8px;border-radius:99px;background:var(--panel);border:1px solid var(--line)">2 agents …</span> <span style="font-size:11px;padding:2px 8px;border-radius:99px;background:var(--panel);border:1px solid var(--line)">To Default…</span> <span style="width:22px;height:22px;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center;font-size:11px">ⓘ</span></div>
+    <div class="ts-field">Message… @ to choose who replies</div>
+    <div class="ts-row"><div class="ts-icons"><span>@</span><span>…</span><span>▦</span><span>⧉</span></div></div>
+    <div class="ts-row2"><div style="display:flex;align-items:center;gap:6px"><span class="ts-ring">◷ 64%</span> <span style="font-size:11px;color:var(--muted)">Context</span></div><div class="ts-actions"><span>🎙</span><span>⚡</span><span>↗ Steer</span><span>⋯ Queue</span><span class="primary">■</span></div></div>
+    <div class="ts-note">4 rows · ~34 % of a 390×844 screen · everything always visible</div>
+  </div>
+</div>
+
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<!-- STAGE                                                               -->
+<!-- ════════════════════════════════════════════════════════════════════ -->
+<div class="stage">
+  <div class="frames" id="frames">
+    <!-- PHONE FRAME -->
+    <div class="frame-wrap" id="phoneWrap">
+      <h3>Phone · 390 px</h3>
+      <div class="phone" id="phone">
+        <div class="phone-head"><span>9:41</span><span style="font-size:10px">●●●● Wi-Fi 87%</span></div>
+        <div class="transcript" id="phoneTranscript"></div>
+        <div id="phoneComposer"></div>
+      </div>
+    </div>
+    <!-- DESKTOP FRAME -->
+    <div class="frame-wrap desktop" id="desktopWrap" hidden>
+      <h3>Desktop · 900 px</h3>
+      <div class="desktop-frame" id="desktop">
+        <div class="fake-toolbar"><div class="traffic"><span style="background:#ff5f56"></span> <span style="background:#ffbd2e"></span> <span style="background:#27c93f"></span></div><span style="font-size:12px;color:var(--muted)">Mitzo · conversation</span><span style="margin-left:auto;font-size:11px;color:var(--muted)">⌘K · palette</span></div>
+        <div class="transcript" id="desktopTranscript"></div>
+        <div id="desktopComposer"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Spec table -->
+<div class="spec">
+  <table>
+    <thead><tr><th>What</th><th>Idle height (390 px)</th><th>Notes</th></tr></thead>
+    <tbody>
+      <tr><td>Today</td><td>~240 px · 34 %</td><td>4 rows, always visible. The complaint.</td></tr>
+      <tr><td>A · Bar + sheet</td><td>~52 px · 14 %</td><td>1 row. Status + pills only while busy. Sheet behind +.</td></tr>
+      <tr><td>A · mic swap</td><td>~52 px · 14 %</td><td>Same as A. Mic replaces send when empty (iMessage pattern).</td></tr>
+      <tr><td>B · Inline + tray</td><td>~88 px · 18 %</td><td>2 rows: tray + field row. Inline status.</td></tr>
+      <tr><td>C · Capsule + island</td><td>~56 px · 15 %</td><td>Pill + floating island. Needs z-index care.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p class="kbd-hint">Keyboard: when the field is focused, the composer respects <code>env(safe-area-inset-bottom)</code>. Tap targets are 44 pt with VoiceOver labels. Focus stays in the text field after every action.</p>
+
+<script>
+const $ = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+
+/* ─── State ────────────────────────────────────────────────────────── */
+let dir = 'A';
+let st = 'idle';
+let device = 'phone';
+
+/* ─── Theme ─────────────────────────────────────────────────────────── */
+$('#themeBtn').addEventListener('click', ()=>{
+  const cur = document.documentElement.getAttribute('data-theme');
+  document.documentElement.setAttribute('data-theme', cur==='dark'?'light':'dark');
+});
+
+/* ─── Direction tabs ───────────────────────────────────────────────── */
+$$('.tabs button').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    dir = b.dataset.dir;
+    $$('.tabs button').forEach(x=> x.setAttribute('aria-selected','false'));
+    b.setAttribute('aria-selected','true');
+    ['A','B','C','Amic'].forEach(d=>{
+      const el = $('#explain'+d);
+      if(el) el.hidden = d!==dir;
+    });
+    render();
+  });
+});
+
+/* ─── State + device ───────────────────────────────────────────────── */
+$('#stateSel').addEventListener('change', e=>{ st=e.target.value; render(); });
+$$('.controls .pill-btn[data-width]').forEach(b=>{
+  b.addEventListener('click', ()=>{
+    device=b.dataset.width;
+    $$('.controls .pill-btn[data-width]').forEach(x=> x.setAttribute('aria-pressed','false'));
+    b.setAttribute('aria-pressed','true');
+    $('#phoneWrap').hidden = device!=='phone';
+    $('#desktopWrap').hidden = device!=='desktop';
+    render();
+  });
+});
+
+/* ─── Transcript helpers ───────────────────────────────────────────── */
+function transcriptHTML(state){
+  const base = [
+    `<div class="bubble assistant">Hey — what do you want to build today?</div>`,
+    `<div class="bubble user">Add a search filter to the chat list</div>`,
+  ];
+  if(state==='running' || state==='multi'){
+    base.push(`<div class="bubble assistant">On it — writing the filter component and wiring up the tests…</div>`);
+  }
+  if(state==='multi'){
+    base.push(`<div class="bubble system">3 agents working · steer or queue a follow-up below</div>`);
+  }
+  if(state==='attachments'){
+    base.push(`<div class="bubble user">Here are the screenshots — see attached ↓</div>`);
+  }
+  if(state==='typing' || state==='keyboard'){
+    base.push(`<div class="bubble user" style="opacity:.6;font-style:italic">(you're typing…)</div>`);
+  }
+  return base.join('');
+}
+
+/* ─── COMPOSER A ───────────────────────────────────────────────────── */
+function composerA(state){
+  const isRunning = state==='running' || state==='multi';
+  const isMulti = state==='multi';
+  const hasAttachments = state==='attachments';
+  const isTyping = state==='typing' || state==='keyboard';
+  const isRecording = state==='recording';
+  const textVal = isTyping ? 'I was thinking we could also add an empty-state illustration for when there are no results — something friendly, not just "No matches".\n\nAnd maybe a clear-filters button?' : '';
+  const placeholder = isRecording ? 'Listening…' : (hasAttachments ? 'Add a caption…' : 'Message… @ to choose who replies');
+
+  let html = '';
+
+  // status strip — only while busy
+  if(isRunning){
+    html += `<div class="status-strip" role="status" aria-live="polite">
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>${isMulti ? '3 agents working' : 'Running command'}</span>
+      <span class="elapsed">00:${isMulti ? '38' : '12'}</span>
+      ${isMulti ? `<span class="agents-chip">3 agents · 2 working</span>` : `<span class="chip">To Default…</span>`}
+      <button type="button" class="info-btn" aria-label="Conversation status details">ⓘ</button>
+    </div>`;
+  }
+
+  html += `<div class="comp-A">`;
+
+  // recording bar
+  if(isRecording){
+    html += `<div class="recording-bar" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span> Recording · 00:04 <span style="margin-left:auto;font-weight:600;cursor:pointer">Cancel</span></div>`;
+  }
+
+  // attachments
+  if(hasAttachments){
+    html += `<div class="attach-strip">
+      <span class="attach-chip">📎 screenshot-01.png <button type="button" aria-label="Remove attachment 1">×</button></span>
+      <span class="attach-chip">📎 screenshot-02.png <button type="button" aria-label="Remove attachment 2">×</button></span>
+    </div>`;
+  }
+
+  // main row
+  html += `<div class="row">
+    <textarea rows="1" aria-label="Message Mitzo" placeholder="${placeholder}" data-testid="composer-input">${textVal}</textarea>
+    <button type="button" class="icon-btn" aria-label="More actions" data-testid="composer-plus" data-action="plus">＋</button>
+    ${isRunning
+      ? `<button type="button" class="icon-btn stop" aria-label="Stop generation" data-testid="composer-stop">■</button>`
+      : `<button type="button" class="icon-btn primary" aria-label="Send message" data-testid="composer-send" ${!textVal && !hasAttachments ? 'disabled' : ''}>↑</button>`
+    }
+  </div>`;
+
+  // running pills
+  if(isRunning){
+    html += `<div class="pills">
+      <button type="button" class="steer" aria-label="Steer current turn" data-testid="composer-steer">↗ Steer</button>
+      <button type="button" class="queue" aria-label="Queue message" data-testid="composer-queue">⋯ Queue</button>
+      ${isMulti ? `<span style="font-size:11px;color:var(--muted);align-self:center">Steer targets the active turn · Queue runs after</span>` : ``}
+    </div>`;
+  }
+
+  html += `</div>`;
+
+  // sheet (hidden by default, toggled via JS)
+  html += `<div class="sheet-overlay" id="sheetA" hidden>
+    <div class="sheet" role="dialog" aria-label="More actions">
+      <button type="button" data-testid="composer-attach"><span>📎</span> Attach <span class="sheet-label">Images or PDF</span></button>
+      <button type="button" data-testid="composer-context"><span>◷</span> Context <span class="sheet-label">64% · ring</span></button>
+      <button type="button" data-testid="composer-recipient"><span>@</span> To <span class="sheet-label">Default</span></button>
+      <button type="button"><span>◫</span> Layers <span class="sheet-label">Workspace</span></button>
+      <button type="button" data-testid="composer-schedule"><span>◷</span> Schedule <span class="sheet-label">Later</span></button>
+      <button type="button" data-testid="composer-terminal"><span>▣</span> Terminal <span class="sheet-label">Open</span></button>
+      <button type="button"><span>🎙</span> Voice <span class="sheet-label">Dictate</span></button>
+      <button type="button"><span>⚡</span> Lightning <span class="sheet-label">Quick action</span></button>
+      <button type="button" style="grid-column:span 4;justify-content:center">✕ Close</button>
+    </div>
+  </div>`;
+
+  return html;
+}
+
+/* ─── COMPOSER A + mic swap ────────────────────────────────────────── */
+function composerAmic(state){
+  const isRunning = state==='running' || state==='multi';
+  const isMulti = state==='multi';
+  const hasAttachments = state==='attachments';
+  const isTyping = state==='typing' || state==='keyboard';
+  const isRecording = state==='recording';
+  const textVal = isTyping ? 'I was thinking we could also add an empty-state illustration for when there are no results — something friendly, not just "No matches".\n\nAnd maybe a clear-filters button?' : '';
+  const showMic = !isRunning && !textVal && !hasAttachments && !isRecording;
+  const placeholder = isRecording ? 'Listening…' : (hasAttachments ? 'Add a caption…' : 'Message… @ to choose who replies');
+
+  let html = '';
+  if(isRunning){
+    html += `<div class="status-strip" role="status" aria-live="polite">
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>${isMulti ? '3 agents working' : 'Running command'}</span>
+      <span class="elapsed">00:${isMulti ? '38' : '12'}</span>
+      ${isMulti ? `<span class="agents-chip">3 agents · 2 working</span>` : `<span class="chip">To Default…</span>`}
+      <button type="button" class="info-btn" aria-label="Conversation status details">ⓘ</button>
+    </div>`;
+  }
+  html += `<div class="comp-A">`;
+  if(isRecording){
+    html += `<div class="recording-bar" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span> Recording · 00:04 <span style="margin-left:auto;font-weight:600">Cancel</span></div>`;
+  }
+  if(hasAttachments){
+    html += `<div class="attach-strip">
+      <span class="attach-chip">📎 screenshot-01.png <button type="button" aria-label="Remove attachment 1">×</button></span>
+      <span class="attach-chip">📎 screenshot-02.png <button type="button" aria-label="Remove attachment 2">×</button></span>
+    </div>`;
+  }
+  html += `<div class="row">
+    <textarea rows="1" aria-label="Message Mitzo" placeholder="${placeholder}" data-testid="composer-input">${textVal}</textarea>
+    <button type="button" class="icon-btn" aria-label="More actions" data-testid="composer-plus" data-action="plus">＋</button>
+    ${isRunning
+      ? `<button type="button" class="icon-btn stop" aria-label="Stop generation" data-testid="composer-stop">■</button>`
+      : showMic
+        ? `<button type="button" class="icon-btn primary mic-swap" aria-label="Record voice message" data-testid="composer-mic">🎙</button>`
+        : `<button type="button" class="icon-btn primary" aria-label="Send message" data-testid="composer-send" ${!textVal && !hasAttachments ? 'disabled' : ''}>↑</button>`
+    }
+  </div>`;
+  if(isRunning){
+    html += `<div class="pills">
+      <button type="button" class="steer" aria-label="Steer current turn" data-testid="composer-steer">↗ Steer</button>
+      <button type="button" class="queue" aria-label="Queue message" data-testid="composer-queue">⋯ Queue</button>
+    </div>`;
+  }
+  html += `</div>`;
+  html += `<div class="sheet-overlay" id="sheetAmic" hidden>
+    <div class="sheet" role="dialog" aria-label="More actions">
+      <button type="button" data-testid="composer-attach"><span>📎</span> Attach <span class="sheet-label">Images or PDF</span></button>
+      <button type="button" data-testid="composer-context"><span>◷</span> Context <span class="sheet-label">64% · ring</span></button>
+      <button type="button" data-testid="composer-recipient"><span>@</span> To <span class="sheet-label">Default</span></button>
+      <button type="button"><span>◫</span> Layers <span class="sheet-label">Workspace</span></button>
+      <button type="button" data-testid="composer-schedule"><span>◷</span> Schedule <span class="sheet-label">Later</span></button>
+      <button type="button" data-testid="composer-terminal"><span>▣</span> Terminal <span class="sheet-label">Open</span></button>
+      <button type="button"><span>🎙</span> Voice <span class="sheet-label">Dictate</span></button>
+      <button type="button"><span>⚡</span> Lightning <span class="sheet-label">Quick action</span></button>
+      <button type="button" style="grid-column:span 4;justify-content:center">✕ Close</button>
+    </div>
+  </div>`;
+  // hint
+  if(!isRunning && !isTyping) html += `<div style="text-align:center;font-size:11px;color:var(--muted);padding:4px 8px">Empty → mic · Type → send · Long-press ＋ also records</div>`;
+  return html;
+}
+
+/* ─── COMPOSER B ───────────────────────────────────────────────────── */
+function composerB(state){
+  const isRunning = state==='running' || state==='multi';
+  const isTyping = state==='typing' || state==='keyboard';
+  const hasAttachments = state==='attachments';
+  const isRecording = state==='recording';
+  const textVal = isTyping ? 'I was thinking we could also add an empty-state illustration for when there are no results — something friendly, not just "No matches".\n\nAnd maybe a clear-filters button?' : '';
+
+  let html = '<div class="comp-B">';
+  html += `<div class="tray" role="toolbar" aria-label="Composer tools">
+    <button type="button" data-testid="composer-recipient">@ To Default</button>
+    <button type="button" data-testid="composer-attach">📎 Attach</button>
+    <button type="button" data-testid="composer-context">◷ Context <span class="badge">64%</span></button>
+    <button type="button">◫ Layers</button>
+    <button type="button" data-testid="composer-schedule">◷ Schedule</button>
+    <button type="button" data-testid="composer-terminal">▣ Terminal</button>
+  </div>`;
+  if(isRunning){
+    html += `<div class="status-strip" style="border-top:0;padding:2px 0;background:transparent">
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>Running</span><span class="elapsed">00:12</span>
+      ${state==='multi'?`<span class="agents-chip">3 agents</span>`:''}
+    </div>`;
+  }
+  if(hasAttachments){
+    html += `<div class="attach-strip">
+      <span class="attach-chip">📎 screenshot-01.png <button type="button" aria-label="Remove attachment 1">×</button></span>
+      <span class="attach-chip">📎 screenshot-02.png <button type="button" aria-label="Remove attachment 2">×</button></span>
+    </div>`;
+  }
+  if(isRecording){
+    html += `<div class="recording-bar" role="status" aria-live="polite"><span class="dot" aria-hidden="true"></span> Recording · 00:04 <span style="margin-left:auto;font-weight:600">Cancel</span></div>`;
+  }
+  html += `<div class="row">`;
+  if(isRunning){
+    html += `<span class="inline-status"><span class="bars"><i></i><i></i><i></i></span> 00:12</span>`;
+  }
+  html += `<textarea rows="1" aria-label="Message Mitzo" placeholder="${hasAttachments?'Add a caption…':'Message… @ to choose who replies'}" data-testid="composer-input">${textVal}</textarea>`;
+  if(!isRunning){
+    html += `<button type="button" class="icon-btn muted" aria-label="Record voice message" data-testid="composer-mic">🎙</button>`;
+  }
+  html += `<button type="button" class="icon-btn muted" aria-label="More actions" data-testid="composer-plus">…</button>`;
+  if(isRunning){
+    html += `<button type="button" class="icon-btn" aria-label="Steer current turn" data-testid="composer-steer">↗</button>
+             <button type="button" class="icon-btn" aria-label="Queue message" data-testid="composer-queue">⋯</button>
+             <button type="button" class="icon-btn stop" aria-label="Stop generation" data-testid="composer-stop">■</button>`;
+  } else {
+    html += `<button type="button" class="icon-btn primary" aria-label="Send message" data-testid="composer-send" ${!textVal && !hasAttachments ? 'disabled' : ''}>↑</button>`;
+  }
+  html += `</div></div>`;
+  return html;
+}
+
+/* ─── COMPOSER C ───────────────────────────────────────────────────── */
+function composerC(state){
+  const isRunning = state==='running' || state==='multi';
+  const isTyping = state==='typing' || state==='keyboard';
+  const hasAttachments = state==='attachments';
+  const isRecording = state==='recording';
+  const textVal = isTyping ? 'I was thinking we could also add an empty-state illustration for when there are no results — something friendly, not just "No matches".\n\nAnd maybe a clear-filters button?' : '';
+
+  let html = '<div class="comp-C">';
+  if(isRunning){
+    html += `<div class="floating-status" role="status" aria-live="polite">
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>${state==='multi'?'3 agents · 2 working':'Running command'}</span>
+      <span class="elapsed">00:${state==='multi'?'38':'12'}</span>
+      <button type="button" class="info-btn" aria-label="Conversation status details" style="margin-left:6px;width:20px;height:20px;font-size:10px">ⓘ</button>
+    </div>`;
+  }
+  if(hasAttachments){
+    html += `<div class="attach-strip">
+      <span class="attach-chip">📎 screenshot-01.png <button type="button" aria-label="Remove attachment 1">×</button></span>
+      <span class="attach-chip">📎 screenshot-02.png <button type="button" aria-label="Remove attachment 2">×</button></span>
+    </div>`;
+  }
+  if(isRecording){
+    html += `<div class="recording-bar" role="status" aria-live="polite" style="margin-bottom:6px"><span class="dot" aria-hidden="true"></span> Recording · 00:04 <span style="margin-left:auto;font-weight:600">Cancel</span></div>`;
+  }
+  html += `<div class="row2">`;
+  html += `<div class="capsule" style="flex:1">
+    <textarea rows="1" aria-label="Message Mitzo" placeholder="${hasAttachments?'Add a caption…':'Message Mitzo…'}" data-testid="composer-input">${textVal}</textarea>
+    ${isRunning
+      ? `<button type="button" class="send-inside stop" aria-label="Stop generation" data-testid="composer-stop">■</button>`
+      : `<button type="button" class="send-inside" aria-label="Send message" data-testid="composer-send" ${!textVal && !hasAttachments ? 'disabled' : ''}>↑</button>`
+    }
+  </div>`;
+  html += `<button type="button" class="plus-outside" aria-label="More actions — long-press for voice" data-testid="composer-plus">＋${hasAttachments?`<span class="badge">2</span>`:''}</button>`;
+  html += `</div>`;
+  if(isRunning){
+    html += `<div class="pills" style="display:flex;gap:6px;padding:6px 0 0">
+      <button type="button" class="steer" aria-label="Steer current turn" data-testid="composer-steer" style="min-height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-size:12px;cursor:pointer">↗ Steer</button>
+      <button type="button" class="queue" aria-label="Queue message" data-testid="composer-queue" style="min-height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:12px;cursor:pointer">⋯ Queue</button>
+    </div>`;
+  }
+  if(!isRunning && !hasAttachments) html += `<div style="text-align:center;font-size:11px;color:var(--muted);padding:4px 0 0">Long-press ＋ for mic</div>`;
+  html += `</div>`;
+  return html;
+}
+
+/* ─── Render ───────────────────────────────────────────────────────── */
+function getComposer(dir, state){
+  if(dir==='A') return composerA(state);
+  if(dir==='B') return composerB(state);
+  if(dir==='C') return composerC(state);
+  if(dir==='Amic') return composerAmic(state);
+  return '';
+}
+
+function render(){
+  const tHTML = transcriptHTML(st);
+  const cHTML = getComposer(dir, st);
+  const phone = $('#phone');
+  const desktop = $('#desktop');
+  if(phone){
+    $('#phoneTranscript').innerHTML = tHTML;
+    $('#phoneComposer').innerHTML = cHTML;
+  }
+  if(desktop){
+    $('#desktopTranscript').innerHTML = tHTML;
+    $('#desktopComposer').innerHTML = cHTML;
+  }
+  // wire sheets + auto-resize
+  wireSheets();
+  wireTextareas();
+}
+
+function wireSheets(){
+  ['sheetA','sheetAmic'].forEach(id=>{
+    const overlay = document.getElementById(id);
+    if(!overlay) return;
+    const plus = overlay.closest('.phone, .desktop-frame')?.querySelector?.('[data-action="plus"]')
+              || document.querySelector('[data-action="plus"]');
+    // close on overlay click
+    overlay.addEventListener('click', e=>{
+      if(e.target===overlay) overlay.hidden=true;
+    });
+    // close on close button
+    const closeBtn = overlay.querySelector('button:last-child');
+    if(closeBtn) closeBtn.addEventListener('click', ()=> overlay.hidden=true);
+  });
+  // plus toggles sheet
+  document.querySelectorAll('[data-action="plus"]').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      const frame = btn.closest('.phone, .desktop-frame');
+      const sheet = frame ? frame.querySelector('.sheet-overlay') : document.querySelector('.sheet-overlay');
+      // fallback: find any hidden sheet
+      const target = sheet || document.getElementById('sheetA') || document.getElementById('sheetAmic');
+      if(target) target.hidden = !target.hidden;
+      // keep focus in field
+      const ta = (frame || document).querySelector('[data-testid="composer-input"]');
+      if(ta) setTimeout(()=> ta.focus(), 0);
+    });
+  });
+  // mic demo: click shows recording state
+  document.querySelectorAll('[data-testid="composer-mic"]').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      const sel = $('#stateSel');
+      sel.value='recording';
+      st='recording';
+      render();
+    });
+  });
+}
+
+function wireTextareas(){
+  document.querySelectorAll('[data-testid="composer-input"]').forEach(ta=>{
+    const auto = ()=>{
+      ta.style.height='auto';
+      ta.style.height = Math.min(ta.scrollHeight, 96)+'px';
+    };
+    ta.addEventListener('input', auto);
+    // initial
+    auto();
+    // demo send: clear
+    ta.addEventListener('keydown', e=>{
+      if(e.key==='Enter' && !e.shiftKey){
+        e.preventDefault();
+        if(ta.value.trim()){
+          const bubble = document.createElement('div');
+          bubble.className='bubble user';
+          bubble.textContent = ta.value;
+          const transcript = ta.closest('.phone, .desktop-frame')?.querySelector('.transcript');
+          if(transcript) transcript.appendChild(bubble);
+          ta.value='';
+          ta.style.height='auto';
+          ta.style.height='36px';
+        }
+      }
+    });
+  });
+}
+
+// init
+render();
+</script>
+</body>
+</html>

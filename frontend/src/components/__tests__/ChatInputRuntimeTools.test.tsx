@@ -79,6 +79,7 @@ it.each(['/chat?draft=runtime-tools', '/chat/host-chat'])(
     fireEvent.change(screen.getByRole('textbox', { name: 'Message Mitzo' }), {
       target: { value: '/mockup Retained host draft' },
     });
+    fireEvent.click(screen.getByTestId('composer-plus'));
     fireEvent.click(screen.getByRole('link', { name: 'Terminal' }));
     fireEvent.click(await screen.findByRole('link', { name: 'Back to chat' }));
     await waitFor(() =>
@@ -121,6 +122,7 @@ it.each([undefined, 'host-chat'])(
         })}
       />,
     );
+    fireEvent.click(screen.getByTestId('composer-plus'));
     const commands = screen.getByRole('button', { name: 'Commands' });
     expect(commands).toBeEnabled();
     expect(screen.getByRole('link', { name: 'Terminal' })).toHaveAttribute(

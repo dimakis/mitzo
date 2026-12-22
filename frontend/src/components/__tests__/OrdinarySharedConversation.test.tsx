@@ -527,8 +527,10 @@ it('retains the original context wheel, microphone and resource controls through
   const f = fixture(true, undefined, 'Architect');
   const h = render(f.tree());
   const input = screen.getByRole('textbox');
+  fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
   const wheel = screen.getByRole('button', { name: 'Token usage' });
   const mic = screen.getByRole('button', { name: 'Record voice message' });
+  fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
   f.join();
   await poll();
   const recipients = await screen.findByRole('button', { name: 'Choose who replies' });
@@ -539,6 +541,7 @@ it('retains the original context wheel, microphone and resource controls through
   const release = f.delayStatus();
   h.rerender(f.tree({ ...chat, running: true }, 'desktop', false));
   expect(screen.getByRole('textbox')).toBe(input);
+  fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
   const sharedWheel = screen.getByRole('button', { name: 'Token usage' });
   expect(sharedWheel.classList.contains('conversation-context-wheel')).toBe(true);
   expect(sharedWheel).not.toBe(wheel);
@@ -548,8 +551,15 @@ it('retains the original context wheel, microphone and resource controls through
   expect(within(contextDialog).getByText('Architect')).toBeTruthy();
   expect(within(contextDialog).getByText('Reviewer')).toBeTruthy();
   fireEvent.click(within(contextDialog).getByRole('button', { name: 'Close' }));
+  // Reopen sheet: Token usage click may have closed it via context dialog interaction
+  if (!screen.queryByRole('button', { name: 'Record voice message' })) {
+    fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
+  }
   fireEvent.click(mic);
   expect(f.voice.startRecording).toHaveBeenCalledOnce();
+  if (!screen.queryByRole('link', { name: 'Terminal' })) {
+    fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
+  }
   expect(screen.getByRole('link', { name: 'Terminal' })).toBeTruthy();
   release();
   await poll();
@@ -734,6 +744,7 @@ it('retains ordinary attachment previews and enables screenshot delivery while k
     ),
   );
   expect(screen.queryByRole('button', { name: 'Refresh conversation' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
   expect(screen.getByRole('link', { name: 'Terminal' }).getAttribute('href')).toBe(
     '/terminal?sessionId=architect',
   );
