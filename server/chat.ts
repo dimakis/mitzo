@@ -5717,6 +5717,14 @@ export async function prepareOwnedCodexChat(
             onTurnStart: notifyTurnStart,
             onTurnEnd: notifyTurnEnd,
             onSuccessfulAccountUse: (binding) => getAccountUseStore().record(binding),
+            // Trace-only identity of this owned command, as the SDK loop records
+            // it, so each turn (and an operator reaction on it) names its model.
+            turnTraceAttributes: () => ({
+              'mitzo.route': expected.binding.account.provider,
+              'mitzo.account.id': expected.binding.account.accountId,
+              'gen_ai.request.model': expected.selection.model,
+              'mitzo.command.id': commandId,
+            }),
           },
         );
       } catch (error) {
@@ -8081,6 +8089,9 @@ export async function startOwnedLocalResponsesCommand(
             return {
               'mitzo.route': options.reservation.binding.provider,
               'mitzo.account.id': options.reservation.binding.accountId,
+              ...(options.reservation.binding.model
+                ? { 'gen_ai.request.model': options.reservation.binding.model }
+                : {}),
               ...(active ? { 'mitzo.command.id': active } : {}),
             };
           },

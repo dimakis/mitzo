@@ -24,6 +24,7 @@ import {
 import { createLogger } from './logger.js';
 import type { SessionRegistry, MessageSnapshot } from './session-registry.js';
 import { MessageStreamState } from './message-stream-state.js';
+import { recordMessageTurn } from './message-turn-binding.js';
 import type { EventStore } from './event-store.js';
 import { updateSessionSdkId } from './session-index.js';
 import { sendTurnCompleteNotification as ntfyTurnComplete } from './notify.js';
@@ -1778,6 +1779,13 @@ async function _runQueryLoopInner(
               'turn.message_id',
               currentSession.currentSnapshot.messageId,
             );
+            // Write-only trace binding so operator reactions can cite this turn.
+            recordMessageTurn({
+              conversationId: resolvedSessionId ?? currentSession.sessionId ?? undefined,
+              messageId: currentSession.currentSnapshot.messageId,
+              traceId: currentTurnSpan.spanContext().traceId,
+              attributes: currentTurnAttribution,
+            });
 
             emit(v2('message_start', { messageId: messageState.messageId }));
 
