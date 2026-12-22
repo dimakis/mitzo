@@ -203,6 +203,25 @@ it('lets the load decide a message whose only change was refused', async () => {
   expect(result.current.reactions.a1.level).toBe(-1);
 });
 
+it('saves over remote HTTP, where randomUUID does not exist', async () => {
+  const original = crypto.randomUUID;
+  Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+  try {
+    apiFetch
+      .mockResolvedValueOnce(json({ reactions: {} }))
+      .mockResolvedValueOnce(json({ current: { level: 2, tags: [], why: null } }));
+    const { result } = renderHook(() => useMessageReactions('c1'));
+    await act(async () => {});
+    await act(() => result.current.react('a1', { level: 2 }));
+    expect(result.current.failed).toBeNull();
+    expect(JSON.parse(apiFetch.mock.calls[1][1].body).requestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+  } finally {
+    Object.defineProperty(crypto, 'randomUUID', { value: original, configurable: true });
+  }
+});
+
 it('reaches and activates a reaction from the keyboard', async () => {
   const user = userEvent.setup();
   const onReact = vi.fn();

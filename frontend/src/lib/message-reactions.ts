@@ -7,6 +7,7 @@ import {
   type MessageReactionTag,
 } from '@mitzo/client';
 import { apiFetch } from './api-fetch';
+import { createBrowserId } from './browser-crypto';
 
 /** Operator feedback on agent messages. Never sent to an agent. */
 export type { MessageReaction };
@@ -107,7 +108,7 @@ export function useMessageReactions(conversationId: string | undefined) {
         withValue(current, messageId, change ? { tags: [], why: null, ...change } : null),
       );
       const send = (queues.current.get(messageId) ?? Promise.resolve()).then(() =>
-        api.react(conversationId, messageId, change, crypto.randomUUID()),
+        api.react(conversationId, messageId, change, createBrowserId()),
       );
       queues.current.set(
         messageId,
