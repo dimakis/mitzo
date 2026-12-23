@@ -296,6 +296,19 @@ Roots appear as tabs in the file browser, letting you switch between repos witho
 
 When worktree isolation is enabled, every session creates a git worktree for each repo listed here (plus your primary `REPO_PATH`). This means Claude can work across multiple repos in a single session, each isolated to its own branch. Paths must be absolute and point to existing git repos.
 
+### Shared Rust caches (optional)
+
+```json
+"dependencyStore": {
+  "cargoRepositories": ["/Users/you/projects/rust-repo"]
+}
+```
+
+The host dependency-store job seeds a shared Rust toolchain and cargo download
+cache for each listed local Rust repository, so tasks clone them instead of
+downloading their own. Unlike `repos`, this creates no worktrees. See
+[the dependency store](operations/dependency-store.md#shared-rust-caches).
+
 ### Allowed paths
 
 ```json

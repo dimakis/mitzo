@@ -644,8 +644,27 @@ export async function restoreDependencySet({
 
 // Per-host copies of caches every task otherwise builds or downloads itself.
 // Tasks receive private copy-on-write clones; they never write these copies.
-export const sharedCacheKinds = ['toolchains', 'node-gyp', 'npm-cache'];
-const sharedRetention = { toolchains: 2, 'node-gyp': 2, 'npm-cache': 1 };
+export const sharedCacheKinds = [
+  'toolchains',
+  'node-gyp',
+  'npm-cache',
+  'cargo-registry',
+  'rust-toolchain',
+];
+const sharedRetention = {
+  toolchains: 2,
+  'node-gyp': 2,
+  'npm-cache': 1,
+  'cargo-registry': 1,
+  'rust-toolchain': 2,
+};
+// Rust toolchains are keyed `<version>-<host triple>` and selected by the
+// channel a repository pins (`1.96.1`, `stable`). A key starts with a digit, so
+// it can never name the usage ledger, a hidden file or a parent directory.
+const rustToolchainKey = /^[0-9][a-z0-9._-]{0,127}$/;
+export const rustChannelPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const sharedKey = (kind) => (kind === 'rust-toolchain' ? rustToolchainKey : keyPattern);
+const sharedSelector = (kind) => (kind === 'rust-toolchain' ? rustChannelPattern : keyPattern);
 
 /** Host-only, from a fresh trusted build. An existing key is never replaced
  * while a task could be cloning it; retention removes superseded keys. */
@@ -661,8 +680,8 @@ export async function publishSharedCache({
 }) {
   if (
     !sharedCacheKinds.includes(kind) ||
-    !keyPattern.test(key ?? '') ||
-    (selector !== undefined && !keyPattern.test(selector))
+    !sharedKey(kind).test(key ?? '') ||
+    (selector !== undefined && !sharedSelector(kind).test(selector))
   )
     throw error('invalid_shared_cache');
   store = resolve(store);
@@ -709,7 +728,7 @@ export async function publishSharedCache({
       .slice(0, sharedRetention[kind])
       .map(([name]) => name);
     const removed = [];
-    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+    for (const name of (await readdir(parent)).filter((name) => sharedKey(kind).test(name))) {
       if (keep.includes(name)) continue;
       await removeOwned(join(parent, name));
       removed.push(name);
@@ -747,7 +766,7 @@ export async function restoreSharedCache({
   if (selected === undefined) {
     // Without a task-computable key, use the newest copy (of this selector).
     let newest = -1;
-    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+    for (const name of (await readdir(parent)).filter((name) => sharedKey(kind).test(name))) {
       try {
         const metadata = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
         if (selector !== undefined && metadata?.selector !== selector) continue;
@@ -758,7 +777,7 @@ export async function restoreSharedCache({
       }
     }
   }
-  if (!keyPattern.test(selected ?? '') || !(await exists(join(parent, selected))))
+  if (!sharedKey(kind).test(selected ?? '') || !(await exists(join(parent, selected))))
     return { status: 'miss' };
   const entry = join(parent, selected);
   const temporary = await mkdtemp(join(dirname(target), '.shared-'));
