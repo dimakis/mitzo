@@ -202,10 +202,13 @@ async function excludeFromGit(root: string): Promise<void> {
     return;
   }
   const common = (await readSmallFile(join(gitDir, 'commondir')))?.trim();
-  const infoDir = join(common ? resolve(gitDir, common) : gitDir, 'info');
+  const commonDir = common ? resolve(gitDir, common) : gitDir;
+  // Only an existing repository's own info directory: a `.git` file names its
+  // Git directory, so nothing is created where it points.
+  const head = await lstat(join(commonDir, 'HEAD')).catch(() => null);
+  const infoDir = join(commonDir, 'info');
   const info = await lstat(infoDir).catch(() => null);
-  if (info && (!info.isDirectory() || info.isSymbolicLink())) return;
-  if (!info) await mkdir(infoDir);
+  if (!head?.isFile() || !info?.isDirectory() || info.isSymbolicLink()) return;
   const exclude = join(infoDir, 'exclude');
   const existing = await lstat(exclude).catch(() => null);
   if (existing && !existing.isFile()) return;

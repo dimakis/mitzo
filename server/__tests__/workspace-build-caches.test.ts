@@ -62,6 +62,7 @@ async function fixture() {
   const gitDir = join(main, '.git', 'worktrees', 'task');
   await mkdir(join(main, '.git', 'info'), { recursive: true });
   await writeFile(join(main, '.git', 'info', 'exclude'), '# git ls-files --others\n');
+  await writeFile(join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   await mkdir(gitDir, { recursive: true });
   await writeFile(join(gitDir, 'commondir'), '../..\n');
   const workspace = join(root, 'workspace');
@@ -168,6 +169,16 @@ describe('workspace build caches', () => {
       CARGO_HOME: join(f.workspace, '.mitzo-devtools', 'cargo-home'),
       npm_config_cache: join(f.workspace, '.mitzo-devtools', 'npm-cache'),
     });
+
+    // A `.git` file that names a directory which is not a repository gets no
+    // exclude entry written where it points.
+    const redirected = join(f.root, 'redirected');
+    const elsewhere = join(f.root, 'elsewhere', 'info');
+    await mkdir(elsewhere, { recursive: true });
+    await mkdir(redirected);
+    await writeFile(join(redirected, '.git'), `gitdir: ${dirname(elsewhere)}\n`);
+    await provisionWorkspaceBuildCaches(redirected, { store: f.store });
+    expect(await readdir(elsewhere)).toEqual([]);
 
     // vitest.config.ts switches the host store off, so runtimes under test
     // never clone the developer's real store into fixture workspaces.
