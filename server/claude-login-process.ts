@@ -39,6 +39,39 @@ export function claudeLoginFailureReason(cause: unknown): string {
   return 'unclassified_native_failure';
 }
 
+const LOGIN_URL_CHECKS = new Set([
+  'parse',
+  'endpoint',
+  'credentials',
+  'fragment',
+  'redirect_uri',
+  'state',
+  'code_challenge',
+  'code_challenge_method',
+]);
+/** Public Claude/Anthropic hosts whose rejected endpoint may be logged. */
+const LOGIN_OBSERVED_HOSTS = /(?:^|\.)(?:claude\.com|claude\.ai|anthropic\.com)$/;
+/** Log-safe detail for a rejected sign-in link: a fixed-vocabulary check and,
+ * only for a reviewed host, the rejected endpoint's origin and path. */
+export function claudeLoginUrlDiagnostic(cause: unknown): {
+  urlCheck?: string;
+  urlObserved?: string;
+} {
+  for (let depth = 0; depth < 5 && cause instanceof Error; depth++, cause = cause.cause) {
+    if (cause.message !== 'Native login URL unsupported') continue;
+    const { check, observed } = cause as Error & { check?: unknown; observed?: unknown };
+    if (typeof check !== 'string' || !LOGIN_URL_CHECKS.has(check)) return {};
+    try {
+      if (typeof observed === 'string' && LOGIN_OBSERVED_HOSTS.test(new URL(observed).hostname))
+        return { urlCheck: check, urlObserved: observed };
+    } catch {
+      // An unparsable observation is classified only.
+    }
+    return { urlCheck: check };
+  }
+  return {};
+}
+
 export class ClaudeLoginProcessError extends Error {
   readonly code = 'CLAUDE_LOGIN_PROCESS_FAILED';
   constructor(cause: unknown) {

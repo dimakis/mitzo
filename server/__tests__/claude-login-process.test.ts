@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   claudeLoginFailureReason,
+  claudeLoginUrlDiagnostic,
   createClaudeLoginProcess,
   nativeLoginLink,
   nativeLoginText,
@@ -103,6 +104,31 @@ it.each([
     expect(JSON.stringify(inner)).not.toMatch(/challenge=|state=|synthetic-client/);
   },
 );
+it('logs only the fixed URL check and a reviewed-domain endpoint for a rejected sign-in link', () => {
+  const diagnose = (value: string) => {
+    try {
+      nativeLoginLink(value, value);
+    } catch (cause) {
+      return claudeLoginUrlDiagnostic(new Error('Claude account sign-in failed', { cause }));
+    }
+    throw Error('expected rejection');
+  };
+  expect(diagnose(url.replace('&state=state', ''))).toEqual({ urlCheck: 'state' });
+  expect(diagnose(url.replace('claude.com/cai/oauth', 'claude.com/other/oauth'))).toEqual({
+    urlCheck: 'endpoint',
+    urlObserved: 'https://claude.com/other/oauth/authorize',
+  });
+  // An endpoint or redirect outside the reviewed domains is classified, not logged.
+  expect(diagnose(url.replace('platform.claude.com%2Foauth', 'example.com%2Foauth'))).toEqual({
+    urlCheck: 'redirect_uri',
+  });
+  expect(claudeLoginUrlDiagnostic(new Error('Native login exited (1)'))).toEqual({});
+  expect(
+    claudeLoginUrlDiagnostic(
+      Object.assign(Error('Native login URL unsupported'), { check: 'private text' }),
+    ),
+  ).toEqual({});
+});
 it('uses clean routing, receives chunked manual URL, and hands codes to the native process without logging them', async () => {
   vi.stubEnv('ANTHROPIC_API_KEY', 'synthetic-enmaas-key');
   vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '1');
