@@ -140,7 +140,8 @@ protected build:
    publishes the toolchain under `<version>-<host triple>` (prerelease versions
    add the commit date, since every nightly reports the same `release`). An
    existing key is never republished. A channel that resolves to a key stored
-   under another channel is reported as `shared:<that channel>`; tasks selecting
+   under another channel is reported as `shared:<that channel>` on every run;
+   tasks selecting
    it by channel miss until it moves to a version of its own. If a due
    re-resolution fails (for example `rustup` is missing), the last resolved copy
    is used and reported as `stale:<reason>`.
@@ -152,8 +153,9 @@ protected build:
    It uses the pinned toolchain's own `cargo`; a repository without a seeded
    toolchain uses the host `cargo`. Then it publishes the subset above.
 
-**Retention.** Every toolchain a configured repository still uses is recorded
-as used before anything is published, so a new key only prunes toolchains no
+**Retention.** Every toolchain a configured repository still uses (including
+the last copy of a channel whose re-resolution failed) is recorded as used
+before anything is published: due channels are all installed first, so a new key only prunes toolchains no
 configured repository pins. At most two channels (the retention bound) are
 seeded; further channels are reported as `skipped:retention_limit` and their
 repositories fetch with the host `cargo`. The registry keeps one copy.
