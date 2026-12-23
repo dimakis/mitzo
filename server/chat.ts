@@ -95,6 +95,10 @@ import { watchAgentMessageTranscript } from './agent-message-transcript.js';
 import { registerAgentMessageRuntime, steerNativeAgentMessage } from './agent-message-runtime.js';
 import { PEER_MESSAGE_INSTRUCTIONS } from './peer-message-instructions.js';
 import { TASK_EXECUTION_INSTRUCTIONS } from './task-execution-definitions.js';
+import {
+  provisionWorkspaceBuildCaches,
+  WORKSPACE_BUILD_CACHE_INSTRUCTIONS,
+} from './workspace-build-caches.js';
 import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
 import { getOrdinarySessionPromptPort, peekSessionPrompts } from './session-prompt-runtime.js';
@@ -3690,6 +3694,9 @@ async function _startChatInner(
           : cause;
       });
       if (sdkToolLibrary) bindToolLibraryStatus(session, sdkToolLibrary);
+      // The first command of the turn already sees the shared build caches.
+      if (sdkCredentialBoundary?.confinesWorkspaceWrites)
+        await provisionWorkspaceBuildCaches(realpathSync(cwd));
       await authorizeSdkContext(abortController.signal);
       const sdkOptions: NonNullable<Parameters<typeof query>[0]['options']> = {
         cwd,
@@ -3723,6 +3730,9 @@ async function _startChatInner(
             append:
               currentSystemPromptAppend() +
               WEB_ACCESS_INSTRUCTIONS +
+              (sdkCredentialBoundary?.confinesWorkspaceWrites
+                ? WORKSPACE_BUILD_CACHE_INSTRUCTIONS
+                : '') +
               (options.ordinarySdkAuthority
                 ? (agentToolAllowed(session, 'mcp__mitzo-connections__TaskExecution')
                     ? TASK_EXECUTION_INSTRUCTIONS
