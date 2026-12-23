@@ -66,6 +66,40 @@ it.each(['\u0007', '\u001b\\', '\u009c'])(
     expect(nativeLoginText(text)).toBe(`Sign in at: ${url}\n`);
   },
 );
+it('joins a hard-wrapped native link and describes a cut link only by parameter names', () => {
+  const lines = url.match(/.{1,80}/g)!;
+  const following = lines.slice(1).join('\r\n') + '\r\nPaste code here if prompted > ';
+  expect(nativeLoginLink(lines[0], '', following)).toBe(url);
+  let failure: unknown;
+  try {
+    nativeLoginLink(lines[0], '', 'Paste code here if prompted > ');
+  } catch (cause) {
+    failure = cause;
+  }
+  const inner = (failure as Error & { cause: Record<string, unknown> }).cause;
+  expect(inner).toMatchObject({
+    check: 'redirect_uri',
+    length: 80,
+    ellipsis: false,
+    // The 80-character cut lands inside response_type.
+    queryKeys: ['code', 'client_id', 'resp'],
+  });
+  expect(JSON.stringify(inner)).not.toMatch(/synthetic-client|platform/);
+});
+it('reads a native link hard-wrapped across lines', async () => {
+  const wrapped = url.match(/.{1,80}/g)!.join('\n');
+  const f = fixture(
+    `process.stdout.write(${JSON.stringify('Sign in at:\n' + wrapped + '\n\nPaste code here if prompted > ')});setInterval(() => {},1000)`,
+  );
+  const login = await createClaudeLoginProcess(f.root, new AbortController().signal, {
+    executable: f.executable,
+  });
+  try {
+    expect(login.url).toBe(url);
+  } finally {
+    await login.cancel();
+  }
+});
 it('follows the hyperlink target when the visible native link is shortened', () => {
   const shortened = url.slice(0, 80) + '…';
   const raw = `Sign in at:\n\u001b]8;;${url}\u0007${shortened}\u001b]8;;\u0007\n`;

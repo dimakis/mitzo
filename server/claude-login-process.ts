@@ -117,12 +117,31 @@ export function nativeLoginText(raw: string) {
   return terminalOutputText(raw);
 }
 /** Names the failed check. Only public endpoint parts are ever retained as
- * `observed`; state, challenge and other query values are never included. */
-function unsupportedLoginUrl(check: string, observed?: string) {
+ * `observed`; state, challenge and other query values are never included. The
+ * link's parameter names (never their values), length and a trailing ellipsis
+ * describe its shape, so a shortened or wrapped link is recognisable. */
+function unsupportedLoginUrl(
+  check: string,
+  observed?: string,
+  link?: { value: string; url?: URL },
+) {
   return new ClaudeLoginProcessError(
     Object.assign(Error('Native login URL unsupported'), {
       check,
       ...(observed === undefined ? {} : { observed: observed.slice(0, 200) }),
+      ...(link
+        ? {
+            length: link.value.length,
+            ellipsis: /(?:…|\.\.\.)$/.test(link.value),
+            ...(link.url
+              ? {
+                  queryKeys: [...link.url.searchParams.keys()]
+                    .slice(0, 16)
+                    .map((key) => key.replace(/[^\w.-]/g, '?').slice(0, 40)),
+                }
+              : {}),
+          }
+        : {}),
     }),
   );
 }
@@ -135,14 +154,15 @@ function loginUrl(value: string) {
   try {
     url = new URL(value);
   } catch {
-    throw unsupportedLoginUrl('parse');
+    throw unsupportedLoginUrl('parse', undefined, { value });
   }
+  const link = { value, url };
   const allowed =
     (url.origin === 'https://claude.com' && url.pathname === '/cai/oauth/authorize') ||
     (url.origin === 'https://claude.ai' && url.pathname === '/oauth/authorize');
-  if (!allowed) throw unsupportedLoginUrl('endpoint', url.origin + url.pathname);
-  if (url.username || url.password) throw unsupportedLoginUrl('credentials');
-  if (url.hash) throw unsupportedLoginUrl('fragment');
+  if (!allowed) throw unsupportedLoginUrl('endpoint', url.origin + url.pathname, link);
+  if (url.username || url.password) throw unsupportedLoginUrl('credentials', undefined, link);
+  if (url.hash) throw unsupportedLoginUrl('fragment', undefined, link);
   const redirect = url.searchParams.get('redirect_uri') || '';
   if (!LOGIN_REDIRECTS.includes(redirect)) {
     let shown: string | undefined;
@@ -152,28 +172,43 @@ function loginUrl(value: string) {
     } catch {
       shown = undefined;
     }
-    throw unsupportedLoginUrl('redirect_uri', shown);
+    throw unsupportedLoginUrl('redirect_uri', shown, link);
   }
-  if (!url.searchParams.get('state')) throw unsupportedLoginUrl('state');
-  if (!url.searchParams.get('code_challenge')) throw unsupportedLoginUrl('code_challenge');
+  if (!url.searchParams.get('state')) throw unsupportedLoginUrl('state', undefined, link);
+  if (!url.searchParams.get('code_challenge'))
+    throw unsupportedLoginUrl('code_challenge', undefined, link);
   if (url.searchParams.get('code_challenge_method') !== 'S256')
-    throw unsupportedLoginUrl('code_challenge_method');
+    throw unsupportedLoginUrl('code_challenge_method', undefined, link);
   return url.toString();
 }
 const OSC8_TARGET =
   // eslint-disable-next-line no-control-regex -- OSC 8 hyperlink targets are parsed intentionally.
   /(?:\u001b\]|\u009d)8;[^;\u0007\u001b\u009c]*;(https:\/\/[^\u0007\u001b\u009c\s]+)/g;
-/** The visible link may be shortened by the native renderer; a terminal user
- * follows the hyperlink target. Try the visible link first, then each target,
- * and report the visible link's failed check if none validates. */
-export function nativeLoginLink(visible: string, raw: string) {
+/** Characters a wrapped URL line may contain: URL characters only, no spaces. */
+const URL_CONTINUATION = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
+/** The visible link may be shortened or hard-wrapped by the native renderer.
+ * Try the visible link, then the link joined with the URL-only lines that
+ * follow it, then each hyperlink target a terminal user would follow. Every
+ * candidate passes the full validation; report the visible link's failed
+ * check if none does. */
+export function nativeLoginLink(visible: string, raw: string, following = '') {
+  const continuation: string[] = [];
+  for (const line of following.split('\n')) {
+    const part = line.replace(/\r+$/, '').trim();
+    if (!URL_CONTINUATION.test(part)) break;
+    continuation.push(part);
+  }
   try {
     return loginUrl(visible);
   } catch (visibleFailure) {
-    for (const [, target] of raw.matchAll(OSC8_TARGET)) {
-      if (target === visible) continue;
+    const candidates = [
+      ...(continuation.length ? [visible + continuation.join('')] : []),
+      ...[...raw.matchAll(OSC8_TARGET)].map(([, target]) => target),
+    ];
+    for (const candidate of candidates) {
+      if (candidate === visible) continue;
       try {
-        return loginUrl(target);
+        return loginUrl(candidate);
       } catch {
         // The visible link's failure remains the reported cause.
       }
@@ -257,8 +292,11 @@ export async function createClaudeLoginProcess(
       cause instanceof ClaudeLoginProcessError ? cause : new ClaudeLoginProcessError(cause);
     stop();
   };
+  // A link that fails validation may still be arriving (wrapped across lines),
+  // so its failure is retained and reported only if no valid link follows.
+  let linkFailure: unknown;
   const startupTimer = setTimeout(
-    () => fail(Error('Native login did not provide a sign-in link')),
+    () => fail(linkFailure ?? Error('Native login did not provide a sign-in link')),
     15_000,
   );
   startupTimer.unref();
@@ -273,20 +311,25 @@ export async function createClaudeLoginProcess(
     // as its own string and rewords the fallback to "If your browser didn't open,
     // visit". Accept either label, an optional colon and the link on the same or
     // the next line. loginUrl still validates the complete authorization URL.
+    const text = nativeLoginText(buffer);
     const match =
       /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t]*(?:\r*\n[ \t]*)?(https:\/\/[^\s]+)\r*\n/.exec(
-        nativeLoginText(buffer),
+        text,
       );
     if (match) {
       try {
         assertCurrent();
-        const url = nativeLoginLink(match[1], buffer);
+      } catch (cause) {
+        return fail(cause);
+      }
+      try {
+        const url = nativeLoginLink(match[1], buffer, text.slice(match.index + match[0].length));
         urlFound = true;
         buffer = '';
         clearTimeout(startupTimer);
         ready(url);
       } catch (cause) {
-        fail(cause);
+        linkFailure = cause;
       }
     }
   });
@@ -306,6 +349,7 @@ export async function createClaudeLoginProcess(
     } catch (cause) {
       failure ??= new ClaudeLoginProcessError(cause);
     }
+    if (!urlFound && linkFailure instanceof ClaudeLoginProcessError) failure ??= linkFailure;
     if (failure || code !== 0 || !urlFound) {
       const cause =
         failure ||
