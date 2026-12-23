@@ -83,26 +83,70 @@ function custody(path: string, directory: boolean) {
 export function nativeLoginText(raw: string) {
   return terminalOutputText(raw);
 }
+/** Names the failed check. Only public endpoint parts are ever retained as
+ * `observed`; state, challenge and other query values are never included. */
+function unsupportedLoginUrl(check: string, observed?: string) {
+  return new ClaudeLoginProcessError(
+    Object.assign(Error('Native login URL unsupported'), {
+      check,
+      ...(observed === undefined ? {} : { observed: observed.slice(0, 200) }),
+    }),
+  );
+}
+const LOGIN_REDIRECTS = [
+  'https://platform.claude.com/oauth/code/callback',
+  'https://console.anthropic.com/oauth/code/callback',
+];
 function loginUrl(value: string) {
-  const url = new URL(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw unsupportedLoginUrl('parse');
+  }
   const allowed =
     (url.origin === 'https://claude.com' && url.pathname === '/cai/oauth/authorize') ||
     (url.origin === 'https://claude.ai' && url.pathname === '/oauth/authorize');
-  if (
-    !allowed ||
-    url.username ||
-    url.password ||
-    url.hash ||
-    ![
-      'https://platform.claude.com/oauth/code/callback',
-      'https://console.anthropic.com/oauth/code/callback',
-    ].includes(url.searchParams.get('redirect_uri') || '') ||
-    !url.searchParams.get('state') ||
-    !url.searchParams.get('code_challenge') ||
-    url.searchParams.get('code_challenge_method') !== 'S256'
-  )
-    throw new ClaudeLoginProcessError(Error('Native login URL unsupported'));
+  if (!allowed) throw unsupportedLoginUrl('endpoint', url.origin + url.pathname);
+  if (url.username || url.password) throw unsupportedLoginUrl('credentials');
+  if (url.hash) throw unsupportedLoginUrl('fragment');
+  const redirect = url.searchParams.get('redirect_uri') || '';
+  if (!LOGIN_REDIRECTS.includes(redirect)) {
+    let shown: string | undefined;
+    try {
+      const parsed = new URL(redirect);
+      shown = parsed.origin + parsed.pathname;
+    } catch {
+      shown = undefined;
+    }
+    throw unsupportedLoginUrl('redirect_uri', shown);
+  }
+  if (!url.searchParams.get('state')) throw unsupportedLoginUrl('state');
+  if (!url.searchParams.get('code_challenge')) throw unsupportedLoginUrl('code_challenge');
+  if (url.searchParams.get('code_challenge_method') !== 'S256')
+    throw unsupportedLoginUrl('code_challenge_method');
   return url.toString();
+}
+const OSC8_TARGET =
+  // eslint-disable-next-line no-control-regex -- OSC 8 hyperlink targets are parsed intentionally.
+  /(?:\u001b\]|\u009d)8;[^;\u0007\u001b\u009c]*;(https:\/\/[^\u0007\u001b\u009c\s]+)/g;
+/** The visible link may be shortened by the native renderer; a terminal user
+ * follows the hyperlink target. Try the visible link first, then each target,
+ * and report the visible link's failed check if none validates. */
+export function nativeLoginLink(visible: string, raw: string) {
+  try {
+    return loginUrl(visible);
+  } catch (visibleFailure) {
+    for (const [, target] of raw.matchAll(OSC8_TARGET)) {
+      if (target === visible) continue;
+      try {
+        return loginUrl(target);
+      } catch {
+        // The visible link's failure remains the reported cause.
+      }
+    }
+    throw visibleFailure;
+  }
 }
 
 /** Wrap the documented native command; no token exchange or credential parsing in Mitzo. */
@@ -203,7 +247,7 @@ export async function createClaudeLoginProcess(
     if (match) {
       try {
         assertCurrent();
-        const url = loginUrl(match[1]);
+        const url = nativeLoginLink(match[1], buffer);
         urlFound = true;
         buffer = '';
         clearTimeout(startupTimer);

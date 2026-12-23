@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   claudeLoginFailureReason,
   createClaudeLoginProcess,
+  nativeLoginLink,
   nativeLoginText,
 } from '../claude-login-process.js';
 import { spawn } from 'node:child_process';
@@ -62,6 +63,44 @@ it.each(['\u0007', '\u001b\\', '\u009c'])(
   (terminator) => {
     const text = `Sign in at: \u001b]8;;${url}${terminator}${url}\u001b]8;;${terminator}\n`;
     expect(nativeLoginText(text)).toBe(`Sign in at: ${url}\n`);
+  },
+);
+it('follows the hyperlink target when the visible native link is shortened', () => {
+  const shortened = url.slice(0, 80) + '…';
+  const raw = `Sign in at:\n\u001b]8;;${url}\u0007${shortened}\u001b]8;;\u0007\n`;
+  expect(nativeLoginLink(shortened, raw)).toBe(url);
+  expect(nativeLoginLink(url, raw)).toBe(url);
+});
+it.each([
+  [
+    url.replace('platform.claude.com%2Foauth', 'example.com%2Foauth'),
+    'redirect_uri',
+    'https://example.com/oauth/code/callback',
+  ],
+  [
+    url.replace('claude.com/cai/oauth', 'claude.com/other/oauth'),
+    'endpoint',
+    'https://claude.com/other/oauth/authorize',
+  ],
+  [url.replace('&state=state', ''), 'state', undefined],
+  [url.replace('S256', 'plain'), 'code_challenge_method', undefined],
+  [url + '#fragment', 'fragment', undefined],
+])(
+  'names the failed sign-in URL check without exposing state or challenge (%#)',
+  (value, check, observed) => {
+    let failure: unknown;
+    try {
+      nativeLoginLink(value, value);
+    } catch (cause) {
+      failure = cause;
+    }
+    const inner = (failure as Error & { cause: Error & { check: string; observed?: string } })
+      .cause;
+    expect(inner.message).toBe('Native login URL unsupported');
+    expect(claudeLoginFailureReason(failure)).toBe('native_url_unsupported');
+    expect(inner.check).toBe(check);
+    expect(inner.observed).toBe(observed);
+    expect(JSON.stringify(inner)).not.toMatch(/challenge=|state=|synthetic-client/);
   },
 );
 it('uses clean routing, receives chunked manual URL, and hands codes to the native process without logging them', async () => {
