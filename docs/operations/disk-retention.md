@@ -131,8 +131,13 @@ are not followed. A repository Git cannot read is never retired
 it as `disk retention workspace unreadable`, even when nothing is left to drop.
 A repository (or nested clone) whose `objects/info/alternates` lists a directory
 that no longer exists is refused as `alternates_missing`: the objects it borrowed
-are gone, so it can be neither inspected nor snapshotted. Nothing is repaired or
-deleted; restore the alternate or re-clone the checkout. Every failed decision
+are gone, so it can be neither inspected nor snapshotted. Alternates are followed
+transitively (as Git does, up to five levels) and C-quoted entries are unquoted.
+Like a Git failure, it is logged as `disk retention workspace unreadable` on every
+sweep, with the missing directory in `error.message`. Nothing is repaired or
+deleted; restore the alternate or re-clone the checkout. A refused retirement
+names its cause in `refusalDetail` (and `detail` on each entry of `retained` for
+a chat's checkouts), first line, at most 200 characters. Every failed decision
 records `error.code`, `error.stage` and the first line of the error message
 (`error.message`, at most 200 characters), so an uncoded `retention_failed` is
 still diagnosable. A worktree of a repository with `extensions.worktreeConfig`
