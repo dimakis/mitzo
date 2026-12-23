@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import type { AccountBinding } from '@mitzo/protocol';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
 import { restoreWorkspaceArchive } from '../workspace-preservation.js';
@@ -392,5 +393,86 @@ it('refuses a byte-identical replacement root after publication and preserves bo
   expect(f.service.get(f.id).retirement!.disposition).toBe('restoring');
   expect(f.service.get(f.id).restorations).toBeUndefined();
   for (const path of [preserved, claimed.directory!])
+    expect(await readFile(join(path, 'work.txt'), 'utf8')).toBe('private source');
+});
+
+/** macOS renumbers APFS volumes at boot, so a device number recorded before a
+ * restart no longer matches the same directory. Simulate it in the stored record. */
+type StoredTask = {
+  id: string;
+  directory: string;
+  taskIdentity: { root: { dev: number; ino: number } };
+  retirement?: object;
+};
+async function claimedBeforeRestart(shift: (record: StoredTask) => void) {
+  const f = await fixture();
+  const tasks = join(root!, 'tasks');
+  await mkdir(tasks, { mode: 0o700 });
+  const claimed = await f.service.claim(f.id, binding, 'conversation', tasks, false);
+  f.service.close();
+  services.splice(services.indexOf(f.service), 1);
+  const db = new Database(join(root!, 'private', 'workspaces.db'));
+  const row = db.prepare('SELECT record FROM repository_workspaces WHERE id=?').get(f.id) as {
+    record: string;
+  };
+  const record = JSON.parse(row.record) as StoredTask;
+  shift(record);
+  db.prepare('UPDATE repository_workspaces SET record=? WHERE id=?').run(
+    JSON.stringify(record),
+    f.id,
+  );
+  db.close();
+  const service = f.reopen();
+  return { service, id: f.id, path: claimed.directory! };
+}
+const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
+
+it('retires and restores a task recorded before a restart renumbered its volume', async () => {
+  const f = await claimedBeforeRestart((record) => (record.taskIdentity.root.dev += 1));
+  await f.service.retireTask(f.id, binding, authority);
+  expect(f.service.get(f.id).retirement!.receipt.state).toBe('retired');
+  await expect(lstat(f.path)).rejects.toMatchObject({ code: 'ENOENT' });
+  await f.service.restoreTask(f.id, binding, authority);
+  expect(await readFile(join(f.path, 'work.txt'), 'utf8')).toBe('private source');
+});
+
+it('resumes a retirement left archiving with nothing captured by an earlier refusal', async () => {
+  const f = await claimedBeforeRestart((record) => {
+    const rootIdentity = { ...record.taskIdentity.root, dev: record.taskIdentity.root.dev + 1 };
+    record.taskIdentity.root = rootIdentity;
+    record.retirement = {
+      version: 1,
+      leaseId: '6f1c7e0a-56d6-4c3c-9d1f-2a4f6b8e0c11',
+      expiresAt: Date.now() - 1000,
+      kind: 'task',
+      disposition: 'retiring',
+      receipt: {
+        version: 1,
+        operationId: '0b6c9d2e-7f41-4a8b-9e3d-5c1a2b3c4d5e',
+        workspaceId: record.id,
+        directory: record.directory,
+        rootIdentity,
+        state: 'archiving',
+      },
+    };
+  });
+  expect(f.service.lifecycleClaims()).toContainEqual(
+    expect.objectContaining({ id: f.id, state: 'resumable' }),
+  );
+  await f.service.retireTask(f.id, binding, authority);
+  expect(f.service.get(f.id).retirement!.receipt).toMatchObject({
+    state: 'retired',
+    operationId: '0b6c9d2e-7f41-4a8b-9e3d-5c1a2b3c4d5e',
+  });
+});
+
+it('still refuses a replaced directory and leaves no retirement lease behind', async () => {
+  const f = await claimedBeforeRestart((record) => (record.taskIdentity.root.dev += 1));
+  const moved = join(root!, 'original-tree');
+  await rename(f.path, moved);
+  await cp(moved, f.path, { recursive: true });
+  await expect(f.service.retireTask(f.id, binding, authority)).rejects.toThrow(/identity changed/i);
+  expect(f.service.get(f.id).retirement).toBeUndefined();
+  for (const path of [moved, f.path])
     expect(await readFile(join(path, 'work.txt'), 'utf8')).toBe('private source');
 });

@@ -14,6 +14,8 @@ import {
 import {
   retireOwnedGitWorkspace,
   retireOwnedWorkspace,
+  currentRootIdentity,
+  isSameRootAcrossRestart,
   restoreOwnedGitSnapshot,
   restoreWorkspaceArchive,
   verifyGitSnapshotRestoration,
@@ -417,6 +419,18 @@ function materializedOriginalFields(
   const retainedFields = freezePendingHostTaskData(retainedOriginalFields(original));
   projection.materialized = { bytes, retainedFields };
   return retainedFields;
+}
+/** An expired retirement lease that never started an archive attempt: nothing
+ * was captured or removed, so the workspace is as resumable as before it. */
+function unusedRetirementLease(
+  retirement: NonNullable<RepositoryWorkspace['retirement']>,
+): boolean {
+  return (
+    retirement.disposition === 'retiring' &&
+    retirement.receipt.state === 'archiving' &&
+    !retirement.receipt.archiveAttempts?.length &&
+    retirement.expiresAt <= Date.now()
+  );
 }
 function primaryConversation(record: RepositoryWorkspace): string | null {
   if (!record.primaryDisposition) return record.conversationId ?? null;
@@ -1473,7 +1487,9 @@ export class RepositoryWorkspaces {
         const uncertain =
           ['preparing', 'claiming'].includes(record.state) ||
           ['materializing', 'uncertain'].includes(record.pendingHostTask?.state ?? '') ||
-          (!!record.retirement && !['retired', 'restored'].includes(record.retirement.disposition));
+          (!!record.retirement &&
+            !['retired', 'restored'].includes(record.retirement.disposition) &&
+            !unusedRetirementLease(record.retirement));
         return {
           id: record.id,
           directory,
@@ -1725,9 +1741,16 @@ export class RepositoryWorkspaces {
         throw Error('Workspace retirement lease is still active');
       const previous =
         record.retirement?.disposition === 'restored' ? undefined : record.retirement?.receipt;
-      const info = previous
+      const recorded = previous
         ? previous.rootIdentity
         : (task?.root ?? (await lstat(path).then((value) => ({ dev: value.dev, ino: value.ino }))));
+      if (!recorded) throw Error('Workspace retirement root identity unavailable');
+      // Nothing was captured under a receipt still archiving without attempts, so
+      // its identity may follow a restart's device renumbering like a fresh one.
+      const info =
+        !previous || (previous.state === 'archiving' && !previous.archiveAttempts?.length)
+          ? await currentRootIdentity(path, recorded)
+          : recorded;
       if (
         kind === 'unused' &&
         !record.localSource &&
@@ -1738,17 +1761,18 @@ export class RepositoryWorkspaces {
         throw Error('Unused source custody changed before retirement');
       await externalCurrent();
       const leaseId = randomUUID();
-      const initial: WorkspaceRetirementReceipt =
-        previous ??
-        WorkspaceRetirementReceiptSchema.parse({
-          version: 1,
-          operationId: randomUUID(),
-          workspaceId: id,
-          directory: path,
-          rootIdentity: info,
-          state: 'archiving',
-        });
+      const initial: WorkspaceRetirementReceipt = previous
+        ? { ...previous, rootIdentity: info }
+        : WorkspaceRetirementReceiptSchema.parse({
+            version: 1,
+            operationId: randomUUID(),
+            workspaceId: id,
+            directory: path,
+            rootIdentity: info,
+            state: 'archiving',
+          });
       const original = JSON.stringify(record);
+      const beforeLease = record;
       record = {
         ...record,
         retirement: {
@@ -1761,6 +1785,18 @@ export class RepositoryWorkspaces {
         },
       };
       this.save(record, original);
+      // A refusal before the first archive attempt captured and changed nothing:
+      // put the record back rather than leave a lease that reads as uncertain.
+      const releaseUnusedLease = async (error: unknown): Promise<never> => {
+        const receipt = record.retirement?.receipt;
+        if (receipt?.state === 'archiving' && !receipt.archiveAttempts?.length)
+          try {
+            this.save(beforeLease, JSON.stringify(record));
+          } catch {
+            // Owner changed meanwhile; the expired lease stays resumable.
+          }
+        throw error;
+      };
       const assertCurrent = async () => {
         await externalCurrent();
         if (
@@ -1804,12 +1840,12 @@ export class RepositoryWorkspaces {
             directory: path,
             rootIdentity: initial.rootIdentity,
             archiveRoot,
-            previousReceipt: previous,
+            previousReceipt: previous && initial,
             assertCurrent,
             record: recordReceipt,
             reason: authority?.reason ?? 'task-retirement',
           }),
-        );
+        ).catch(releaseUnusedLease);
         return;
       }
       await retireOwnedWorkspace(
@@ -1819,7 +1855,7 @@ export class RepositoryWorkspaces {
           directory: path,
           rootIdentity: initial.rootIdentity,
           archiveRoot,
-          previousReceipt: previous,
+          previousReceipt: previous && initial,
           assertCurrent,
           record: recordReceipt,
           remove: async (expected, archive) => {
@@ -1828,7 +1864,7 @@ export class RepositoryWorkspaces {
             await assertCurrent();
           },
         }),
-      );
+      ).catch(releaseUnusedLease);
     });
   }
   /** Explicit restoration reuses the same conversation/cwd and appends current
@@ -1862,7 +1898,7 @@ export class RepositoryWorkspaces {
       if (
         (!receipt.archive && !receipt.snapshot) ||
         receipt.directory !== record.directory ||
-        !isDeepStrictEqual(receipt.rootIdentity, previousTaskIdentity.root)
+        !isSameRootAcrossRestart(receipt.rootIdentity, previousTaskIdentity.root)
       )
         throw Error('Archived task receipt identity changed');
       if ((record.restorations?.length ?? 0) >= 32)
