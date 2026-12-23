@@ -290,6 +290,39 @@ it.each([
     { value: 'opus', displayName: 'Claude Opus', description: 'Fast alternative to Sonnet 4.6' },
     'Claude Opus',
   ],
+  // Agent SDK 0.3.354 (Claude Code 2.1.354) supportedModels(), recorded offline.
+  [
+    {
+      value: 'default',
+      resolvedModel: 'claude-opus-5-6',
+      displayName: 'Default (recommended)',
+      description: 'Use the default model (currently Opus 5.6) · $4/$20 per Mtok',
+    },
+    'Claude Opus 5.6 · Default (recommended)',
+  ],
+  [
+    {
+      value: 'opus',
+      resolvedModel: 'claude-opus-5-6',
+      displayName: 'Opus',
+      description: 'Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok',
+    },
+    'Claude Opus 5.6',
+  ],
+  [
+    {
+      value: 'sonnet',
+      resolvedModel: 'claude-sonnet-5-6',
+      displayName: 'Sonnet',
+      description: 'Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok',
+    },
+    'Claude Sonnet 5.6',
+  ],
+  // A resolved model from another family is not trusted for an alias label.
+  [
+    { value: 'opus', resolvedModel: 'claude-sonnet-5-6', displayName: 'Opus', description: '' },
+    'Opus',
+  ],
 ])(
   'shows versions reported by native metadata without guessing alias mappings: %j',
   (model, expected) => {
