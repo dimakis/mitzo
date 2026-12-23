@@ -22,6 +22,7 @@ import {
   recordSharedCacheUse,
   removeAbandonedBuild,
   rustChannelPattern,
+  SEEDED_TOOLCHAIN_COMPONENTS,
   sharedCacheRetention,
 } from './dependency-store.mjs';
 import { failureCode, git, snapshotCommit } from './host-commands.mjs';
@@ -139,12 +140,19 @@ async function seededToolchains(parent) {
   return seeded;
 }
 
+/** The minimal profile plus the components agents run on every change. */
+const TOOLCHAIN_PROFILE = [
+  '--profile',
+  'minimal',
+  ...SEEDED_TOOLCHAIN_COMPONENTS.flatMap((component) => ['--component', component]),
+];
+
 /** Install `channel` into a private rustup home inside the build and read its
  * key (`<version>-<host triple>`; prerelease versions add the commit date,
  * because every nightly reports the same `release`). */
 async function installToolchain({ root, channel, index, rustup, run, home }) {
   const rustupHome = join(root, `rustup-${index}`);
-  await run(rustup, ['toolchain', 'install', channel, '--profile', 'minimal', '--no-self-update'], {
+  await run(rustup, ['toolchain', 'install', channel, ...TOOLCHAIN_PROFILE, '--no-self-update'], {
     cwd: parse(root).root,
     env: {
       PATH: process.env.PATH,

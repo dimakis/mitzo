@@ -135,7 +135,7 @@ protected build:
    `shared/rust-toolchain/.resolved.json`. An exact version (`1.96.1`) or dated
    nightly/beta never changes; any other channel (`stable`, `nightly`, `1.96`)
    is re-resolved at most once a day. When a channel is not current, the job
-   runs `rustup toolchain install <channel> --profile minimal --no-self-update`
+   runs `rustup toolchain install <channel> --profile minimal --component clippy --component rustfmt --no-self-update`
    with a private `RUSTUP_HOME` and `CARGO_HOME`, reads `rustc -vV` and
    publishes the toolchain under `<version>-<host triple>` (prerelease versions
    add the commit date, since every nightly reports the same `release`). An
@@ -187,11 +187,12 @@ only for one exact pin: the channel in `rust-toolchain.toml` or `rust-toolchain`
 at the workspace root, its immediate subdirectories or `.repository-tasks/*`,
 matched exactly against an entry's selector. `RUSTUP_TOOLCHAIN` overrides the
 host default and every directory override, and the seeded toolchains use
-rustup's minimal profile. So there is no toolchain without a pin (`unpinned`),
-for a pin with no seeded entry (`miss`), for conflicting pins (`ambiguous_pin`),
-or for a pin file it cannot use exactly (`unsupported_pin`): a `path`
-toolchain, `components`, `targets` or `profile`, an unusual channel, or an
-unreadable file. Removing the pin withdraws the toolchain.
+rustup's minimal profile plus `clippy` and `rustfmt`. So there is no toolchain
+without a pin (`unpinned`), for a pin with no seeded entry (`miss`), for
+conflicting pins (`ambiguous_pin`), or for a pin file it cannot use exactly
+(`unsupported_pin`): a `path` toolchain, `targets`, a profile other than
+`minimal` or `default`, `components` beyond `clippy` and `rustfmt`, an unusual
+channel, or an unreadable file. Removing the pin withdraws the toolchain.
 
 Only Mitzo task workspaces are provisioned: direct children of a repository's
 `.claude/worktrees`, `.cursor/worktrees` or `.claude/repository-tasks`, or of
@@ -258,7 +259,8 @@ keeps its own store-seeded npm cache under `.mitzo-devtools/cache` (keyed by
 installation identity) as described above. Agent instructions tell agents to
 use these variables, and not to set `CARGO_HOME`, `RUSTUP_HOME` or an npm cache
 elsewhere or install private toolchains. They also say that the provided
-toolchain is minimal: for `rustfmt`, `clippy` or another component, run that
+toolchain carries only `clippy` and `rustfmt` beyond the minimal profile: for
+any other component, run that
 command with `RUSTUP_TOOLCHAIN` unset so the host's rustup resolves it.
 
 To check a live task:

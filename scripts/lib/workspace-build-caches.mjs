@@ -9,7 +9,12 @@ import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/prom
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { ownedDirectory, restoreSharedCache, rustChannelPattern } from './dependency-store.mjs';
+import {
+  ownedDirectory,
+  restoreSharedCache,
+  rustChannelPattern,
+  SEEDED_TOOLCHAIN_COMPONENTS,
+} from './dependency-store.mjs';
 
 export const BUILD_CACHE_DIRECTORIES = ['cargo-home', 'npm-cache', 'rust-toolchains'];
 export const DEVTOOLS = '.mitzo-devtools';
@@ -48,9 +53,29 @@ export async function readTaskFile(path, limit = 4096) {
 }
 const readSmallFile = readTaskFile;
 
+/** A structured pin the seed can serve: no path or targets, the minimal or
+ * default profile, and only components the seed installs (clippy, rustfmt). */
+function seededShape(text) {
+  if (/^\s*(?:targets|path)\s*=/m.test(text)) return false;
+  const profile = /^\s*profile\s*=\s*["']([^"'\n]*)["']\s*$/m.exec(text);
+  if (/^\s*profile\s*=/m.test(text) && !['minimal', 'default'].includes(profile?.[1] ?? ''))
+    return false;
+  if (!/^\s*components\s*=/m.test(text)) return true;
+  const list = /^\s*components\s*=\s*\[([^\]]*)\]/m.exec(text)?.[1];
+  if (list === undefined) return false;
+  const items = list
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return items.every((item) => {
+    const name = /^["']([^"']+)["']$/.exec(item)?.[1];
+    return !!name && SEEDED_TOOLCHAIN_COMPONENTS.includes(name);
+  });
+}
+
 /** A checkout's pin: null without a pin file, `{ channel }` for a supported
- * seeded shape, `{ unsupported }` otherwise (a path toolchain, an unusual
- * channel, or components/targets/profile the minimal seed cannot provide). */
+ * seeded shape, `{ unsupported }` otherwise (a path toolchain, targets, an
+ * unusual channel, or components the seed does not install). */
 export async function pinIn(directory) {
   const toml = await readSmallFile(join(directory, 'rust-toolchain.toml'));
   const text = toml ?? (await readSmallFile(join(directory, 'rust-toolchain')));
@@ -65,8 +90,7 @@ export async function pinIn(directory) {
   const channel = structured
     ? /^\s*channel\s*=\s*["']([^"'\n]+)["']\s*$/m.exec(text)?.[1]
     : text.trim().split('\n')[0]?.trim();
-  if (structured && /^\s*(?:components|targets|profile|path)\s*=/m.test(text))
-    return { unsupported: true };
+  if (structured && !seededShape(text)) return { unsupported: true };
   return channel && rustChannelPattern.test(channel) ? { channel } : { unsupported: true };
 }
 

@@ -662,6 +662,9 @@ const sharedRetention = {
 // channel a repository pins (`1.96.1`, `stable`). A key starts with a digit, so
 // it can never name the usage ledger, a hidden file or a parent directory.
 const rustToolchainKey = /^[0-9][a-z0-9._-]{0,127}$/;
+// Components a seeded toolchain carries beyond rustup's minimal profile. A task
+// pin asking only for these is served from the store.
+export const SEEDED_TOOLCHAIN_COMPONENTS = ['clippy', 'rustfmt'];
 export const rustChannelPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const sharedKey = (kind) => (kind === 'rust-toolchain' ? rustToolchainKey : keyPattern);
 const sharedSelector = (kind) => (kind === 'rust-toolchain' ? rustChannelPattern : keyPattern);
