@@ -46,10 +46,15 @@ at background priority:
    isolated setup with no store or shared caches, verify again, and publish the
    entry and the shared caches.
 3. Install the locked Playwright browsers if they are missing or outdated.
-4. Apply retention using usage receipts from every workspace kind.
+4. Seed the shared Rust caches for any configured Rust repositories
+   ([below](#shared-rust-caches)). Failures are reported in `rust` and never
+   block the Node seed.
+5. Apply retention using usage receipts from every workspace kind.
 
 **Trust boundary.** The job only seeds code that an explicit deploy already
-installed on this host; it fetches nothing and never runs an undeployed commit.
+installed on this host; it fetches no code and never runs an undeployed commit.
+The only downloads are the configured Rust crates and toolchains below, which
+run no repository code.
 Tasks on a newer `main` keep their hit while the lockfile, install hooks and
 toolchain are unchanged since the deployed release; otherwise they install
 privately (with the shared caches) until the next deploy. An operator can seed
@@ -100,6 +105,58 @@ A missing, removed or damaged copy, or any clone failure (for example another
 volume or a read denial), is reported in `sharedCaches` and the task continues
 with its private install; only a redirected task destination fails setup. A git
 dependency still needs network access.
+
+### Shared Rust caches
+
+Agent tasks on Rust repositories otherwise build a private `CARGO_HOME`
+registry (0.2–0.9 GiB) and often a private Rust toolchain each, because task
+sandboxes cannot write `~/.cargo` and each executor call has a temporary `HOME`.
+Two more shared kinds cover them:
+
+| Kind             | Payload                                                                                                                                                  | Key                                                                       | Selector                                                   | Retained |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------- | -------- |
+| `cargo-registry` | A `CARGO_HOME` subset: only `registry/index/`, `registry/cache/` and `git/db/`. No `registry/src`, `git/checkouts`, `bin`, configuration or credentials. | sha256 of the sorted `(repository path, Cargo.lock sha256)` pairs fetched | none                                                       | 1        |
+| `rust-toolchain` | One complete toolchain directory (`bin/cargo`, `bin/rustc`, `lib/…`), usable directly                                                                    | `<version>-<host triple>`, e.g. `1.96.1-aarch64-apple-darwin`             | the channel as the repository pins it (`1.96.1`, `stable`) | 2        |
+
+Seeding is opt-in. List local clones in the optional
+`dependencyStore.cargoRepositories` array of the `.mitzo.json` in the release's
+`REPO_PATH` (absolute paths). It is separate from `repos`, which creates
+worktrees for every session. Without the setting nothing Rust-related runs.
+
+For each repository the job, under the same `.setup` lock and inside that run's
+protected build:
+
+1. Archives the commit of `refs/remotes/origin/HEAD`: the remote default branch
+   as the operator last fetched it, whichever branch the clone has checked out.
+   The job fetches no Git refs. It deletes the snapshot's `.cargo/` so repository
+   cargo configuration (credential providers, source replacement) never applies.
+2. Reads the pinned channel from `rust-toolchain` or `rust-toolchain.toml`. If
+   no entry has that selector (or, for an exact version, the predicted key), it
+   runs `rustup toolchain install <channel> --profile minimal --no-self-update`
+   with a private `RUSTUP_HOME` and `CARGO_HOME`, reads `rustc -vV` for the
+   version and host triple and publishes the toolchain. An existing key is never
+   republished. `stable`, `beta` and `nightly` are re-resolved at most once a day
+   (recorded host-side in `shared/rust-toolchain/.resolved.json`).
+3. If the registry key of the configured lockfiles already exists, stops: a
+   steady-state run uses no network. Otherwise runs `cargo fetch --locked` into
+   one fresh `CARGO_HOME` for all repositories, using the pinned toolchain's own
+   `cargo` (an unpinned repository uses the host `cargo`), then publishes the
+   subset above.
+
+`cargo` and `rustup` are looked up on the job's `PATH` and then in
+`<OS user home>/.cargo/bin` (rustup's default; launchd's `PATH` is minimal). A
+missing binary, an unreadable repository, a missing `origin/HEAD` or
+`Cargo.lock`, an unsupported pin or a failed command is reported per repository
+or channel in the job's `rust` result, and the other repositories, the Node seed
+and retention continue. A repository that keeps failing makes each run fetch
+the others again until it is fixed or removed from the setting.
+
+**Trust.** Only this host job writes these kinds; tasks receive private
+copy-on-write clones, as for the other shared caches. `cargo fetch` runs no
+build scripts or repository code, and cargo verifies each downloaded `.crate`
+against the checksum in `Cargo.lock` (git dependencies are pinned by commit).
+The toolchain comes from rustup's own verified download. The consuming task
+setup decides how it uses these copies.
 
 ### Playwright browsers
 
@@ -189,8 +246,9 @@ This explains why Claude chats' nested clones still held private installs after
 the store was deployed.
 
 The dependency-free Node contract tests cover hits, misses, shared caches,
-identity, retention, consumer discovery, scheduling, lock recovery and browser
-staging. Run the actual sandbox refusal separately through the task executor:
+identity, retention, consumer discovery, scheduling, lock recovery, browser
+staging and Rust seeding (with fake `rustup`/`cargo`; no real download has been
+measured). Run the actual sandbox refusal separately through the task executor:
 
 ```sh
 MITZO_TEST_TASK_SANDBOX=1 node --test scripts/__tests__/dependency-store-sandbox.node-test.mjs
