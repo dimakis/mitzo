@@ -3,7 +3,9 @@
 // path operation here is confined like the task's own commands; nothing below
 // trusts the workspace contents for host authority.
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { Buffer } from 'node:buffer';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -26,15 +28,25 @@ async function present(path) {
   }
 }
 
-async function readSmallFile(path, limit = 4096) {
+/** Read a small task-writable regular file, or null. The host also reads
+ * these files: O_NOFOLLOW refuses a swapped-in link and O_NONBLOCK a planted
+ * FIFO, and the descriptor (not the path) is checked and read, bounded. */
+export async function readTaskFile(path, limit = 4096) {
+  let file;
   try {
-    const info = await lstat(path);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
     if (!info.isFile() || info.size > limit) return null;
-    return await readFile(path, 'utf8');
+    const bytes = Buffer.alloc(limit + 1);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    return bytesRead > limit ? null : bytes.subarray(0, bytesRead).toString('utf8');
   } catch {
     return null;
+  } finally {
+    await file?.close().catch(() => {});
   }
 }
+const readSmallFile = readTaskFile;
 
 /** A checkout's pin: null without a pin file, `{ channel }` for a supported
  * seeded shape, `{ unsupported }` otherwise (a path toolchain, an unusual
@@ -200,12 +212,19 @@ async function excludeInWorkspaceGit(root) {
  * host's own ~/.cargo configuration in effect. */
 export async function provisionBuildCaches({ root, store }) {
   root = resolve(root);
-  await ownedDirectory(root, join(root, DEVTOOLS));
+  await ownedDirectory(root, join(root, DEVTOOLS)).catch((cause) => {
+    if (cause && typeof cause === 'object') cause.stage = 'devtools';
+    throw cause;
+  });
   await excludeInWorkspaceGit(root);
+  const stage = (name) => (cause) => {
+    if (cause && typeof cause === 'object') cause.stage ??= name;
+    throw cause;
+  };
   const [cargo, npm, rust] = await Promise.all([
-    provisionDirectory(store, root, 'cargo-registry', 'cargo-home', false),
-    provisionDirectory(store, root, 'npm-cache', 'npm-cache', true),
-    provisionToolchain(store, root),
+    provisionDirectory(store, root, 'cargo-registry', 'cargo-home', false).catch(stage('cargo')),
+    provisionDirectory(store, root, 'npm-cache', 'npm-cache', true).catch(stage('npm')),
+    provisionToolchain(store, root).catch(stage('rust-toolchain')),
   ]);
   return { 'cargo-registry': cargo, 'npm-cache': npm, 'rust-toolchain': rust };
 }
@@ -232,7 +251,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     (kinds) => process.stdout.write(`${JSON.stringify({ kinds })}\n`),
     (cause) => {
       const code = typeof cause?.code === 'string' ? cause.code : 'provision_failed';
-      process.stdout.write(`${JSON.stringify({ error: code })}\n`);
+      const stage = typeof cause?.stage === 'string' ? cause.stage : 'provision';
+      const message = String(cause?.message ?? cause).slice(0, 300);
+      process.stdout.write(`${JSON.stringify({ error: code, stage, message })}\n`);
       process.exitCode = 1;
     },
   );

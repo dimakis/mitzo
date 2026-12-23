@@ -1,5 +1,13 @@
-import { constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { lstat, open, readFile, realpath } from 'node:fs/promises';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dependencyStoreRoot } from '../scripts/lib/dependency-store.mjs';
@@ -9,6 +17,7 @@ import {
   SELECTION,
   buildCachesCurrent,
   parseSelection,
+  readTaskFile,
   type BuildCacheKinds,
 } from '../scripts/lib/workspace-build-caches.mjs';
 import { createLogger } from './logger.js';
@@ -41,7 +50,7 @@ const RETRY_MS = 10 * 60_000;
 const PROVISION_TIMEOUT_MS = 180_000;
 
 export const WORKSPACE_BUILD_CACHE_INSTRUCTIONS =
-  '\nBuild caches: commands already get CARGO_HOME, npm_config_cache and, for a repository that pins a seeded Rust channel, that toolchain (RUSTUP_TOOLCHAIN, also on PATH), as private copy-on-write copies of the host caches in this workspace’s .mitzo-devtools, including for checkouts under .repository-tasks. Use them as provided: do not set CARGO_HOME, RUSTUP_HOME or an npm cache elsewhere, and do not install private Rust toolchains (rustup, rustup-init) or vendor crate registries. Build output such as target/ stays per checkout.\n';
+  '\nBuild caches: commands already get CARGO_HOME, npm_config_cache and, for a repository that pins a seeded Rust channel, that toolchain (RUSTUP_TOOLCHAIN, also on PATH), as private copy-on-write copies of the host caches in this workspace’s .mitzo-devtools, including for checkouts under .repository-tasks. Use them as provided: do not set CARGO_HOME, RUSTUP_HOME or an npm cache elsewhere, and do not install private Rust toolchains (rustup, rustup-init) or vendor crate registries. The provided toolchain has rustup’s minimal profile (rustc, cargo, rust-std): for rustfmt, clippy or another component, run that command with RUSTUP_TOOLCHAIN unset so the host’s rustup resolves it, and report it if that is unavailable rather than installing one. Build output such as target/ stays per checkout.\n';
 
 export type BuildCacheProvision =
   | { status: 'disabled' | 'ineligible' | 'pending' | 'current' }
@@ -85,6 +94,24 @@ function realDirectorySync(path: string): boolean {
   }
 }
 
+/** Synchronous twin of readTaskFile for the launch-env builder: never follows
+ * a link, never blocks on a FIFO, checks and reads the descriptor, bounded. */
+function readTaskFileSync(path: string, limit = 4096): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > limit) return null;
+    const bytes = Buffer.alloc(limit + 1);
+    const read = readSync(fd, bytes, 0, bytes.length, 0);
+    return read > limit ? null : bytes.subarray(0, read).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 /**
  * Variables for commands run in `root`, from what is provisioned there now.
  * The toolchain is appended to `basePath`, never prepended: these directories
@@ -103,14 +130,7 @@ export function workspaceBuildCacheEnvironment(
   if (realDirectorySync(cargo)) env.CARGO_HOME = cargo;
   if (realDirectorySync(npm)) env.npm_config_cache = npm;
   const toolchains = join(devtools, 'rust-toolchains');
-  let selection: ReturnType<typeof parseSelection> = null;
-  try {
-    const info = lstatSync(join(toolchains, SELECTION));
-    if (info.isFile() && info.size <= 4096)
-      selection = parseSelection(readFileSync(join(toolchains, SELECTION), 'utf8'));
-  } catch {
-    selection = null;
-  }
+  const selection = parseSelection(readTaskFileSync(join(toolchains, SELECTION)) ?? '');
   // Only a toolchain selected for an exact repository pin.
   const toolchain = selection?.pin && selection.key ? join(toolchains, selection.key) : undefined;
   if (toolchain && realDirectorySync(toolchain) && realDirectorySync(join(toolchain, 'bin'))) {
@@ -119,16 +139,6 @@ export function workspaceBuildCacheEnvironment(
     if (basePath) env.PATH = `${basePath}:${join(toolchain, 'bin')}`;
   }
   return env;
-}
-
-async function readSmallFile(path: string): Promise<string | null> {
-  try {
-    const info = await lstat(path);
-    if (!info.isFile() || info.size > 4096) return null;
-    return await readFile(path, 'utf8');
-  } catch {
-    return null;
-  }
 }
 
 /** Layouts whose direct children are Mitzo task workspaces (see the
@@ -168,11 +178,11 @@ async function linkedWorktreeCommonDir(root: string): Promise<string | null> {
   try {
     const dotGit = join(root, '.git');
     if (!(await lstat(dotGit)).isFile()) return null;
-    const target = /^gitdir:\s*(.+)$/m.exec((await readSmallFile(dotGit)) ?? '')?.[1]?.trim();
+    const target = /^gitdir:\s*(.+)$/m.exec((await readTaskFile(dotGit)) ?? '')?.[1]?.trim();
     if (!target) return null;
     const admin = await realpath(resolve(root, target));
-    const common = (await readSmallFile(join(admin, 'commondir')))?.trim();
-    const back = (await readSmallFile(join(admin, 'gitdir')))?.trim();
+    const common = (await readTaskFile(join(admin, 'commondir')))?.trim();
+    const back = (await readTaskFile(join(admin, 'gitdir')))?.trim();
     if (!common || !back) return null;
     const commonDir = await realpath(resolve(admin, common));
     if (
@@ -196,7 +206,8 @@ async function excludeFromGit(commonDir: string): Promise<void> {
   const exclude = join(commonDir, 'info', 'exclude');
   const existing = await lstat(exclude).catch(() => null);
   if (existing && !existing.isFile()) return;
-  const text = existing ? await readFile(exclude, 'utf8') : '';
+  const text = existing ? await readTaskFile(exclude, 1024 * 1024) : '';
+  if (text === null) return;
   const lines = text.split('\n').map((line) => line.trim());
   if ([EXCLUDE_LINE, `/${EXCLUDE_LINE}`, DEVTOOLS, `/${DEVTOOLS}`].some((l) => lines.includes(l)))
     return;
@@ -252,7 +263,8 @@ export const sandboxedBuildCacheProvisioner: BuildCacheProvisioner = async ({
     maxOutputBytes: 16 * 1024,
   });
   const line = output.content.trim().split('\n').at(-1) ?? '';
-  let parsed: { kinds?: BuildCacheKinds; error?: unknown } | undefined;
+  let parsed:
+    { kinds?: BuildCacheKinds; error?: unknown; stage?: unknown; message?: unknown } | undefined;
   try {
     parsed = JSON.parse(line) as typeof parsed;
   } catch {
@@ -260,7 +272,14 @@ export const sandboxedBuildCacheProvisioner: BuildCacheProvisioner = async ({
   }
   if (!output.isError && parsed?.kinds) return parsed.kinds;
   const code = typeof parsed?.error === 'string' ? parsed.error : 'sandboxed_provision_failed';
-  throw Object.assign(new Error(`Workspace build cache provisioning failed: ${code}`), { code });
+  const stage = typeof parsed?.stage === 'string' ? parsed.stage : 'sandbox';
+  // The child's own message, else a bounded tail of what the sandbox printed.
+  const detail =
+    typeof parsed?.message === 'string' ? parsed.message : output.content.trim().slice(-500);
+  throw Object.assign(new Error(`Workspace build cache provisioning failed: ${code}: ${detail}`), {
+    code,
+    stage,
+  });
 };
 
 const inflight = new Map<string, Promise<BuildCacheProvision>>();
@@ -309,10 +328,12 @@ export async function provisionWorkspaceBuildCaches(
       .catch((cause: unknown): BuildCacheProvision => {
         const code = (cause as NodeJS.ErrnoException)?.code;
         const reason = typeof code === 'string' ? code : 'provision_failed';
+        const failedStage = (cause as { stage?: unknown })?.stage;
         log.warn('Workspace build caches unavailable', {
           stage: 'workspace_build_caches',
           code: 'workspace_build_cache_failed',
           reason,
+          failedStage: typeof failedStage === 'string' ? failedStage : 'host',
           root,
           err: cause,
         });

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
@@ -8,13 +9,18 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publishSharedCache } from '../../scripts/lib/dependency-store.mjs';
-import { provisionBuildCaches } from '../../scripts/lib/workspace-build-caches.mjs';
+import {
+  buildCachesCurrent,
+  provisionBuildCaches,
+  readTaskFile,
+} from '../../scripts/lib/workspace-build-caches.mjs';
 
 const sandbox = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock('../sandboxed-command.js', () => ({ executeSandboxedCommand: sandbox.execute }));
@@ -239,6 +245,23 @@ describe('workspace build caches', () => {
     expect(await provisionWorkspaceBuildCaches(workspace)).toEqual({ status: 'disabled' });
   });
 
+  it('never follows a link or blocks on a FIFO the task plants in files the host reads', async () => {
+    const f = await fixture();
+    const workspace = join(f.root, 'planted');
+    const toolchains = join(workspace, '.mitzo-devtools', 'rust-toolchains');
+    await write(join(toolchains, 'k', 'bin', 'cargo'), 'cargo');
+    await write(join(f.root, 'outside.json'), JSON.stringify({ pin: '1.96.0', key: 'k' }));
+    await symlink(join(f.root, 'outside.json'), join(toolchains, 'selection.json'));
+    expect(workspaceBuildCacheEnvironment(workspace, '/bin')).toEqual({});
+    await rm(join(toolchains, 'selection.json'));
+    execFileSync('/usr/bin/mkfifo', [join(toolchains, 'selection.json')]);
+    execFileSync('/usr/bin/mkfifo', [join(workspace, 'rust-toolchain')]);
+    // Both return instead of hanging the server's event loop or a pool thread.
+    expect(workspaceBuildCacheEnvironment(workspace, '/bin')).toEqual({});
+    expect(await buildCachesCurrent(workspace)).toBe(false);
+    expect(await readTaskFile(join(workspace, 'rust-toolchain'))).toBeNull();
+  });
+
   it('stops waiting when the turn is cancelled while provisioning continues', async () => {
     const f = await fixture();
     const { workspace } = await f.worktree('slow');
@@ -288,9 +311,20 @@ describe('workspace build caches', () => {
     expect(options).not.toHaveProperty('networkAccess');
     expect(options.command).toMatch(/scripts\/lib\/workspace-build-caches\.mjs' '\/ws' '\/store'$/);
 
-    sandbox.execute.mockResolvedValueOnce({ content: '{"error":"EACCES"}', isError: true });
+    sandbox.execute.mockResolvedValueOnce({
+      content: '{"error":"EACCES","stage":"npm","message":"EACCES: permission denied"}',
+      isError: true,
+    });
     await expect(
       sandboxedBuildCacheProvisioner({ root: '/ws', store: '/store', signal }),
-    ).rejects.toMatchObject({ code: 'EACCES' });
+    ).rejects.toMatchObject({ code: 'EACCES', stage: 'npm', message: /permission denied/ });
+    // A sandbox that fails before the child reports keeps a bounded output tail.
+    sandbox.execute.mockResolvedValueOnce({ content: 'sandbox-exec: denied', isError: true });
+    await expect(
+      sandboxedBuildCacheProvisioner({ root: '/ws', store: '/store', signal }),
+    ).rejects.toMatchObject({
+      code: 'sandboxed_provision_failed',
+      message: /sandbox-exec: denied/,
+    });
   });
 });
