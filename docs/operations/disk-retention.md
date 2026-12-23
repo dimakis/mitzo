@@ -106,7 +106,14 @@ A repository with a worktree in use outside the retired directory is refused
 Regenerable caches dropped from idle workspaces: `node_modules`, `test-results`,
 `playwright-report`, `coverage`, `.vite`, `.turbo`, Python caches and
 `.mitzo-devtools/{tmp,cache,node-gyp,browsers}`. Toolchains are kept so a resumed
-chat only reinstalls dependencies (`npm run setup:dev -- --install`).
+chat only reinstalls dependencies (`npm run setup:dev -- --install`). The
+workspace build caches `.mitzo-devtools/{cargo-home,npm-cache,rust-toolchains}`
+are dropped too: they are copy-on-write clones of the dependency store that the
+next turn provisions again (see `docs/operations/dependency-store.md`).
+Retirement never puts them in a snapshot, as ignored data or in the uncommitted
+patch, even in a repository that does not ignore `.mitzo-devtools`. They carry
+no `CACHEDIR.TAG`, so they are not treated as build output and stay until the
+idle-cache period.
 
 Tagged build output is any directory with a valid `CACHEDIR.TAG` (the
 [Cache Directory Tagging Specification](https://bford.info/cachedir/)) that the
