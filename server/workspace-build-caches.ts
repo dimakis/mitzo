@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { constants, lstatSync, readFileSync } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -6,6 +6,7 @@ import {
   dependencyStoreRoot,
   ownedDirectory,
   restoreSharedCache,
+  rustChannelPattern,
 } from '../scripts/lib/dependency-store.mjs';
 import { createLogger } from './logger.js';
 
@@ -30,7 +31,6 @@ const DEFAULT_WAIT_MS = 15_000;
 /** An incomplete result (store miss or failure) is retried after this. */
 const RETRY_MS = 10 * 60_000;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const CHANNEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PIN_SCAN_LIMIT = 200;
 
 export const WORKSPACE_BUILD_CACHE_INSTRUCTIONS =
@@ -90,7 +90,8 @@ function readSelectionSync(directory: string): { pin: string | null; key: string
 function parseSelection(text: string): { pin: string | null; key: string | null } | null {
   try {
     const value = JSON.parse(text) as { pin?: unknown; key?: unknown };
-    const pin = typeof value.pin === 'string' && CHANNEL.test(value.pin) ? value.pin : null;
+    const pin =
+      typeof value.pin === 'string' && rustChannelPattern.test(value.pin) ? value.pin : null;
     const key = typeof value.key === 'string' && NAME.test(value.key) ? value.key : null;
     return { pin, key };
   } catch {
@@ -155,7 +156,7 @@ async function pinIn(directory: string): Promise<string | null> {
   if (text === null) return null;
   const channel = /^\s*channel\s*=\s*["']([^"'\n]+)["']/m.exec(text)?.[1];
   const value = channel ?? (/[[=]/.test(text) ? undefined : text.trim().split('\n')[0]?.trim());
-  return value && CHANNEL.test(value) ? value : null;
+  return value && rustChannelPattern.test(value) ? value : null;
 }
 
 /** Distinct pins of the workspace and its immediate (and .repository-tasks) checkouts. */
@@ -264,24 +265,19 @@ async function provisionToolchain(store: string, root: string): Promise<KindStat
     (await present(join(parent, selection.key))) === 'full'
   )
     return 'present';
-  // The store selects by the channel as written; a hashed selector is accepted
-  // too, since publication requires selectors to be SHA-256 keys.
-  const selectors = pin ? [pin, createHash('sha256').update(pin).digest('hex')] : [undefined];
+  // The store selects by the channel exactly as the repository pins it.
   const incoming = join(parent, `.incoming-${randomUUID()}`);
-  let status: KindStatus = 'miss';
+  let status: KindStatus;
   let key: string | null = null;
   try {
-    for (const selector of selectors) {
-      const result = await restoreSharedCache({
-        store,
-        kind: 'rust-toolchain',
-        selector,
-        target: incoming,
-      });
-      status = restoreStatus(result);
-      if (result.status === 'hit') key = result.key;
-      if (result.status !== 'miss') break;
-    }
+    const result = await restoreSharedCache({
+      store,
+      kind: 'rust-toolchain',
+      selector: pin ?? undefined,
+      target: incoming,
+    });
+    status = restoreStatus(result);
+    if (result.status === 'hit') key = result.key;
     if (key !== null) {
       if (!NAME.test(key))
         throw Object.assign(Error('Invalid toolchain key'), { code: 'invalid_entry' });

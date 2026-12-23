@@ -2,6 +2,7 @@
 export function dependencyStoreRoot(): string;
 export function ownedDirectory(root: string, path?: string): Promise<string>;
 export const sharedCacheKinds: readonly string[];
+export const rustChannelPattern: RegExp;
 export type SharedCacheRestore =
   | { status: 'hit'; key: string }
   | { status: 'miss' | 'present' }
