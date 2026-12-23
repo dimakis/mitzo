@@ -513,7 +513,7 @@ it('gives the SDK launch the workspace build caches instead of a per-launch npm 
     mkdirSync(join(toolchain, 'bin'), { recursive: true });
     writeFileSync(
       join(devtools, 'rust-toolchains', 'selection.json'),
-      JSON.stringify({ schema: 1, pin: null, key: 'k'.repeat(64) }),
+      JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
     );
     const handle = child();
     mocked.spawn.mockReturnValue(handle);

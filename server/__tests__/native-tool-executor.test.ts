@@ -317,7 +317,7 @@ describe('native tool execution through session permissions', () => {
     await mkdir(join(toolchain, 'bin'), { recursive: true });
     await writeFile(
       join(devtools, 'rust-toolchains', 'selection.json'),
-      JSON.stringify({ schema: 1, pin: null, key: 'k'.repeat(64) }),
+      JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
     );
     const nested = join(workspace, '.repository-tasks', 'mitzo-core');
     await mkdir(nested, { recursive: true });

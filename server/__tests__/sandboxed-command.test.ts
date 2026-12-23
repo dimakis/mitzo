@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { renameSync, mkdirSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink, stat } from 'node:fs/promises';
@@ -6,6 +7,8 @@ import { join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { createServer } from 'node:http';
 import { executeSandboxedCommand, forwardedCommandEnvironment } from '../sandboxed-command.js';
+import { sandboxedBuildCacheProvisioner } from '../workspace-build-caches.js';
+import { publishSharedCache } from '../../scripts/lib/dependency-store.mjs';
 
 let root: string;
 let cwd: string;
@@ -161,6 +164,24 @@ describe.runIf(process.env.MITZO_SANDBOX_INTEGRATION === '1')('OS sandbox', () =
     expect(result.content).toMatch(new RegExp(`^\\|${cargoHome}\\|`));
     await expect(stat(result.content.split('|')[2])).rejects.toThrow();
   }, 20000);
+  it('provisions workspace build caches from the store under the sandbox', async () => {
+    const store = join(root, 'store');
+    const source = join(store, '.builds', 'npm');
+    await mkdir(join(source, '_cacache'), { recursive: true });
+    await writeFile(join(source, '_cacache', 'tarball'), 'tarball');
+    await publishSharedCache({ store, kind: 'npm-cache', key: 'b'.repeat(64), source });
+    const kinds = await sandboxedBuildCacheProvisioner({
+      root: cwd,
+      store,
+      signal: new AbortController().signal,
+    });
+    expect(kinds).toMatchObject({ 'npm-cache': 'hit', 'cargo-registry': 'miss' });
+    expect(await readFile(join(cwd, '.mitzo-devtools/npm-cache/_cacache/tarball'), 'utf8')).toBe(
+      'tarball',
+    );
+    // Published entries are read-only; let the shared cleanup remove them.
+    execFileSync('/bin/chmod', ['-R', 'u+w', store]);
+  }, 30000);
   it('denies writes outside workspace and reads of credential files', async () => {
     const outside = await run(`printf bad > '${root}/outside'`);
     expect(outside.isError).toBe(true);

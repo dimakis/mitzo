@@ -491,7 +491,7 @@ export function createNativeToolExecutor(
         // Shared build caches for every command, including nested task checkouts.
         // Bounded and never failing: a cache that is not ready yet is just absent.
         const cacheRoot = buildCacheRoot(commandCwd, writableRoots);
-        await provisionWorkspaceBuildCaches(cacheRoot);
+        await provisionWorkspaceBuildCaches(cacheRoot, { signal });
         const env = {
           ...options.env,
           ...workspaceBuildCacheEnvironment(cacheRoot, options.env.PATH ?? ''),

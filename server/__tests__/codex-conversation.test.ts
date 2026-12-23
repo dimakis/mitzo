@@ -1731,7 +1731,7 @@ describe('host GitHub login for native commands', () => {
       mkdirSync(join(toolchain, 'bin'), { recursive: true });
       writeFileSync(
         join(devtools, 'rust-toolchains', 'selection.json'),
-        JSON.stringify({ schema: 1, pin: null, key: 'k'.repeat(64) }),
+        JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
       );
       // A nested task checkout uses the caches of the workspace that holds it.
       const nested = join(workspace, '.repository-tasks', 'mitzo-core');

@@ -3695,7 +3695,8 @@ async function _startChatInner(
       });
       if (sdkToolLibrary) bindToolLibraryStatus(session, sdkToolLibrary);
       // The first command of the turn already sees the shared build caches.
-      if (sdkCredentialBoundary?.confinesWorkspaceWrites) await provisionWorkspaceBuildCaches(cwd);
+      if (sdkCredentialBoundary?.confinesWorkspaceWrites)
+        await provisionWorkspaceBuildCaches(cwd, { signal: abortController.signal });
       await authorizeSdkContext(abortController.signal);
       const sdkOptions: NonNullable<Parameters<typeof query>[0]['options']> = {
         cwd,

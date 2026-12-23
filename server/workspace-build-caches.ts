@@ -1,51 +1,59 @@
-import { randomUUID } from 'node:crypto';
-import { constants, lstatSync, readFileSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { constants, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstat, open, readFile, realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { dependencyStoreRoot } from '../scripts/lib/dependency-store.mjs';
 import {
-  dependencyStoreRoot,
-  ownedDirectory,
-  restoreSharedCache,
-  rustChannelPattern,
-} from '../scripts/lib/dependency-store.mjs';
+  BUILD_CACHE_DIRECTORIES,
+  DEVTOOLS,
+  SELECTION,
+  buildCachesCurrent,
+  parseSelection,
+  type BuildCacheKinds,
+} from '../scripts/lib/workspace-build-caches.mjs';
 import { createLogger } from './logger.js';
+import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 
 /**
  * Per-workspace build caches: private copy-on-write clones of the host's
  * verified shared caches (docs/operations/dependency-store.md), so a task does
- * not download its own Cargo registry, Rust toolchain or npm cache. The store
- * is only read; build output (target/) stays per checkout.
+ * not download its own Cargo registry, Rust toolchain or npm cache. Build
+ * output (target/) stays per checkout.
  *
- * <workspace>/.mitzo-devtools/cargo-home        clone of `cargo-registry`
- * <workspace>/.mitzo-devtools/npm-cache         clone of `npm-cache`
+ * <workspace>/.mitzo-devtools/cargo-home             clone of `cargo-registry`
+ * <workspace>/.mitzo-devtools/npm-cache              clone of `npm-cache`
  * <workspace>/.mitzo-devtools/rust-toolchains/<key>  clone of `rust-toolchain`
+ *
+ * Only Mitzo task workspaces are provisioned. The clones are made inside the
+ * task's OS sandbox (writable: that workspace only), never by the host process
+ * in a directory the task can change. The host itself only reads, and appends
+ * one line to the host-owned Git exclude file of a Mitzo linked worktree.
  */
 const log = createLogger('workspace-build-caches');
 
-export const BUILD_CACHE_DIRECTORIES = ['cargo-home', 'npm-cache', 'rust-toolchains'] as const;
-const DEVTOOLS = '.mitzo-devtools';
-const SELECTION = 'selection.json';
+export { BUILD_CACHE_DIRECTORIES };
 const EXCLUDE_LINE = `${DEVTOOLS}/`;
 /** A turn waits at most this long; provisioning then continues for later launches. */
 const DEFAULT_WAIT_MS = 15_000;
 /** An incomplete result (store miss or failure) is retried after this. */
 const RETRY_MS = 10 * 60_000;
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const PIN_SCAN_LIMIT = 200;
+/** Cloning and verifying a toolchain and registry is bounded. */
+const PROVISION_TIMEOUT_MS = 180_000;
 
 export const WORKSPACE_BUILD_CACHE_INSTRUCTIONS =
-  '\nBuild caches: commands already get CARGO_HOME, npm_config_cache and, when the host has one seeded, a Rust toolchain (RUSTUP_TOOLCHAIN, also on PATH), as private copy-on-write copies of the host caches in this workspace’s .mitzo-devtools, including for checkouts under .repository-tasks. Use them as provided: do not set CARGO_HOME, RUSTUP_HOME or an npm cache elsewhere, and do not install private Rust toolchains (rustup, rustup-init) or vendor crate registries. Build output such as target/ stays per checkout.\n';
+  '\nBuild caches: commands already get CARGO_HOME, npm_config_cache and, for a repository that pins a seeded Rust channel, that toolchain (RUSTUP_TOOLCHAIN, also on PATH), as private copy-on-write copies of the host caches in this workspace’s .mitzo-devtools, including for checkouts under .repository-tasks. Use them as provided: do not set CARGO_HOME, RUSTUP_HOME or an npm cache elsewhere, and do not install private Rust toolchains (rustup, rustup-init) or vendor crate registries. Build output such as target/ stays per checkout.\n';
 
-type KindStatus =
-  'hit' | 'present' | 'miss' | 'ambiguous_pin' | `${'invalid' | 'failed'}:${string}`;
 export type BuildCacheProvision =
-  | { status: 'disabled' }
-  | { status: 'pending' }
+  | { status: 'disabled' | 'ineligible' | 'pending' | 'current' }
   | { status: 'failed'; reason: string }
-  | {
-      status: 'ready';
-      kinds: Record<'cargo-registry' | 'npm-cache' | 'rust-toolchain', KindStatus>;
-    };
+  | { status: 'ready'; kinds: BuildCacheKinds };
+
+/** Clones the caches into `root` under the task sandbox. Injected in tests. */
+export type BuildCacheProvisioner = (input: {
+  root: string;
+  store: string;
+  signal: AbortSignal;
+}) => Promise<BuildCacheKinds>;
 
 /** The fixed host store, or null when switched off (tests, or operator choice). */
 export function workspaceBuildCacheStore(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -77,28 +85,6 @@ function realDirectorySync(path: string): boolean {
   }
 }
 
-function readSelectionSync(directory: string): { pin: string | null; key: string | null } | null {
-  try {
-    const info = lstatSync(join(directory, SELECTION));
-    if (!info.isFile() || info.size > 4096) return null;
-    return parseSelection(readFileSync(join(directory, SELECTION), 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function parseSelection(text: string): { pin: string | null; key: string | null } | null {
-  try {
-    const value = JSON.parse(text) as { pin?: unknown; key?: unknown };
-    const pin =
-      typeof value.pin === 'string' && rustChannelPattern.test(value.pin) ? value.pin : null;
-    const key = typeof value.key === 'string' && NAME.test(value.key) ? value.key : null;
-    return { pin, key };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Variables for commands run in `root`, from what is provisioned there now.
  * The toolchain is appended to `basePath`, never prepended: these directories
@@ -117,25 +103,22 @@ export function workspaceBuildCacheEnvironment(
   if (realDirectorySync(cargo)) env.CARGO_HOME = cargo;
   if (realDirectorySync(npm)) env.npm_config_cache = npm;
   const toolchains = join(devtools, 'rust-toolchains');
-  const selected = realDirectorySync(toolchains) ? readSelectionSync(toolchains)?.key : undefined;
-  const toolchain = selected ? join(toolchains, selected) : undefined;
+  let selection: ReturnType<typeof parseSelection> = null;
+  try {
+    const info = lstatSync(join(toolchains, SELECTION));
+    if (info.isFile() && info.size <= 4096)
+      selection = parseSelection(readFileSync(join(toolchains, SELECTION), 'utf8'));
+  } catch {
+    selection = null;
+  }
+  // Only a toolchain selected for an exact repository pin.
+  const toolchain = selection?.pin && selection.key ? join(toolchains, selection.key) : undefined;
   if (toolchain && realDirectorySync(toolchain) && realDirectorySync(join(toolchain, 'bin'))) {
     env.RUSTUP_TOOLCHAIN = toolchain;
     // Without a base PATH the caller's own default stays; rustup still finds it.
     if (basePath) env.PATH = `${basePath}:${join(toolchain, 'bin')}`;
   }
   return env;
-}
-
-async function present(path: string): Promise<'empty' | 'full' | null> {
-  try {
-    const info = await lstat(path);
-    if (!info.isDirectory() || info.isSymbolicLink()) return null;
-    return (await readdir(path)).length ? 'full' : 'empty';
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw cause;
-  }
 }
 
 async function readSmallFile(path: string): Promise<string | null> {
@@ -148,69 +131,69 @@ async function readSmallFile(path: string): Promise<string | null> {
   }
 }
 
-/** The channel a checkout pins (rust-toolchain.toml or legacy rust-toolchain). */
-async function pinIn(directory: string): Promise<string | null> {
-  const toml = await readSmallFile(join(directory, 'rust-toolchain.toml'));
-  const legacy = toml === null ? await readSmallFile(join(directory, 'rust-toolchain')) : null;
-  const text = toml ?? legacy;
-  if (text === null) return null;
-  const channel = /^\s*channel\s*=\s*["']([^"'\n]+)["']/m.exec(text)?.[1];
-  const value = channel ?? (/[[=]/.test(text) ? undefined : text.trim().split('\n')[0]?.trim());
-  return value && rustChannelPattern.test(value) ? value : null;
-}
+/** Layouts whose direct children are Mitzo task workspaces (see the
+ * retention roots in index.ts); disk retention reclaims their caches. */
+const TASK_WORKSPACE_PARENTS = [
+  join('.claude', 'worktrees'),
+  join('.cursor', 'worktrees'),
+  join('.claude', 'repository-tasks'),
+];
 
-/** Distinct pins of the workspace and its immediate (and .repository-tasks) checkouts. */
-async function rustPins(root: string): Promise<string[]> {
-  const candidates = [root];
-  const children = async (directory: string) => {
-    try {
-      return (await readdir(directory, { withFileTypes: true }))
-        .filter(
-          (entry) =>
-            entry.isDirectory() && !['.git', DEVTOOLS, 'node_modules'].includes(entry.name),
-        )
-        .map((entry) => join(directory, entry.name));
-    } catch {
-      return [];
-    }
-  };
-  for (const child of await children(root)) {
-    if (child === join(root, '.repository-tasks')) candidates.push(...(await children(child)));
-    else candidates.push(child);
-  }
-  const pins = new Set<string>();
-  for (const directory of candidates.slice(0, PIN_SCAN_LIMIT)) {
-    const pin = await pinIn(directory);
-    if (pin) pins.add(pin);
-  }
-  return [...pins];
-}
-
-/** Add `.mitzo-devtools/` to the repository's info/exclude (the common Git
- * directory of a linked worktree). Tracked files are never modified. */
-async function excludeFromGit(root: string): Promise<void> {
-  const dotGit = join(root, '.git');
-  let gitDir: string;
+/**
+ * Whether canonical `root` is a Mitzo task workspace: a direct child of a
+ * host-owned task root. Its parent is outside the workspace, so a task cannot
+ * make another directory qualify. A repository checkout itself (BASE_REPO, a
+ * user-chosen cwd, a home directory) does not, so unisolated chats never get
+ * shared caches written into them.
+ */
+export function isMitzoTaskWorkspace(root: string): boolean {
+  const parent = dirname(root);
+  if (parent === root) return false;
+  if (TASK_WORKSPACE_PARENTS.some((layout) => parent.endsWith(`${sep}${layout}`))) return true;
   try {
-    const info = await lstat(dotGit);
-    if (info.isDirectory()) gitDir = dotGit;
-    else if (info.isFile()) {
-      const target = /^gitdir:\s*(.+)$/m.exec((await readSmallFile(dotGit)) ?? '')?.[1]?.trim();
-      if (!target) return;
-      gitDir = resolve(root, target);
-    } else return;
+    return parent === realpathSync(ordinaryWorkspaceTaskRoot());
   } catch {
-    return;
+    return false;
   }
-  const common = (await readSmallFile(join(gitDir, 'commondir')))?.trim();
-  const commonDir = common ? resolve(gitDir, common) : gitDir;
-  // Only an existing repository's own info directory: a `.git` file names its
-  // Git directory, so nothing is created where it points.
-  const head = await lstat(join(commonDir, 'HEAD')).catch(() => null);
-  const infoDir = join(commonDir, 'info');
-  const info = await lstat(infoDir).catch(() => null);
-  if (!head?.isFile() || !info?.isDirectory() || info.isSymbolicLink()) return;
-  const exclude = join(infoDir, 'exclude');
+}
+
+/**
+ * The host-owned common Git directory when `root` is a Mitzo linked worktree:
+ * its `.git` file names an admin directory under `<common>/worktrees/`,
+ * outside the workspace, whose `gitdir` points back at this checkout. A
+ * self-contained `.git` directory inside the workspace is handled by the
+ * sandboxed provisioner instead; a redirected `.git` file gets nothing.
+ */
+async function linkedWorktreeCommonDir(root: string): Promise<string | null> {
+  try {
+    const dotGit = join(root, '.git');
+    if (!(await lstat(dotGit)).isFile()) return null;
+    const target = /^gitdir:\s*(.+)$/m.exec((await readSmallFile(dotGit)) ?? '')?.[1]?.trim();
+    if (!target) return null;
+    const admin = await realpath(resolve(root, target));
+    const common = (await readSmallFile(join(admin, 'commondir')))?.trim();
+    const back = (await readSmallFile(join(admin, 'gitdir')))?.trim();
+    if (!common || !back) return null;
+    const commonDir = await realpath(resolve(admin, common));
+    if (
+      contains(root, admin) ||
+      contains(root, commonDir) ||
+      dirname(admin) !== join(commonDir, 'worktrees') ||
+      (await realpath(resolve(admin, back))) !== (await realpath(dotGit))
+    )
+      return null;
+    const head = await lstat(join(commonDir, 'HEAD'));
+    const info = await lstat(join(commonDir, 'info'));
+    return head.isFile() && info.isDirectory() && !info.isSymbolicLink() ? commonDir : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Add `.mitzo-devtools/` to the repository's info/exclude. Tracked files are
+ * never modified. */
+async function excludeFromGit(commonDir: string): Promise<void> {
+  const exclude = join(commonDir, 'info', 'exclude');
   const existing = await lstat(exclude).catch(() => null);
   if (existing && !existing.isFile()) return;
   const text = existing ? await readFile(exclude, 'utf8') : '';
@@ -229,102 +212,88 @@ async function excludeFromGit(root: string): Promise<void> {
   }
 }
 
-const restoreStatus = (result: Awaited<ReturnType<typeof restoreSharedCache>>): KindStatus =>
-  result.status === 'invalid' || result.status === 'failed'
-    ? `${result.status}:${result.reason}`
-    : result.status;
-
-async function provisionDirectory(
-  store: string,
-  root: string,
-  kind: 'cargo-registry' | 'npm-cache',
-  name: string,
-): Promise<KindStatus> {
-  const target = join(root, DEVTOOLS, name);
-  if ((await present(target)) === 'full') return 'present';
-  const status = restoreStatus(await restoreSharedCache({ store, kind, target }));
-  // Without a seeded copy the task still keeps one persistent private cache.
-  if (status !== 'hit' && !(await present(target))) await mkdir(target);
-  return status;
-}
-
-async function provisionToolchain(store: string, root: string): Promise<KindStatus> {
-  const pins = await rustPins(root);
-  // RUSTUP_TOOLCHAIN overrides every checkout's pin: with conflicting pins, none.
-  const pin = pins.length === 1 ? pins[0] : null;
-  const parent = await ownedDirectory(root, join(root, DEVTOOLS, 'rust-toolchains'));
-  const selection = parseSelection((await readSmallFile(join(parent, SELECTION))) ?? '');
-  if (pins.length > 1) {
-    await writeSelection(parent, null, null);
-    return 'ambiguous_pin';
-  }
-  if (
-    selection?.key &&
-    selection.pin === pin &&
-    (await present(join(parent, selection.key, 'bin'))) &&
-    (await present(join(parent, selection.key))) === 'full'
-  )
-    return 'present';
-  // The store selects by the channel exactly as the repository pins it.
-  const incoming = join(parent, `.incoming-${randomUUID()}`);
-  let status: KindStatus;
-  let key: string | null = null;
+async function canonicalPath(path: string): Promise<string> {
   try {
-    const result = await restoreSharedCache({
-      store,
-      kind: 'rust-toolchain',
-      selector: pin ?? undefined,
-      target: incoming,
-    });
-    status = restoreStatus(result);
-    if (result.status === 'hit') key = result.key;
-    if (key !== null) {
-      if (!NAME.test(key))
-        throw Object.assign(Error('Invalid toolchain key'), { code: 'invalid_entry' });
-      const destination = join(parent, key);
-      if (await present(destination)) await rm(incoming, { recursive: true, force: true });
-      else await rename(incoming, destination);
-      if (selection?.key && selection.key !== key)
-        await rm(join(parent, selection.key), { recursive: true, force: true });
-    }
-  } finally {
-    await rm(incoming, { recursive: true, force: true });
+    return await realpath(path);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT' || dirname(path) === path) throw cause;
+    return join(await canonicalPath(dirname(path)), basename(path));
   }
-  await writeSelection(parent, pin, key);
-  return status;
 }
 
-async function writeSelection(parent: string, pin: string | null, key: string | null) {
-  const pending = join(parent, `.selection-${randomUUID()}`);
-  await writeFile(pending, JSON.stringify({ schema: 1, pin, key }), { flag: 'wx' });
-  await rename(pending, join(parent, SELECTION));
-}
-
-async function provision(root: string, store: string): Promise<BuildCacheProvision> {
-  await ownedDirectory(root, join(root, DEVTOOLS));
-  await excludeFromGit(root);
-  const [cargo, npm, rust] = await Promise.all([
-    provisionDirectory(store, root, 'cargo-registry', 'cargo-home'),
-    provisionDirectory(store, root, 'npm-cache', 'npm-cache'),
-    provisionToolchain(store, root),
-  ]);
-  return {
-    status: 'ready',
-    kinds: { 'cargo-registry': cargo, 'npm-cache': npm, 'rust-toolchain': rust },
-  };
-}
+/** Runs scripts/lib/workspace-build-caches.mjs as a bounded sandboxed command
+ * that can write only the workspace, with no network and no private roots. */
+export const sandboxedBuildCacheProvisioner: BuildCacheProvisioner = async ({
+  root,
+  store,
+  signal,
+}) => {
+  const [{ executeSandboxedCommand }, { loadAccountProfiles }, { privateCodexRoots }] =
+    await Promise.all([
+      import('./sandboxed-command.js'),
+      import('./account-profiles.js'),
+      import('./codex-private-path.js'),
+    ]);
+  const deniedRoots = await Promise.all(
+    privateCodexRoots(loadAccountProfiles().privateCodexRoots()).map(canonicalPath),
+  );
+  const script = fileURLToPath(
+    new URL('../scripts/lib/workspace-build-caches.mjs', import.meta.url),
+  );
+  const quote = (part: string) => "'" + part.replaceAll("'", "'\\''") + "'";
+  const output = await executeSandboxedCommand({
+    command: [process.execPath, script, root, store].map(quote).join(' '),
+    cwd: root,
+    writableRoots: [root],
+    deniedRoots,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    signal,
+    timeoutMs: PROVISION_TIMEOUT_MS,
+    maxOutputBytes: 16 * 1024,
+  });
+  const line = output.content.trim().split('\n').at(-1) ?? '';
+  let parsed: { kinds?: BuildCacheKinds; error?: unknown } | undefined;
+  try {
+    parsed = JSON.parse(line) as typeof parsed;
+  } catch {
+    parsed = undefined;
+  }
+  if (!output.isError && parsed?.kinds) return parsed.kinds;
+  const code = typeof parsed?.error === 'string' ? parsed.error : 'sandboxed_provision_failed';
+  throw Object.assign(new Error(`Workspace build cache provisioning failed: ${code}`), { code });
+};
 
 const inflight = new Map<string, Promise<BuildCacheProvision>>();
 const incomplete = new Map<string, { at: number; result: BuildCacheProvision }>();
+const settled = (kind: string) => ['hit', 'present', 'unpinned'].includes(kind);
+
+async function provision(
+  root: string,
+  store: string,
+  run: BuildCacheProvisioner,
+): Promise<BuildCacheProvision> {
+  if (!isMitzoTaskWorkspace(root)) return { status: 'ineligible' };
+  const commonDir = await linkedWorktreeCommonDir(root);
+  if (commonDir) await excludeFromGit(commonDir);
+  if (await buildCachesCurrent(root)) return { status: 'current' };
+  const kinds = await run({ root, store, signal: AbortSignal.timeout(PROVISION_TIMEOUT_MS) });
+  return { status: 'ready', kinds };
+}
 
 /**
- * Idempotently provision `root`'s build caches. Waits at most `waitMs`;
- * provisioning then continues and later launches pick it up. Never throws:
- * an optimisation failure is logged and the task runs without that cache.
+ * Idempotently provision `root`'s build caches. Waits at most `waitMs` (or
+ * until `signal` aborts); provisioning then continues and later launches pick
+ * it up. Never throws: a failure is logged and the task runs without caches.
  */
 export async function provisionWorkspaceBuildCaches(
   root: string,
-  options: { store?: string | null; waitMs?: number; now?: () => number } = {},
+  options: {
+    store?: string | null;
+    waitMs?: number;
+    signal?: AbortSignal;
+    now?: () => number;
+    provisioner?: BuildCacheProvisioner;
+  } = {},
 ): Promise<BuildCacheProvision> {
   const store = options.store === undefined ? workspaceBuildCacheStore() : options.store;
   if (store === null) return { status: 'disabled' };
@@ -333,35 +302,66 @@ export async function provisionWorkspaceBuildCaches(
   if (recent && now() - recent.at < RETRY_MS) return recent.result;
   let running = inflight.get(root);
   if (!running) {
-    running = provision(root, store)
+    running = (async () => {
+      const canonical = await realpath(root);
+      return provision(canonical, store, options.provisioner ?? sandboxedBuildCacheProvisioner);
+    })()
       .catch((cause: unknown): BuildCacheProvision => {
         const code = (cause as NodeJS.ErrnoException)?.code;
-        return { status: 'failed', reason: typeof code === 'string' ? code : 'provision_failed' };
+        const reason = typeof code === 'string' ? code : 'provision_failed';
+        log.warn('Workspace build caches unavailable', {
+          stage: 'workspace_build_caches',
+          code: 'workspace_build_cache_failed',
+          reason,
+          root,
+          err: cause,
+        });
+        return { status: 'failed', reason };
       })
       .then((result) => {
         inflight.delete(root);
         const complete =
-          result.status === 'ready' &&
-          Object.values(result.kinds).every((kind) => kind === 'hit' || kind === 'present');
+          result.status === 'current' ||
+          result.status === 'ineligible' ||
+          (result.status === 'ready' && Object.values(result.kinds).every(settled));
         if (complete) incomplete.delete(root);
         else incomplete.set(root, { at: now(), result });
-        if (
-          result.status !== 'ready' ||
-          Object.values(result.kinds).some((kind) => kind !== 'present')
-        )
-          log.info('workspace build caches', { stage: 'workspace_build_caches', root, ...result });
+        if (result.status === 'ready') {
+          const failed = Object.values(result.kinds).some((kind) =>
+            /^(invalid|failed):/.test(kind),
+          );
+          (failed ? log.warn : log.info).call(log, 'workspace build caches', {
+            stage: 'workspace_build_caches',
+            ...(failed ? { code: 'workspace_build_cache_failed' } : {}),
+            root,
+            kinds: result.kinds,
+          });
+        }
         return result;
       });
     inflight.set(root, running);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<BuildCacheProvision>((settle) => {
-    timer = setTimeout(() => settle({ status: 'pending' }), options.waitMs ?? DEFAULT_WAIT_MS);
+  let onAbort: (() => void) | undefined;
+  const pending = new Promise<BuildCacheProvision>((settle) => {
+    const stop = () => settle({ status: 'pending' });
+    timer = setTimeout(stop, options.waitMs ?? DEFAULT_WAIT_MS);
     timer.unref?.();
+    onAbort = stop;
+    if (options.signal?.aborted) stop();
+    else options.signal?.addEventListener('abort', stop, { once: true });
   });
   try {
-    return await Promise.race([running, timeout]);
+    const result = await Promise.race([running, pending]);
+    if (result.status === 'pending' && !options.signal?.aborted)
+      log.info('Workspace build caches not ready; continuing without them', {
+        stage: 'workspace_build_caches',
+        code: 'workspace_build_cache_pending',
+        root,
+      });
+    return result;
   } finally {
     clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener('abort', onAbort);
   }
 }
