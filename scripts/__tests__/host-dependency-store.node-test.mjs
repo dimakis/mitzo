@@ -352,6 +352,7 @@ date=2026-11-01
 case "$3" in
   stable) version="$(cat '${bin}/stable-version')";;
   nightly-*) version=1.98.0-nightly; date="\${3#nightly-}";;
+  nightly) [ ! -e '${bin}/offline' ] || exit 3; version=1.90.0-nightly;;
   *) version="$3";;
 esac
 dir="$RUSTUP_HOME/toolchains/$3-aarch64-apple-darwin"
@@ -497,17 +498,36 @@ it('keeps pinned toolchains while a floating channel moves, and stops reinstalli
     '1.98.0-aarch64-apple-darwin',
   ]);
   assert.equal(await f.installs(), 3);
-  // A channel resolving to a key stored under another selector is reported,
-  // never republished, and recorded so it is not reinstalled every run.
+  // A channel resolving to a key stored under another selector is reported on
+  // every run (tasks selecting it miss), never republished or reinstalled.
   await writeFile(join(f.bin, 'stable-version'), '1.96.1');
   assert.deepEqual(await seed(50), { '1.96.1': 'current', stable: 'shared:1.96.1' });
-  assert.deepEqual(await seed(51), { '1.96.1': 'current', stable: 'current' });
+  assert.deepEqual(await seed(51), { '1.96.1': 'current', stable: 'shared:1.96.1' });
   assert.equal(await f.installs(), 4);
   // Without rustup, a due re-resolution falls back to the last resolved key.
   await rm(join(f.bin, 'rustup'));
   const stale = await f.seedRust(repositories, now + 75 * hour);
   assert.deepEqual(stale.toolchains, { '1.96.1': 'current', stable: 'stale:rustup_not_found' });
   assert.equal(stale['cargo-registry'], 'current');
+});
+
+it('keeps the last copy of every due channel when one re-resolution fails', async (t) => {
+  const f = await rustFixture(t);
+  const repositories = [
+    await f.repository('stable', 'stable'),
+    await f.repository('nightly', 'nightly'),
+  ];
+  const now = Date.now();
+  await f.seedRust(repositories, now);
+  // A day later both are due; stable moves while nightly cannot be resolved.
+  await writeFile(join(f.bin, 'stable-version'), '1.98.0');
+  await writeFile(join(f.bin, 'offline'), '');
+  const later = await f.seedRust(repositories, now + 25 * 60 * 60 * 1000);
+  assert.deepEqual(later.toolchains, { stable: 'published', nightly: 'stale:exit_3' });
+  assert.deepEqual(await f.toolchainKeys(), [
+    '1.90.0-nightly-2026-11-01-aarch64-apple-darwin',
+    '1.98.0-aarch64-apple-darwin',
+  ]);
 });
 
 it('keys dated nightlies by commit date and seeds at most two channels', async (t) => {

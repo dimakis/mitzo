@@ -188,6 +188,8 @@ async function seedToolchains({ store, root, channels, rustup, run, home, now })
   const payload = (key) => join(parent, key, 'payload');
   const use = (key) => recordSharedCacheUse({ store, kind: 'rust-toolchain', key, now });
   const triple = hostTriples[`${process.platform}-${process.arch}`];
+  // Tasks select by channel: a key stored under another channel is reported.
+  const reported = (channel, selector) => (selector === channel ? 'current' : `shared:${selector}`);
   const due = [];
   for (const channel of channels.slice(0, limit)) {
     const last = seeded.some(({ key }) => key === resolved[channel]?.key)
@@ -200,23 +202,42 @@ async function seedToolchains({ store, root, channels, rustup, run, home, now })
       key = seeded.find((entry) => entry.selector === channel || entry.key === predicted)?.key;
     }
     if (key && (await use(key))) {
-      statuses[channel] = 'current';
+      statuses[channel] = reported(channel, seeded.find((entry) => entry.key === key).selector);
       directories.set(channel, payload(key));
     } else due.push({ channel, stale: last?.key });
   }
-  for (const [index, { channel, stale }] of due.entries()) {
+  // A due re-resolution that fails keeps using the last resolved copy.
+  const fallBack = async ({ channel, stale }, cause) => {
+    if (stale && (await use(stale))) {
+      statuses[channel] = `stale:${reason(cause)}`;
+      directories.set(channel, payload(stale));
+    } else statuses[channel] = `failed:${reason(cause)}`;
+  };
+  // Install every due channel, and record the fallbacks of those that failed,
+  // before publishing anything: a new key must not prune a copy still in use.
+  const installed = [];
+  const failed = [];
+  for (const [index, entry] of due.entries()) {
     try {
       if (!rustup) throw coded('rustup_not_found');
-      const { key, directory } = await installToolchain({
-        root,
-        channel,
-        index,
-        rustup,
-        run,
-        home,
+      const { channel } = entry;
+      installed.push({
+        ...entry,
+        ...(await installToolchain({ root, channel, index, rustup, run, home })),
       });
-      const existing = (await seededToolchains(parent)).find((entry) => entry.key === key);
-      if (!existing)
+    } catch (cause) {
+      failed.push([entry, cause]);
+    }
+  }
+  for (const [entry, cause] of failed) await fallBack(entry, cause);
+  for (const entry of installed) {
+    const { channel, key, directory } = entry;
+    try {
+      const existing = (await seededToolchains(parent)).find((seed) => seed.key === key);
+      if (existing) {
+        await use(key);
+        statuses[channel] = reported(channel, existing.selector);
+      } else
         statuses[channel] = (
           await publishSharedCache({
             store,
@@ -227,25 +248,17 @@ async function seedToolchains({ store, root, channels, rustup, run, home, now })
             now,
           })
         ).status;
-      else {
-        // Tasks select by channel; another selector's entry is reported.
-        await use(key);
-        statuses[channel] =
-          existing.selector === channel ? 'current' : `shared:${existing.selector}`;
-      }
       resolved[channel] = { key, at: now };
-      await ownedDirectory(store, parent);
-      const pending = join(parent, `.resolved-${randomUUID()}`);
-      await writeFile(pending, JSON.stringify(resolved), { flag: 'wx' });
-      await rename(pending, statePath);
       directories.set(channel, directory);
     } catch (cause) {
-      // A due re-resolution that fails keeps using the last resolved copy.
-      if (stale && (await use(stale))) {
-        statuses[channel] = `stale:${reason(cause)}`;
-        directories.set(channel, payload(stale));
-      } else statuses[channel] = `failed:${reason(cause)}`;
+      await fallBack(entry, cause);
     }
+  }
+  if (installed.length) {
+    await ownedDirectory(store, parent);
+    const pending = join(parent, `.resolved-${randomUUID()}`);
+    await writeFile(pending, JSON.stringify(resolved), { flag: 'wx' });
+    await rename(pending, statePath);
   }
   return { statuses, directories };
 }
