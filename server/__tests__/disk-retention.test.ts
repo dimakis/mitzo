@@ -378,7 +378,13 @@ describe('retention sweep', () => {
     expect((await lstat(chat)).ino).toBe(before.ino);
     expect((await readdir(chat)).sort()).toEqual(['RETIRED-CHECKOUTS.md', 'notes.md', 'refused']);
     // A partial retirement names what stayed and why.
-    expect(decision.retained).toEqual([{ path: refused, code: 'git_config_not_allowlisted' }]);
+    expect(decision.retained).toEqual([
+      {
+        path: refused,
+        code: 'git_config_not_allowlisted',
+        detail: expect.stringContaining('filter.x.clean'),
+      },
+    ]);
     // The chat learns which snapshot to ask for, not where the private store is.
     const note = await readFile(join(chat, 'RETIRED-CHECKOUTS.md'), 'utf8');
     expect(note).toContain(basename(decision.snapshots![1]));
@@ -666,9 +672,30 @@ describe('retention sweep', () => {
     const broken = await f.workspace('broken-ref', 0);
     await mkdir(join(broken, '.git', 'refs', 'tags'), { recursive: true });
     await writeFile(join(broken, '.git', 'refs', 'tags', 'gone'), `${'1'.repeat(40)}\n`);
-    await age(parent, 20);
-    await age(broken, 20);
-    const { report, log } = await sweep(f, [stopped(parent), stopped(broken)]);
+    // Objects borrowed from a deleted directory: refused by name, and warned
+    // about on every sweep like any other repository Git cannot read.
+    const borrowed = await f.workspace('missing-alternates', 0);
+    const gone = join(root!, 'deleted', 'objects');
+    await writeFile(join(borrowed, '.git', 'objects', 'info', 'alternates'), `${gone}\n`);
+    for (const path of [parent, broken, borrowed]) await age(path, 20);
+    const { report, log } = await sweep(f, [stopped(parent), stopped(broken), stopped(borrowed)]);
+    expect(report.decisions[2]).toMatchObject({
+      action: 'drop-caches',
+      reason: 'retire-refused:alternates_missing',
+      refusalDetail: expect.stringContaining(gone),
+      outcome: 'applied',
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      'disk retention workspace unreadable',
+      expect.objectContaining({
+        directory: borrowed,
+        error: {
+          code: 'alternates_missing',
+          stage: 'inspect',
+          message: expect.stringContaining(gone),
+        },
+      }),
+    );
     // With the caches gone, later sweeps still name the unreadable workspace.
     await age(broken, 20);
     const later = await sweep(f, [stopped(broken)]);

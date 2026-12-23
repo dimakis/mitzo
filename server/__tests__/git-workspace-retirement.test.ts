@@ -519,7 +519,22 @@ describe('git workspace retirement', () => {
     await rm(nested, { recursive: true });
     await writeFile(alternates(outer), '../../missing-objects\n');
     expect((await inspectGitWorkspace(outer)).refusal?.code).toBe('alternates_missing');
-    await writeFile(alternates(outer), `${join(f.upstream, 'objects')}\n`);
+    // Alternates are followed transitively, as Git does.
+    const middle = join(root!, 'middle', 'objects');
+    await mkdir(join(middle, 'info'), { recursive: true });
+    await writeFile(join(middle, 'info', 'alternates'), '../../gone/objects\n');
+    await writeFile(alternates(outer), `${middle}\n`);
+    expect((await inspectGitWorkspace(outer)).refusal).toMatchObject({
+      code: 'alternates_missing',
+      detail: expect.stringContaining(join(root!, 'gone', 'objects')),
+    });
+    // C-quoted entries (Git quotes unusual bytes) are unquoted before checking.
+    const quoted = join(root!, 'q"\u00e9', 'objects');
+    await mkdir(join(quoted, 'info'), { recursive: true });
+    await writeFile(
+      join(middle, 'info', 'alternates'),
+      `"${join(root!, 'q\\"\\303\\251')}/objects"\n`,
+    );
     expect((await inspectGitWorkspace(outer)).refusal).toBeUndefined();
   });
 
