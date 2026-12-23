@@ -216,7 +216,13 @@ Retirement (`server/git-workspace-retirement.ts`) never byte-copies a workspace.
 Owned repository tasks (independent clones and linked worktrees) retire through
 `RepositoryWorkspaces.retireTask`, which journals the snapshot receipt and keeps
 the existing stopped-owner authority checks. `restoreTask` restores independent
-tasks from the snapshot. Session worktrees, unowned directories and checkouts in
+tasks from the snapshot. A task's recorded root identity is its device and
+inode numbers. macOS renumbers APFS volumes at each restart, so a device number
+recorded before a restart is re-pinned when the inode, canonical path and parent
+volume still match; a replaced directory (new inode) is still refused. A refusal
+before the first archive attempt puts the record back as it was, and an expired
+lease that never started an attempt is resumable rather than uncertain.
+Session worktrees, unowned directories and checkouts in
 ordinary chats are retired by the sweep into
 `<private>/repository-sources/retention-snapshots`.
 
