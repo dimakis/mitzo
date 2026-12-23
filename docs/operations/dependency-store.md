@@ -207,7 +207,10 @@ reads: if the copies are current it does nothing. Otherwise it runs
 `scripts/lib/workspace-build-caches.mjs` as a bounded sandboxed command that
 can write only that workspace, with no network and the private provider roots
 denied. The host process never creates, renames or deletes paths inside a
-directory the task can change. `.mitzo-devtools/` is added to Git's
+directory the task can change. It reads task-writable files (pins, `.git`,
+`selection.json`) only through a descriptor opened with `O_NOFOLLOW` and
+`O_NONBLOCK`, so a planted link or FIFO is refused rather than followed or
+waited on. `.mitzo-devtools/` is added to Git's
 `info/exclude`, never to tracked files. For a self-contained checkout the
 sandboxed side writes `.git/info/exclude`. For a linked worktree the host
 appends it to the common Git directory's exclude file, the only host write, and
@@ -225,7 +228,9 @@ a per-launch npm cache. The server logs:
   toolchain reason. It is a warning with code `workspace_build_cache_failed`
   when a clone is `invalid:` or `failed:`.
 - `Workspace build caches unavailable` (warn, `workspace_build_cache_failed`,
-  with the cause) when provisioning itself fails.
+  with the cause and `failedStage`: `devtools`, `cargo`, `npm`,
+  `rust-toolchain`, `sandbox` or `host`) when provisioning itself fails. A
+  sandbox failure keeps the child's message or a bounded tail of its output.
 - `Workspace build caches not ready; continuing without them`
   (`workspace_build_cache_pending`) when a turn stops waiting.
 
@@ -252,7 +257,9 @@ to the store, and build output such as `target/` stays per checkout. `setup:dev`
 keeps its own store-seeded npm cache under `.mitzo-devtools/cache` (keyed by
 installation identity) as described above. Agent instructions tell agents to
 use these variables, and not to set `CARGO_HOME`, `RUSTUP_HOME` or an npm cache
-elsewhere or install private toolchains.
+elsewhere or install private toolchains. They also say that the provided
+toolchain is minimal: for `rustfmt`, `clippy` or another component, run that
+command with `RUSTUP_TOOLCHAIN` unset so the host's rustup resolves it.
 
 To check a live task:
 
