@@ -81,6 +81,9 @@ export default defineConfig({
       // The free-space floor reads the host volume; suites that only allocate
       // test workspaces must not fail on a nearly full dev disk. Floor tests set it.
       MITZO_DISK_FLOOR_GB: '0',
+      // Runtimes never clone the host's real dependency store into test
+      // workspaces. Build-cache tests pass their own fake store.
+      MITZO_WORKSPACE_BUILD_CACHES: 'off',
       AUTH_PASSPHRASE: 'test-passphrase-for-vitest',
       AUTH_SECRET: 'test-secret-that-is-definitely-long-enough-for-hs256',
       COOKIE_MAX_AGE_HOURS: '1',
