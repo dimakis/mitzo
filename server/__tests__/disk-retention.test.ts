@@ -378,7 +378,13 @@ describe('retention sweep', () => {
     expect((await lstat(chat)).ino).toBe(before.ino);
     expect((await readdir(chat)).sort()).toEqual(['RETIRED-CHECKOUTS.md', 'notes.md', 'refused']);
     // A partial retirement names what stayed and why.
-    expect(decision.retained).toEqual([{ path: refused, code: 'git_config_not_allowlisted' }]);
+    expect(decision.retained).toEqual([
+      {
+        path: refused,
+        code: 'git_config_not_allowlisted',
+        detail: expect.stringContaining('filter.x.clean'),
+      },
+    ]);
     // The chat learns which snapshot to ask for, not where the private store is.
     const note = await readFile(join(chat, 'RETIRED-CHECKOUTS.md'), 'utf8');
     expect(note).toContain(basename(decision.snapshots![1]));
@@ -599,7 +605,11 @@ describe('retention sweep', () => {
           directory: path,
           reason: 'idle-build-output',
           outcome: 'failed',
-          error: { code: 'EACCES', stage: 'drop-caches' },
+          error: {
+            code: 'EACCES',
+            stage: 'drop-caches',
+            message: expect.stringContaining('EACCES'),
+          },
         }),
       );
       expect(await exists(join(path, 'README.md'))).toBe(true);
@@ -662,9 +672,30 @@ describe('retention sweep', () => {
     const broken = await f.workspace('broken-ref', 0);
     await mkdir(join(broken, '.git', 'refs', 'tags'), { recursive: true });
     await writeFile(join(broken, '.git', 'refs', 'tags', 'gone'), `${'1'.repeat(40)}\n`);
-    await age(parent, 20);
-    await age(broken, 20);
-    const { report, log } = await sweep(f, [stopped(parent), stopped(broken)]);
+    // Objects borrowed from a deleted directory: refused by name, and warned
+    // about on every sweep like any other repository Git cannot read.
+    const borrowed = await f.workspace('missing-alternates', 0);
+    const gone = join(root!, 'deleted', 'objects');
+    await writeFile(join(borrowed, '.git', 'objects', 'info', 'alternates'), `${gone}\n`);
+    for (const path of [parent, broken, borrowed]) await age(path, 20);
+    const { report, log } = await sweep(f, [stopped(parent), stopped(broken), stopped(borrowed)]);
+    expect(report.decisions[2]).toMatchObject({
+      action: 'drop-caches',
+      reason: 'retire-refused:alternates_missing',
+      refusalDetail: expect.stringContaining(gone),
+      outcome: 'applied',
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      'disk retention workspace unreadable',
+      expect.objectContaining({
+        directory: borrowed,
+        error: {
+          code: 'alternates_missing',
+          stage: 'inspect',
+          message: expect.stringContaining(gone),
+        },
+      }),
+    );
     // With the caches gone, later sweeps still name the unreadable workspace.
     await age(broken, 20);
     const later = await sweep(f, [stopped(broken)]);
@@ -673,7 +704,11 @@ describe('retention sweep', () => {
       expect.objectContaining({
         directory: broken,
         outcome: 'unchanged',
-        error: { code: 'git_command_failed', stage: 'inspect' },
+        error: {
+          code: 'git_command_failed',
+          stage: 'inspect',
+          message: expect.stringContaining('bad object'),
+        },
       }),
     );
     for (const [index, checkout] of [nested, broken].entries()) {
@@ -720,7 +755,7 @@ describe('retention sweep', () => {
       expect.objectContaining({
         directory: missing,
         reason: 'inspection-failed',
-        error: { code: 'ENOENT', stage: 'inspect' },
+        error: { code: 'ENOENT', stage: 'inspect', message: expect.stringContaining('ENOENT') },
       }),
     );
     expect(log.info).toHaveBeenCalledWith(
@@ -894,32 +929,50 @@ describe('retention sweep', () => {
     }
   });
 
-  it('keeps a workspace whose owner became live before the effect', async () => {
+  it('keeps a workspace whose owner became live before the effect, recording why', async () => {
     const f = await fixture();
     const idle = await f.workspace('idle', 30);
+    const uncoded = await f.workspace('uncoded', 30);
+    const target = (directory: string): RetentionTarget => ({
+      directory,
+      bucket: 'worktrees',
+      owner: 'stopped',
+      ownerReason: 'ended',
+      closed: true,
+      retirement: 'direct',
+    });
+    const log = { info: vi.fn(), warn: vi.fn() };
     const report = await runRetentionSweep({
-      targets: [
-        {
-          directory: idle,
-          bucket: 'worktrees',
-          owner: 'stopped',
-          ownerReason: 'ended',
-          closed: true,
-          retirement: 'direct',
-        },
-      ],
+      targets: [target(idle), target(uncoded)],
       policy,
       snapshotRoot: f.snapshots,
-      assertStillEligible: async () => {
-        throw Object.assign(new Error('owner resumed'), { code: 'owner_live' });
+      log,
+      assertStillEligible: async ({ directory }) => {
+        if (directory === idle)
+          throw Object.assign(new Error('owner resumed'), { code: 'owner_live' });
+        // An error without a code keeps its (first line, capped) message.
+        throw new Error(`unexpected ${'x'.repeat(300)}\nsecond line`);
       },
     });
     expect(report.decisions[0]).toMatchObject({
       action: 'retire',
       outcome: 'failed',
-      error: { code: 'owner_live' },
+      error: { code: 'owner_live', message: 'owner resumed' },
     });
-    expect(await exists(join(idle, 'node_modules'))).toBe(true);
+    const message = `unexpected ${'x'.repeat(300)}`.slice(0, 200);
+    expect(report.decisions[1]).toMatchObject({
+      outcome: 'failed',
+      error: { code: 'retention_failed', stage: 'retire', message },
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      'disk retention decision failed',
+      expect.objectContaining({
+        directory: uncoded,
+        error: { code: 'retention_failed', stage: 'retire', message },
+      }),
+    );
+    for (const directory of [idle, uncoded])
+      expect(await exists(join(directory, 'node_modules'))).toBe(true);
   });
 
   it('prunes retention snapshots beyond the snapshot retention period', async () => {

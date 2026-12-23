@@ -10,6 +10,7 @@ import {
   readdir,
   realpath,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -394,6 +395,70 @@ export interface GitInspectionOptions {
   allowWorktrees?: ReadonlySet<string>;
 }
 
+const MAX_ALTERNATE_DEPTH = 5; // Git ignores alternates nested deeper than this.
+const C_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  '\\': 92,
+};
+
+/** Git's C-style quoting (`"a\"b\303\251"`), used for unusual bytes in paths.
+ * Undefined when malformed. */
+function unquoteC(line: string): string | undefined {
+  const bytes: number[] = [];
+  for (let index = 1; index < line.length; index++) {
+    const char = line[index];
+    if (char === '"') return index === line.length - 1 ? Buffer.from(bytes).toString() : undefined;
+    if (char !== '\\') {
+      bytes.push(...Buffer.from(char));
+      continue;
+    }
+    const next = line[++index];
+    const octal = line.slice(index, index + 3);
+    if (/^[0-3][0-7]{2}$/.test(octal)) {
+      bytes.push(parseInt(octal, 8));
+      index += 2;
+    } else if (next in C_ESCAPES) bytes.push(C_ESCAPES[next]);
+    else return undefined;
+  }
+  return undefined;
+}
+
+/** The first object directory reachable through `objects/info/alternates`
+ * (followed transitively, as Git does) that does not exist. Objects borrowed
+ * from it are gone, so Git reports them as bad. */
+async function findMissingAlternate(
+  objects: string,
+  depth = 0,
+  seen = new Set<string>(),
+): Promise<string | undefined> {
+  if (depth > MAX_ALTERNATE_DEPTH || seen.has(objects)) return undefined;
+  seen.add(objects);
+  const list = await readFile(join(objects, 'info', 'alternates'), 'utf8').catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    },
+  );
+  for (const raw of list.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const entry = line.startsWith('"') ? unquoteC(line) : line;
+    const path = resolve(objects, entry ?? line);
+    if (entry === undefined || !(await stat(path).catch(() => undefined))?.isDirectory())
+      return path;
+    const missing = await findMissingAlternate(path, depth + 1, seen);
+    if (missing) return missing;
+  }
+  return undefined;
+}
+
 /** Read-only inspection. Never writes to the repository (optional locks off). */
 export async function inspectGitWorkspace(
   directory: string,
@@ -430,6 +495,13 @@ export async function inspectGitWorkspace(
     return refusal(base, 'external_git_directory', 'Workspace Git directory is external');
   if (kind === 'linked' && (await exists(join(gitDir, 'locked'))))
     return refusal(base, 'worktree_locked', 'Locked worktrees are retained');
+  const missingAlternate = await findMissingAlternate(join(commonDir, 'objects'));
+  if (missingAlternate)
+    return refusal(
+      { ...base, kind, gitDirectory: gitDir, commonDirectory: commonDir },
+      'alternates_missing',
+      `Object alternates point at a missing directory: ${missingAlternate}`,
+    );
 
   const configKeys = new Set(
     (
@@ -439,7 +511,11 @@ export async function inspectGitWorkspace(
       .filter(Boolean)
       .map((key) => key.toLowerCase()),
   );
-  if (configKeys.has('extensions.worktreeconfig'))
+  // Git exits 128 listing per-worktree config when the worktree has none.
+  if (
+    configKeys.has('extensions.worktreeconfig') &&
+    (await exists(join(gitDir, 'config.worktree')))
+  )
     for (const key of (
       await git(directory, ['config', '--worktree', '--list', '--name-only'], { allowExit: [1] })
     ).stdout.split('\n'))

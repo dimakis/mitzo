@@ -157,10 +157,20 @@ describe('git workspace retirement', () => {
     const f = await fixture();
     const main = await f.clone('main-checkout');
     const linked = join(root!, 'linked');
+    // Per-worktree config enabled, but this worktree has no config.worktree file
+    // (Git exits 128 reading it); a worktree that has one is still allowlisted.
+    git(main, 'config', 'extensions.worktreeConfig', 'true');
     git(main, 'worktree', 'add', '-q', '-b', 'session/one', linked, 'origin/main');
+    const guarded = join(root!, 'guarded');
+    git(main, 'worktree', 'add', '-q', '-b', 'session/guarded', guarded, 'origin/main');
+    git(guarded, 'config', '--worktree', 'filter.evil.clean', 'touch /tmp/should-not-run');
+    expect((await inspectGitWorkspace(guarded)).refusal).toMatchObject({
+      code: 'git_config_not_allowlisted',
+    });
     await addCaches(linked);
     const inspection = await inspectGitWorkspace(linked);
     expect(inspection).toMatchObject({ kind: 'linked', cleanAndPushed: true });
+    expect(inspection.refusal).toBeUndefined();
     await retireGitWorkspace(linked, { archiveRoot: f.archives, operationId: 'op-2' });
     expect(await exists(linked)).toBe(false);
     expect(git(main, 'worktree', 'list', '--porcelain')).not.toContain(linked);
@@ -484,6 +494,48 @@ describe('git workspace retirement', () => {
       retireGitWorkspace(path, { archiveRoot: f.archives, operationId: 'op-6' }),
     ).rejects.toMatchObject({ code: 'git_config_not_allowlisted' });
     expect(await exists(path)).toBe(true);
+  });
+
+  it('retains a workspace whose object alternates are missing, naming the cause', async () => {
+    const f = await fixture();
+    const outer = await f.clone('alternates-outer');
+    const nested = join(outer, '.nested');
+    execFileSync('git', ['clone', '-q', f.upstream, nested], { env });
+    git(nested, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+    const alternates = (path: string) => join(path, '.git', 'objects', 'info', 'alternates');
+    await writeFile(alternates(nested), `# comment\n${join(root!, 'deleted', 'objects')}\n`);
+    const inspection = await inspectGitWorkspace(outer);
+    expect(inspection.refusal).toMatchObject({
+      code: 'alternates_missing',
+      detail: expect.stringContaining('.nested'),
+    });
+    await expect(
+      retireGitWorkspace(outer, { archiveRoot: f.archives, operationId: 'alternates' }),
+    ).rejects.toMatchObject({ code: 'alternates_missing' });
+    expect(await exists(join(nested, 'README.md'))).toBe(true);
+    expect(await readdir(f.archives)).toEqual([]);
+    // The workspace's own alternates are checked too; relative paths resolve
+    // against its objects directory.
+    await rm(nested, { recursive: true });
+    await writeFile(alternates(outer), '../../missing-objects\n');
+    expect((await inspectGitWorkspace(outer)).refusal?.code).toBe('alternates_missing');
+    // Alternates are followed transitively, as Git does.
+    const middle = join(root!, 'middle', 'objects');
+    await mkdir(join(middle, 'info'), { recursive: true });
+    await writeFile(join(middle, 'info', 'alternates'), '../../gone/objects\n');
+    await writeFile(alternates(outer), `${middle}\n`);
+    expect((await inspectGitWorkspace(outer)).refusal).toMatchObject({
+      code: 'alternates_missing',
+      detail: expect.stringContaining(join(root!, 'gone', 'objects')),
+    });
+    // C-quoted entries (Git quotes unusual bytes) are unquoted before checking.
+    const quoted = join(root!, 'q"\u00e9', 'objects');
+    await mkdir(join(quoted, 'info'), { recursive: true });
+    await writeFile(
+      join(middle, 'info', 'alternates'),
+      `"${join(root!, 'q\\"\\303\\251')}/objects"\n`,
+    );
+    expect((await inspectGitWorkspace(outer)).refusal).toBeUndefined();
   });
 
   it('retains the workspace when it changes after the snapshot', async () => {
