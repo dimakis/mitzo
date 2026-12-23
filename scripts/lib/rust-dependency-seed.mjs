@@ -13,14 +13,16 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { userInfo } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, parse } from 'node:path';
 import process from 'node:process';
 import { promisify } from 'node:util';
 import {
   ownedDirectory,
   publishSharedCache,
+  recordSharedCacheUse,
   removeAbandonedBuild,
   rustChannelPattern,
+  sharedCacheRetention,
 } from './dependency-store.mjs';
 import { failureCode, git, snapshotCommit } from './host-commands.mjs';
 
@@ -37,9 +39,11 @@ const commandLimits = { timeout: 30 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 };
 // What tasks receive: download caches only. Extracted sources, installed
 // binaries, configuration and credentials never leave the host build.
 const registrySubset = ['registry/index', 'registry/cache', 'git/db'];
-// Channels that move; anything else (`1.96.1`, `nightly-2026-12-01`) is fixed.
-const floatingChannel = /^(stable|beta|nightly)$/;
 const exactVersion = /^\d+\.\d+\.\d+$/;
+// An exact version or a dated nightly/beta never changes; any other channel
+// (`stable`, `nightly`, `1.96`) is re-resolved at most once a day.
+const moving = (channel) =>
+  !exactVersion.test(channel) && !/^(?:nightly|beta)-\d{4}-\d{2}-\d{2}$/.test(channel);
 const hostTriples = {
   'darwin-arm64': 'aarch64-apple-darwin',
   'darwin-x64': 'x86_64-apple-darwin',
@@ -106,10 +110,11 @@ async function toolchainPin(source) {
 async function snapshotRepository({ repository, source, home }) {
   let commit;
   try {
-    const resolved = ['rev-parse', '--verify', 'refs/remotes/origin/HEAD^{commit}'];
+    const resolved = ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}'];
     commit = (await git(['-C', repository, ...resolved], home)).stdout.trim();
-  } catch {
-    throw coded('no_default_branch');
+  } catch (cause) {
+    // `--quiet` exits 1 only for a missing ref; anything else keeps its code.
+    throw cause.code === 1 ? coded('no_default_branch') : cause;
   }
   await snapshotCommit(repository, source, commit);
   let lock;
@@ -134,28 +139,13 @@ async function seededToolchains(parent) {
   return seeded;
 }
 
-/** The seeded toolchain directory for `channel`, installing and publishing it
- * when no entry exists. An existing key is never republished. Floating
- * channels are re-resolved at most once a day (recorded host-side only). */
-async function rustToolchain({ store, root, channel, index, rustup, run, home, now }) {
-  const parent = join(store, 'shared', 'rust-toolchain');
-  const seeded = await seededToolchains(parent);
-  const statePath = join(parent, '.resolved.json');
-  const resolved = (await readJson(statePath)) ?? {};
-  const floating = floatingChannel.test(channel);
-  const predicted =
-    exactVersion.test(channel) && hostTriples[`${process.platform}-${process.arch}`];
-  const current = floating
-    ? now - resolved[channel]?.at < day && seeded.find(({ key }) => key === resolved[channel].key)
-    : seeded.find(
-        ({ key, selector }) =>
-          selector === channel || (predicted && key === `${channel}-${predicted}`),
-      );
-  if (current) return { status: 'current', directory: join(parent, current.key, 'payload') };
-  if (!rustup) throw coded('rustup_not_found');
+/** Install `channel` into a private rustup home inside the build and read its
+ * key (`<version>-<host triple>`; prerelease versions add the commit date,
+ * because every nightly reports the same `release`). */
+async function installToolchain({ root, channel, index, rustup, run, home }) {
   const rustupHome = join(root, `rustup-${index}`);
   await run(rustup, ['toolchain', 'install', channel, '--profile', 'minimal', '--no-self-update'], {
-    cwd: root,
+    cwd: parse(root).root,
     env: {
       PATH: process.env.PATH,
       HOME: home,
@@ -175,37 +165,102 @@ async function rustToolchain({ store, root, channel, index, rustup, run, home, n
     ...commandLimits,
   });
   const field = (name) => new RegExp(`^${name}: (\\S+)$`, 'm').exec(stdout)?.[1];
-  const key = `${field('release')}-${field('host')}`;
-  const status = seeded.some((entry) => entry.key === key)
-    ? 'current'
-    : (
-        await publishSharedCache({
-          store,
-          kind: 'rust-toolchain',
-          key,
-          selector: channel,
-          source: directory,
-          now,
-        })
-      ).status;
-  if (floating) {
-    await ownedDirectory(store, parent);
-    const pending = join(parent, `.resolved-${randomUUID()}`);
-    await writeFile(pending, JSON.stringify({ ...resolved, [channel]: { key, at: now } }), {
-      flag: 'wx',
-    });
-    await rename(pending, statePath);
+  const release = field('release');
+  const version = release?.includes('-') ? `${release}-${field('commit-date')}` : release;
+  return { key: `${version}-${field('host')}`, directory };
+}
+
+/** Seed one toolchain per pinned channel, up to the kind's retention bound.
+ * Every toolchain still in use is recorded before anything is published, so a
+ * new key never prunes one that a configured repository pins. An existing key
+ * is never republished; each channel's resolution is recorded host-side so it
+ * is not reinstalled on every run. Returns a status and a usable directory
+ * (the stored copy, or the build's own install) per channel. */
+async function seedToolchains({ store, root, channels, rustup, run, home, now }) {
+  const parent = join(store, 'shared', 'rust-toolchain');
+  const statuses = {};
+  const directories = new Map();
+  const limit = sharedCacheRetention('rust-toolchain');
+  for (const channel of channels.slice(limit)) statuses[channel] = 'skipped:retention_limit';
+  const seeded = await seededToolchains(parent);
+  const statePath = join(parent, '.resolved.json');
+  const resolved = (await readJson(statePath)) ?? {};
+  const payload = (key) => join(parent, key, 'payload');
+  const use = (key) => recordSharedCacheUse({ store, kind: 'rust-toolchain', key, now });
+  const triple = hostTriples[`${process.platform}-${process.arch}`];
+  const due = [];
+  for (const channel of channels.slice(0, limit)) {
+    const last = seeded.some(({ key }) => key === resolved[channel]?.key)
+      ? resolved[channel]
+      : undefined;
+    let key;
+    if (last && (!moving(channel) || now - last.at < day)) key = last.key;
+    else if (!moving(channel)) {
+      const predicted = exactVersion.test(channel) && triple && `${channel}-${triple}`;
+      key = seeded.find((entry) => entry.selector === channel || entry.key === predicted)?.key;
+    }
+    if (key && (await use(key))) {
+      statuses[channel] = 'current';
+      directories.set(channel, payload(key));
+    } else due.push({ channel, stale: last?.key });
   }
-  return { status, directory };
+  for (const [index, { channel, stale }] of due.entries()) {
+    try {
+      if (!rustup) throw coded('rustup_not_found');
+      const { key, directory } = await installToolchain({
+        root,
+        channel,
+        index,
+        rustup,
+        run,
+        home,
+      });
+      const existing = (await seededToolchains(parent)).find((entry) => entry.key === key);
+      if (!existing)
+        statuses[channel] = (
+          await publishSharedCache({
+            store,
+            kind: 'rust-toolchain',
+            key,
+            selector: channel,
+            source: directory,
+            now,
+          })
+        ).status;
+      else {
+        // Tasks select by channel; another selector's entry is reported.
+        await use(key);
+        statuses[channel] =
+          existing.selector === channel ? 'current' : `shared:${existing.selector}`;
+      }
+      resolved[channel] = { key, at: now };
+      await ownedDirectory(store, parent);
+      const pending = join(parent, `.resolved-${randomUUID()}`);
+      await writeFile(pending, JSON.stringify(resolved), { flag: 'wx' });
+      await rename(pending, statePath);
+      directories.set(channel, directory);
+    } catch (cause) {
+      // A due re-resolution that fails keeps using the last resolved copy.
+      if (stale && (await use(stale))) {
+        statuses[channel] = `stale:${reason(cause)}`;
+        directories.set(channel, payload(stale));
+      } else statuses[channel] = `failed:${reason(cause)}`;
+    }
+  }
+  return { statuses, directories };
 }
 
 /** Fetch with the pinned toolchain's own cargo (no rustup proxy involved), or
- * the host cargo for an unpinned repository. cargo fetch runs no build scripts
+ * the host cargo when there is no seeded toolchain for the repository. cargo fetch runs no build scripts
  * and verifies each downloaded crate against the lockfile's checksum. */
 async function fetchRepository({ source, toolchain, cargo, cargoHome, home, run }) {
   const bin = toolchain && join(toolchain, 'bin');
-  await run(bin ? join(bin, 'cargo') : cargo, ['fetch', '--locked'], {
-    cwd: source,
+  const manifest = join(source, 'Cargo.toml');
+  await run(bin ? join(bin, 'cargo') : cargo, ['fetch', '--locked', '--manifest-path', manifest], {
+    // Cargo reads `.cargo/config.toml` from every ancestor of its working
+    // directory (the store is under the operator's home, so ~/.cargo too):
+    // run from the filesystem root so only the private CARGO_HOME applies.
+    cwd: parse(source).root,
     env: {
       PATH: bin ? `${bin}${delimiter}${process.env.PATH}` : process.env.PATH,
       HOME: home,
@@ -252,18 +307,17 @@ export async function seedRustCaches({
         result.repositories[name] = `failed:${reason(cause)}`;
       }
     }
-    const toolchains = new Map();
-    for (const [index, channel] of [
-      ...new Set(candidates.map((c) => c.channel).filter(Boolean)),
-    ].entries()) {
-      try {
-        const seeded = await rustToolchain({ store, root, channel, index, rustup, run, home, now });
-        toolchains.set(channel, seeded.directory);
-        result.toolchains[channel] = seeded.status;
-      } catch (cause) {
-        result.toolchains[channel] = `failed:${reason(cause)}`;
-      }
-    }
+    const channels = [...new Set(candidates.map(({ channel }) => channel).filter(Boolean))];
+    const { statuses, directories: toolchains } = await seedToolchains({
+      store,
+      root,
+      channels,
+      rustup,
+      run,
+      home,
+      now,
+    });
+    result.toolchains = statuses;
     // One registry for the configured set, keyed by each repository's lockfile.
     const registryKey = (list) =>
       sha256(
@@ -283,8 +337,8 @@ export async function seedRustCaches({
       for (const candidate of candidates) {
         try {
           const toolchain = candidate.channel && toolchains.get(candidate.channel);
-          if (candidate.channel && !toolchain) throw coded('toolchain_unavailable');
-          if (!toolchain && !cargo) throw coded('cargo_not_found');
+          if (!toolchain && !cargo)
+            throw coded(candidate.channel ? 'toolchain_unavailable' : 'cargo_not_found');
           await fetchRepository({
             source: candidate.source,
             toolchain,

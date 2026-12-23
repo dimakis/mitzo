@@ -130,18 +130,33 @@ protected build:
    as the operator last fetched it, whichever branch the clone has checked out.
    The job fetches no Git refs. It deletes the snapshot's `.cargo/` so repository
    cargo configuration (credential providers, source replacement) never applies.
-2. Reads the pinned channel from `rust-toolchain` or `rust-toolchain.toml`. If
-   no entry has that selector (or, for an exact version, the predicted key), it
+2. Reads the pinned channel from `rust-toolchain` or `rust-toolchain.toml`.
+   Each channel's resolution is recorded host-side in
+   `shared/rust-toolchain/.resolved.json`. An exact version (`1.96.1`) or dated
+   nightly/beta never changes; any other channel (`stable`, `nightly`, `1.96`)
+   is re-resolved at most once a day. When a channel is not current, the job
    runs `rustup toolchain install <channel> --profile minimal --no-self-update`
-   with a private `RUSTUP_HOME` and `CARGO_HOME`, reads `rustc -vV` for the
-   version and host triple and publishes the toolchain. An existing key is never
-   republished. `stable`, `beta` and `nightly` are re-resolved at most once a day
-   (recorded host-side in `shared/rust-toolchain/.resolved.json`).
+   with a private `RUSTUP_HOME` and `CARGO_HOME`, reads `rustc -vV` and
+   publishes the toolchain under `<version>-<host triple>` (prerelease versions
+   add the commit date, since every nightly reports the same `release`). An
+   existing key is never republished. A channel that resolves to a key stored
+   under another channel is reported as `shared:<that channel>`; tasks selecting
+   it by channel miss until it moves to a version of its own. If a due
+   re-resolution fails (for example `rustup` is missing), the last resolved copy
+   is used and reported as `stale:<reason>`.
 3. If the registry key of the configured lockfiles already exists, stops: a
-   steady-state run uses no network. Otherwise runs `cargo fetch --locked` into
-   one fresh `CARGO_HOME` for all repositories, using the pinned toolchain's own
-   `cargo` (an unpinned repository uses the host `cargo`), then publishes the
-   subset above.
+   steady-state run uses no network. Otherwise runs
+   `cargo fetch --locked --manifest-path <snapshot>/Cargo.toml` into one fresh
+   `CARGO_HOME` for all repositories, from the filesystem root so that no
+   ancestor `.cargo/config.toml` (including the operator's `~/.cargo`) applies.
+   It uses the pinned toolchain's own `cargo`; a repository without a seeded
+   toolchain uses the host `cargo`. Then it publishes the subset above.
+
+**Retention.** Every toolchain a configured repository still uses is recorded
+as used before anything is published, so a new key only prunes toolchains no
+configured repository pins. At most two channels (the retention bound) are
+seeded; further channels are reported as `skipped:retention_limit` and their
+repositories fetch with the host `cargo`. The registry keeps one copy.
 
 `cargo` and `rustup` are looked up on the job's `PATH` and then in
 `<OS user home>/.cargo/bin` (rustup's default; launchd's `PATH` is minimal). A

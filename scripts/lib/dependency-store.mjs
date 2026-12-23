@@ -719,9 +719,8 @@ export async function publishSharedCache({
         await cleanupAfter(() => removeOwned(pending), primary);
       }
     }
-    // Keep the newest keys of this kind (by publication or re-publication).
-    const ledgerPath = join(parent, 'usage.json');
-    const ledger = (await exists(ledgerPath)) ? JSON.parse(await readFile(ledgerPath, 'utf8')) : {};
+    // Keep the newest keys of this kind (by publication, re-publication or use).
+    const ledger = await readSharedLedger(parent);
     ledger[key] = now;
     const keep = Object.entries(ledger)
       .sort(([a, x], [b, y]) => y - x || b.localeCompare(a))
@@ -733,12 +732,43 @@ export async function publishSharedCache({
       await removeOwned(join(parent, name));
       removed.push(name);
     }
-    const pending = join(parent, `.usage-${randomUUID()}`);
-    await writeFile(pending, JSON.stringify(Object.fromEntries(keep.map((k) => [k, ledger[k]]))), {
-      flag: 'wx',
-    });
-    await rename(pending, ledgerPath);
+    await writeSharedLedger(parent, Object.fromEntries(keep.map((k) => [k, ledger[k]])));
     return { kind, key, status: 'published', removed };
+  });
+}
+
+async function readSharedLedger(parent) {
+  const path = join(parent, 'usage.json');
+  return (await exists(path)) ? JSON.parse(await readFile(path, 'utf8')) : {};
+}
+async function writeSharedLedger(parent, ledger) {
+  const pending = join(parent, `.usage-${randomUUID()}`);
+  await writeFile(pending, JSON.stringify(ledger), { flag: 'wx' });
+  await rename(pending, join(parent, 'usage.json'));
+}
+
+/** How many keys of a shared kind retention keeps. */
+export const sharedCacheRetention = (kind) => sharedRetention[kind];
+
+/** Host-only. Record that a stored shared copy is still in use, so a later
+ * publication of the same kind does not prune it as superseded. Returns
+ * false when the key is no longer stored. */
+export async function recordSharedCacheUse({
+  store = dependencyStoreRoot(),
+  kind,
+  key,
+  now = Date.now(),
+}) {
+  if (!sharedCacheKinds.includes(kind) || !sharedKey(kind).test(key ?? ''))
+    throw error('invalid_shared_cache');
+  store = resolve(store);
+  return withWriter(store, async () => {
+    const parent = join(store, 'shared', kind);
+    if (!(await exists(join(parent, key)))) return false;
+    const ledger = await readSharedLedger(parent);
+    ledger[key] = now;
+    await writeSharedLedger(parent, ledger);
+    return true;
   });
 }
 
