@@ -274,7 +274,7 @@ export async function createClaudeLoginProcess(
     // visit". Accept either label, an optional colon and the link on the same or
     // the next line. loginUrl still validates the complete authorization URL.
     const match =
-      /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t]*(?:\r?\n[ \t]*)?(https:\/\/[^\s]+)\r?\n/.exec(
+      /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t]*(?:\r*\n[ \t]*)?(https:\/\/[^\s]+)\r*\n/.exec(
         nativeLoginText(buffer),
       );
     if (match) {
