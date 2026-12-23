@@ -13,12 +13,20 @@ import {
   type GitWorkspaceInspection,
 } from './git-workspace-retirement.js';
 import { createLogger, type Logger } from './logger.js';
+import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
 const log = createLogger('disk-retention');
 const DAY_MS = 86_400_000;
 /** `.mitzo-devtools` children dropped from idle workspaces. Toolchains stay so a
- * resumed chat only reinstalls dependencies (matches the manual reclaim script). */
-const IDLE_DEVTOOLS_CACHES = new Set(['tmp', 'cache', 'node-gyp', 'browsers']);
+ * resumed chat only reinstalls dependencies (matches the manual reclaim script).
+ * Build caches are store clones that the next turn provisions again. */
+const IDLE_DEVTOOLS_CACHES = new Set([
+  'tmp',
+  'cache',
+  'node-gyp',
+  'browsers',
+  ...BUILD_CACHE_DIRECTORIES,
+]);
 const ACTIVITY_SCAN_LIMIT = 50_000;
 const CACHE_SCAN_DEPTH = 8;
 /** Left in a chat's directory to say where its retired checkouts went. */

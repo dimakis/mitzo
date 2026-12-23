@@ -441,6 +441,12 @@ describe('retention sweep', () => {
     git(path, 'commit', '-qm', 'tracked coverage directory');
     await mkdir(join(path, '.mitzo-devtools', 'cache'), { recursive: true });
     await writeFile(join(path, '.mitzo-devtools', 'cache', 'blob'), 'tool cache');
+    // Workspace build caches are private store clones, re-provisioned on use.
+    const buildCaches = ['cargo-home', 'npm-cache', 'rust-toolchains'];
+    for (const name of buildCaches) {
+      await mkdir(join(path, '.mitzo-devtools', name), { recursive: true });
+      await writeFile(join(path, '.mitzo-devtools', name, 'blob'), 'build cache');
+    }
     const plain = join(root!, 'worktrees', 'not-git');
     await mkdir(join(plain, 'node_modules'), { recursive: true });
     await writeFile(join(plain, 'node_modules', 'file.js'), 'unknown provenance');
@@ -462,6 +468,8 @@ describe('retention sweep', () => {
     });
     expect(await exists(join(path, 'node_modules'))).toBe(false);
     expect(await exists(join(path, '.mitzo-devtools', 'cache'))).toBe(false);
+    for (const name of buildCaches)
+      expect(await exists(join(path, '.mitzo-devtools', name))).toBe(false);
     expect(await exists(join(path, 'coverage', 'source.txt'))).toBe(true);
     expect(await exists(join(plain, 'node_modules', 'file.js'))).toBe(true);
   });

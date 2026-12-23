@@ -17,6 +17,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { measureBucket } from './disk-guard.js';
 import { createLogger, type Logger } from './logger.js';
+import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
 const log = createLogger('workspace-retirement');
 
@@ -58,7 +59,8 @@ export const REGENERABLE_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
   '.mypy_cache',
   '.ruff_cache',
 ]);
-/** Regenerable children of the per-workspace `.mitzo-devtools` directory. */
+/** Regenerable children of the per-workspace `.mitzo-devtools` directory,
+ * including the build caches cloned from the host store (workspace-build-caches.ts). */
 export const REGENERABLE_DEVTOOLS: ReadonlySet<string> = new Set([
   'tmp',
   'cache',
@@ -66,6 +68,7 @@ export const REGENERABLE_DEVTOOLS: ReadonlySet<string> = new Set([
   'browsers',
   'toolchains',
   'prefix',
+  ...BUILD_CACHE_DIRECTORIES,
 ]);
 const IGNORED_FILE_NAMES = new Set(['.DS_Store']);
 const MAX_IGNORED_BYTES = 256 * 1024 * 1024;
