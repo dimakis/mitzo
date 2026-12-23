@@ -12,7 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   gitIgnoredDirectories,
@@ -77,6 +77,20 @@ async function addCaches(path: string) {
   await writeFile(join(path, 'node_modules', 'dep', 'index.js'), 'x'.repeat(4096));
   await mkdir(join(path, '.mitzo-devtools', 'cache'), { recursive: true });
   await writeFile(join(path, '.mitzo-devtools', 'cache', 'blob'), 'cache');
+}
+
+/** Workspace build caches (workspace-build-caches.ts): private store clones. */
+async function addBuildCaches(path: string) {
+  const devtools = join(path, '.mitzo-devtools');
+  for (const file of [
+    'cargo-home/registry/cache/crate.crate',
+    'npm-cache/_cacache/tarball',
+    `rust-toolchains/${'k'.repeat(64)}/bin/cargo`,
+  ]) {
+    await mkdir(dirname(join(devtools, file)), { recursive: true });
+    await writeFile(join(devtools, file), 'cache');
+  }
+  await writeFile(join(devtools, 'rust-toolchains', 'selection.json'), '{}');
 }
 
 async function exists(path: string) {
@@ -256,6 +270,7 @@ describe('git workspace retirement', () => {
     await writeFile(join(path, 'untracked.txt'), 'new file\n');
     await writeFile(join(path, '.env'), 'SECRET_NAME=value\n');
     await addCaches(path);
+    await addBuildCaches(path);
     const inspection = await inspectGitWorkspace(path);
     expect(inspection).toMatchObject({ cleanAndPushed: false, dirty: true, unpushedCommits: 1 });
     expect(inspection.ignoredFiles).toEqual(['.env']);
@@ -276,6 +291,9 @@ describe('git workspace retirement', () => {
     expect(tarListing).toContain('.env');
     expect(tarListing).not.toContain('node_modules');
     expect(tarListing).not.toContain('.mitzo-devtools');
+    const patch = await readFile(join(result.snapshot.directory, 'uncommitted.patch'), 'utf8');
+    expect(patch).toContain('untracked.txt');
+    expect(patch).not.toContain('.mitzo-devtools');
 
     const restored = join(root!, 'restored');
     await restoreGitWorkspaceSnapshot(result.snapshot.directory, restored, { source: f.upstream });
