@@ -7,6 +7,7 @@ import { sessionPromptTools } from '../session-prompt-tools.js';
 import { agentToolCatalog } from '../agent-tool-catalog.js';
 import { retainNativeHostToolOperator } from '../native-host-tool-operator.js';
 import { revokeAuthSession } from '../auth.js';
+import { setPrStatusSource } from '../pr-status-tool.js';
 
 const f = vi.hoisted(() => ({
   create: vi.fn(async () => ({ id: 'timer', status: 'active' })),
@@ -182,6 +183,39 @@ it('rejects missing signed actor, forged source, missing call identity, and dese
     true,
   );
   expect(f.send).not.toHaveBeenCalled();
+});
+it('serves PrStatus through the dispatcher without operator capture, and refuses it when deselected or denied', async () => {
+  // No signed operator: a chat PR Watch woke in the background can still read.
+  const x = fixture(false);
+  const rows = vi.fn(() => []);
+  setPrStatusSource({ rows });
+  cleanup.push(() => setPrStatusSource(undefined));
+  const ok = await x.tools.execute('PrStatus', { pr: 7 }, x.signal, x.call);
+  expect(ok?.isError).toBe(false);
+  expect(JSON.parse(ok!.content)).toMatchObject({ githubCalls: 0, watched: false });
+  expect(f.approve).not.toHaveBeenCalled();
+  // Invalid input never reaches the source.
+  expect(
+    (await x.tools.execute('PrStatus', { repository: 'not a repo' }, x.signal, x.call))?.isError,
+  ).toBe(true);
+  // A missing PR Watch source is an explicit error result, not an empty answer.
+  setPrStatusSource(undefined);
+  const missing = await x.tools.execute('PrStatus', {}, x.signal, x.call);
+  expect(missing).toMatchObject({ isError: true });
+  expect(missing?.content).toMatch(/PR Watch is not available/);
+  setPrStatusSource({ rows });
+  // An active skill whose ceiling excludes it refuses it.
+  x.session.activeSkillPolicy = new Set(['Read']);
+  const denied = await x.tools.execute('PrStatus', {}, x.signal, x.call);
+  expect(denied).toMatchObject({ isError: true });
+  expect(denied?.content).toMatch(/can no longer use this tool/);
+  x.session.activeSkillPolicy = null;
+  // A profile that does not select it refuses it.
+  bindAgentToolSelection(x.session, { tools: [] } as never);
+  const deselected = await x.tools.execute('PrStatus', {}, x.signal, x.call);
+  expect(deselected).toMatchObject({ isError: true });
+  expect(deselected?.content).toMatch(/can no longer use this tool/);
+  expect(rows).toHaveBeenCalledTimes(1);
 });
 it('keeps listings read-only and makes task and session tools selectable across ordinary host routes', async () => {
   const x = fixture();

@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SessionTransport } from '../../packages/harness/src/session-transport.js';
 import { ConnectionRegistry } from '../../packages/harness/src/connection-registry.js';
-import { runQueryLoop, drainQueryLoopFinalization } from '../query-loop.js';
+import {
+  runQueryLoop,
+  drainQueryLoopFinalization,
+  UNCLASSIFIED_TURN_FAILURE,
+} from '../query-loop.js';
 import { classifyProviderFailure } from '../provider-failure.js';
 import * as notificationCenter from '../notification-center.js';
 import * as ntfyTransport from '../notify.js';
@@ -12,12 +16,28 @@ import type { SessionRegistry } from '../session-registry.js';
 import { EventStore } from '../event-store.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
-import { OrdinarySdkTurnEvidence } from '../ordinary-sdk-turn-evidence.js';
+import {
+  OrdinarySdkTurnEvidence,
+  observeOrdinarySdkResult,
+  readOrdinarySdkTurnDiagnostic,
+} from '../ordinary-sdk-turn-evidence.js';
+import { readOwnedVertexRetrySource } from '../ordinary-local-vertex-queue.js';
 import { sdkPersistenceFailure } from '../sdk-persistence-diagnostics.js';
+import {
+  LIMIT_RESETS_AT_SECONDS,
+  LIMIT_SESSION,
+  limitResult,
+  rateLimitEvent,
+  syntheticLimitReply,
+  toolUseReply,
+} from './fixtures/claude-usage-limit.js';
 import type { Span as OTelSpan } from '@opentelemetry/api';
 
 const persistenceWarning = vi.hoisted(() => ({ cause: undefined as Error | undefined }));
 const queryLoopLogs = vi.hoisted(
+  () => [] as { level: string; message: string; context?: Record<string, unknown> }[],
+);
+const turnUsageLogs = vi.hoisted(
   () => [] as { level: string; message: string; context?: Record<string, unknown> }[],
 );
 vi.mock('../logger.js', async (original) => {
@@ -30,10 +50,12 @@ vi.mock('../logger.js', async (original) => {
         ...logger,
         info(message: string, context?: Record<string, unknown>) {
           if (name === 'query-loop') queryLoopLogs.push({ level: 'info', message, context });
+          if (name === 'turn-usage') turnUsageLogs.push({ level: 'info', message, context });
           logger.info(message, context);
         },
         warn(message: string, context?: Record<string, unknown>) {
           if (name === 'query-loop') queryLoopLogs.push({ level: 'warn', message, context });
+          if (name === 'turn-usage') turnUsageLogs.push({ level: 'warn', message, context });
           if (
             name === 'query-loop' &&
             message === 'Claude native persistence was not confirmed' &&
@@ -1316,6 +1338,7 @@ describe('runQueryLoop', () => {
       clientId,
       expect.objectContaining({ is_error: false }),
       'original-input',
+      { toolsStarted: false },
     );
   });
 
@@ -2498,6 +2521,483 @@ describe('runQueryLoop', () => {
       expect(transport.sent).toContainEqual(
         expect.objectContaining({ type: 'error', providerFailure: failure }),
       );
+      expect(stored.filter((event) => event.type === 'error')).toHaveLength(1);
+    });
+
+    it('persists a named error before the failed terminal event of an unclassified error result', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-unclassified-failure';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'success',
+            session_id: 'sess-unclassified-failure',
+            is_error: true,
+            result: 'API Error: 400 Bearer sk-private',
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const stored = store.getSessionEvents('sess-unclassified-failure');
+      const failures = stored.filter((event) => event.type === 'error');
+      const terminalEvent = stored.find((event) => event.type === 'session_end');
+      expect(failures).toHaveLength(1);
+      expect(failures[0].payload).toMatchObject({
+        sessionId: 'sess-unclassified-failure',
+        code: 'provider_turn_failed',
+        stage: 'provider_result',
+        correlationId: expect.any(String),
+        error: UNCLASSIFIED_TURN_FAILURE,
+      });
+      expect(failures[0].payload).not.toHaveProperty('nonfatal');
+      expect(terminalEvent?.payload).toMatchObject({ terminalReason: 'failed' });
+      expect(failures[0].seq).toBeLessThan(terminalEvent!.seq);
+      // The provider's raw result text is never published.
+      expect(JSON.stringify(stored)).not.toContain('sk-private');
+      expect(transport.sent).toContainEqual(
+        expect.objectContaining({ type: 'error', error: UNCLASSIFIED_TURN_FAILURE }),
+      );
+    });
+
+    describe('Claude usage-limit refusal', () => {
+      const personal = {
+        accountId: 'personal',
+        accountLabel: 'Personal Max',
+        provider: 'anthropic-claude',
+        profileRevision: 'route-1',
+        model: 'claude-opus-5-5',
+      };
+      // The fixture reset is in the future relative to the run.
+      const resetsAt = Math.max(LIMIT_RESETS_AT_SECONDS, Math.ceil(Date.now() / 1000) + 3600);
+
+      it('replaces the unclassified error with a named usage limit for the account', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        const onResult = vi.fn();
+        await runQueryLoop(
+          eventStream([
+            rateLimitEvent('rejected', { resetsAt }),
+            syntheticLimitReply(),
+            limitResult(),
+          ]),
+          clientId,
+          registry,
+          abortController,
+          store,
+          undefined,
+          { onResult },
+        );
+
+        const stored = store.getSessionEvents(LIMIT_SESSION);
+        const failures = stored.filter((event) => event.type === 'error');
+        expect(failures).toHaveLength(1);
+        expect(failures[0].payload).toMatchObject({
+          error: expect.stringMatching(/^Usage limit reached on Personal Max\. Resets .+\./),
+          providerFailure: {
+            category: 'usage_exhausted',
+            code: 'claude_usage_limit',
+            retryable: false,
+            ambiguous: false,
+            resetsAt: resetsAt * 1000,
+            limitType: 'five_hour',
+            accountLabel: 'Personal Max',
+          },
+        });
+        expect(failures[0].payload).not.toHaveProperty('code', 'provider_turn_failed');
+        expect(stored.find((event) => event.type === 'session_end')?.payload).toMatchObject({
+          terminalReason: 'failed',
+        });
+        expect(onResult).toHaveBeenCalledWith(
+          clientId,
+          expect.objectContaining({
+            is_error: true,
+            provider_failure: expect.objectContaining({ category: 'usage_exhausted' }),
+          }),
+          undefined,
+          { toolsStarted: false },
+        );
+        // The CLI's own limit text is never published or persisted.
+        expect(JSON.stringify(stored)).not.toContain('PRIVATE');
+        expect(JSON.stringify(transport.sent)).not.toContain('PRIVATE');
+      });
+
+      it('reports tools that already ran before the refusal', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        const onResult = vi.fn();
+        await runQueryLoop(
+          eventStream([
+            toolUseReply(),
+            rateLimitEvent('rejected', { resetsAt }),
+            syntheticLimitReply(),
+            limitResult(),
+          ]),
+          clientId,
+          registry,
+          abortController,
+          store,
+          undefined,
+          { onResult },
+        );
+        expect(onResult).toHaveBeenCalledWith(
+          clientId,
+          expect.objectContaining({ is_error: true }),
+          undefined,
+          { toolsStarted: true },
+        );
+      });
+
+      it.each([
+        { name: 'a usage refusal after tools ran', tools: true, usage: true, failed: true },
+        { name: 'a usage refusal before any tool', tools: false, usage: true, failed: true },
+        { name: 'a non-usage failure', tools: false, usage: false, failed: true },
+        { name: 'a successful result', tools: true, usage: false, failed: false },
+      ])(
+        'carries $name from the query loop to the owner’s settled evidence',
+        async ({ tools, usage, failed }) => {
+          const binding = {
+            version: 2 as const,
+            account: {
+              accountId: personal.accountId,
+              provider: 'anthropic-claude' as const,
+              profileRevision: personal.profileRevision,
+            },
+            harness: { implementation: 'claude-sdk' as const },
+            execution: { location: 'local' as const, targetId: 'mac', targetRevision: 'target' },
+          };
+          store.admitOrdinaryLocalVertexCommand(
+            {
+              sessionId: LIMIT_SESSION,
+              repositoryWorkspaceId: 'workspace',
+              cwd: '/fixture',
+              accountBinding: {
+                ...binding.account,
+                accountLabel: personal.accountLabel,
+                model: 'offline',
+              },
+            },
+            binding,
+            {
+              clientMsgId: 'first',
+              requestFingerprint: 'fingerprint-first',
+              payload: { text: 'first' },
+              selection: {
+                version: 1 as const,
+                agent: { profileId: 'published', revision: 1 },
+                context: { source: 'none' as const, revision: null },
+                permission: { mode: 'ask' as const, revision: 0 },
+                model: 'offline',
+                thinking: null,
+              },
+            },
+          );
+          const owner = new OrdinaryLocalVertexCommandOwner({
+            store,
+            sessionId: LIMIT_SESSION,
+            assertCurrent: async () => {},
+            query: {
+              setModel: vi.fn(async () => {}),
+              setMaxThinkingTokens: vi.fn(async () => {}),
+              push: vi.fn(async () => {}),
+              abort: vi.fn(),
+            },
+            settings: () => ({ model: 'offline', thinkingTokens: null }),
+            turnEvidence: new OrdinarySdkTurnEvidence(store, LIMIT_SESSION, LIMIT_SESSION),
+          });
+          await owner.enqueue('first');
+          registry.setSessionId(clientId, LIMIT_SESSION);
+          registry.get(clientId)!.accountBinding = personal;
+          await runQueryLoop(
+            eventStream([
+              {
+                type: 'user',
+                uuid: 'first-input',
+                parent_tool_use_id: null,
+                message: { role: 'user', content: 'first' },
+              },
+              ...(tools ? [toolUseReply()] : []),
+              ...(usage ? [rateLimitEvent('rejected', { resetsAt })] : []),
+              ...(failed
+                ? [syntheticLimitReply(usage ? 'rate_limit' : 'overloaded'), limitResult()]
+                : [{ type: 'result', session_id: LIMIT_SESSION, is_error: false }]),
+            ]),
+            clientId,
+            registry,
+            abortController,
+            store,
+            undefined,
+            {
+              initialClientMsgId: 'first',
+              onUserInput: (_clientId, id) => owner.inputObserved(id),
+              onResult: (_clientId, result, id, evidence) =>
+                observeOrdinarySdkResult(owner, id, result, evidence),
+            },
+          );
+          const diagnostic = readOrdinarySdkTurnDiagnostic(store, LIMIT_SESSION, 'first');
+          expect(diagnostic.sdkOutcome).toBe(failed ? 'failed' : 'completed');
+          if (usage)
+            expect(diagnostic.refusal).toEqual({
+              category: 'usage_exhausted',
+              toolsStarted: tools,
+              resetsAt: resetsAt * 1000,
+            });
+          else expect(diagnostic).not.toHaveProperty('refusal');
+          expect(store.getOrdinarySdkTurnRefusals(LIMIT_SESSION, 'first')).toHaveLength(
+            usage ? 1 : 0,
+          );
+          if (failed)
+            expect(readOwnedVertexRetrySource(store, LIMIT_SESSION)).toMatchObject({
+              settledFailure: true,
+              // Only a refusal before any tool call skips the repeat warning.
+              requiresConfirmation: !usage || tools,
+            });
+        },
+      );
+
+      it('never relabels a user Stop as a usage limit', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        session.userInterruptRequested = true;
+        await runQueryLoop(
+          eventStream([rateLimitEvent('rejected', { resetsAt }), limitResult()]),
+          clientId,
+          registry,
+          abortController,
+          store,
+        );
+        const stored = store.getSessionEvents(LIMIT_SESSION);
+        expect(JSON.stringify(stored)).not.toContain('usage_exhausted');
+      });
+
+      it('logs the sanitized cause of a still-unclassified Claude error result', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = { ...personal, provider: 'anthropic-vertex' };
+        await runQueryLoop(
+          eventStream([syntheticLimitReply('max_output_tokens'), limitResult()]),
+          clientId,
+          registry,
+          abortController,
+          store,
+        );
+        const failure = store
+          .getSessionEvents(LIMIT_SESSION)
+          .find((event) => event.type === 'error');
+        expect(failure?.payload).toMatchObject({ code: 'provider_turn_failed' });
+        const cause = queryLoopLogs.filter(
+          (entry) =>
+            entry.message === 'provider result failed' &&
+            entry.context?.correlationId === failure?.payload.correlationId,
+        );
+        expect(cause).toEqual([
+          expect.objectContaining({
+            level: 'warn',
+            context: expect.objectContaining({
+              code: 'provider_result_failed',
+              stage: 'provider_result',
+              provider: 'anthropic-vertex',
+              assistantError: 'max_output_tokens',
+              resultSubtype: 'success',
+              toolsStarted: false,
+            }),
+          }),
+        ]);
+        expect(JSON.stringify(queryLoopLogs)).not.toContain('PRIVATE');
+      });
+    });
+
+    it('does not add a second error when a tool failure notice already explains the failed turn', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-tool-notice';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            session_id: 'sess-tool-notice',
+            is_error: true,
+            tool_failure_notice: true,
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const failures = store
+        .getSessionEvents('sess-tool-notice')
+        .filter((event) => event.type === 'error');
+      expect(failures).toHaveLength(1);
+      expect(failures[0].payload.error).not.toBe(UNCLASSIFIED_TURN_FAILURE);
+    });
+
+    it('does not report a stopped turn as a failure', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-stopped';
+      const stopped = async function* () {
+        yield { type: 'system', session_id: 'sess-stopped' };
+        abortController.abort();
+        yield { type: 'result', session_id: 'sess-stopped', is_error: true };
+      };
+
+      await runQueryLoop(stopped(), clientId, registry, abortController, store);
+
+      expect(store.getSessionEvents('sess-stopped').some((event) => event.type === 'error')).toBe(
+        false,
+      );
+    });
+
+    it('does not report a turn the user stopped or steered without aborting the loop', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-steered';
+      // Stop and steer interrupt the runtime; the CLI then ends the running turn
+      // with an error result while the query loop keeps running.
+      const steered = async function* () {
+        yield { type: 'system', session_id: 'sess-steered' };
+        session.userInterruptRequested = true;
+        yield {
+          type: 'result',
+          subtype: 'error_during_execution',
+          session_id: 'sess-steered',
+          is_error: true,
+        };
+        // The marker is consumed: a later turn's real failure is still shown.
+        yield { type: 'result', session_id: 'sess-steered', is_error: true };
+      };
+
+      await runQueryLoop(steered(), clientId, registry, abortController, store);
+
+      expect(
+        store
+          .getSessionEvents('sess-steered')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
+    it('clears a user interrupt mark when the loop ends without a result', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-interrupt-no-result';
+      const interrupted = async function* () {
+        yield { type: 'system', session_id: 'sess-interrupt-no-result' };
+        session.userInterruptRequested = true;
+      };
+
+      await runQueryLoop(interrupted(), clientId, registry, abortController, store);
+
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
+    it('does not report a sub-agent error result as the turn failing', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-child-error';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            session_id: 'sess-child-error',
+            parent_tool_use_id: 'agent-tool',
+            is_error: true,
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      expect(
+        store.getSessionEvents('sess-child-error').some((event) => event.type === 'error'),
+      ).toBe(false);
+    });
+
+    it('names a missing agent conversation, ends the session first and records its reset', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-missing-conversation';
+      const input = { push: vi.fn(), close: vi.fn() };
+      session.inputQueue = input;
+      store.upsertSession({ sessionId: 'sess-missing-conversation' });
+      store.setSessionState('sess-missing-conversation', 'ACTIVE', { force: true });
+      // Claude Code's own error result when --resume finds no saved conversation.
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            session_id: 'sess-missing-conversation',
+            is_error: true,
+            errors: ['No conversation found with session ID: sess-missing-conversation'],
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const stored = store.getSessionEvents('sess-missing-conversation');
+      const notice = stored.find((event) => event.type === 'error');
+      const terminal = stored.find((event) => event.type === 'session_end');
+      expect(notice?.payload).toMatchObject({
+        code: 'agent_conversation_missing',
+        sessionId: 'sess-missing-conversation',
+        error: expect.stringMatching(/Send it again to continue in a fresh Claude conversation/),
+      });
+      expect(notice!.seq).toBeLessThan(terminal!.seq);
+      // The named notice is the turn's only error, not followed by a generic one.
+      expect(stored.filter((event) => event.type === 'error')).toHaveLength(1);
+      expect(transport.sent).toContainEqual(
+        expect.objectContaining({ type: 'error', code: 'agent_conversation_missing' }),
+      );
+      // The next message starts fresh; nothing more is pushed into the exited CLI.
+      expect(store.hasPendingAgentConversationReset('sess-missing-conversation')).toBe(true);
+      expect(input.close).toHaveBeenCalled();
+      expect(store.getSession('sess-missing-conversation')?.state).toBe('ENDED');
+    });
+
+    it('does not treat other error results as a missing conversation', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-other-error';
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            session_id: 'sess-other-error',
+            is_error: true,
+            errors: ['Something else failed'],
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+      expect(
+        store
+          .getSessionEvents('sess-other-error')
+          .some((event) => event.payload.code === 'agent_conversation_missing'),
+      ).toBe(false);
+      expect(store.hasPendingAgentConversationReset('sess-other-error')).toBe(false);
+      // It still ends with a named, user-visible error.
+      expect(
+        store
+          .getSessionEvents('sess-other-error')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
     });
 
     it('injects seq into sent transport messages when store is provided', async () => {
@@ -4071,6 +4571,489 @@ describe('runQueryLoop', () => {
       expect(resultEvent!.attributes!['tool.id']).toBe('tool-2');
       expect(resultEvent!.attributes!['tool.result']).toBe('file contents here');
       expect(resultEvent!.attributes!['tool.is_error']).toBe(false);
+    });
+  });
+
+  describe('model turn usage telemetry', () => {
+    beforeEach(() => {
+      recordedSpans.length = 0;
+      turnUsageLogs.length = 0;
+    });
+
+    it('records provider-reported usage on the turn span and one log line', async () => {
+      registry.setSessionId(clientId, 'sess-usage-1');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'usage-turn',
+                usage: {
+                  input_tokens: 90,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 5,
+                  output_tokens: 2,
+                },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: { type: 'message_delta', usage: { output_tokens: 40 } },
+          },
+          { type: 'result', session_id: 'sess-usage-1', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 105,
+        'gen_ai.usage.output_tokens': 40,
+        'gen_ai.usage.cache_read_tokens': 10,
+        'gen_ai.usage.cache_creation_tokens': 5,
+        'session.id': 'sess-usage-1',
+      });
+      expect(turn.ended).toBe(true);
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({
+        runtime: 'claude-sdk',
+        sessionId: 'sess-usage-1',
+        usageStatus: 'reported',
+        inputTokens: 105,
+        outputTokens: 40,
+        turnIndex: 0,
+        // No attribution at all is not proof of an operator turn.
+        triggerKind: 'unknown',
+      });
+      expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
+    });
+
+    it('binds each assistant message to its turn trace for operator reactions', async () => {
+      const { tracer } = await import('../tracing.js');
+      const { setMessageTurnSink } = await import('../message-turn-binding.js');
+      const traceId = 'ab'.repeat(16);
+      const start = vi.spyOn(tracer, 'startSpan').mockImplementation(((name: string) => {
+        const s = createTestSpan(name);
+        s.spanContext = () => ({ traceId, spanId: 'cd'.repeat(8), traceFlags: 1 });
+        recordedSpans.push(s);
+        return s;
+      }) as never);
+      const sink = vi.fn();
+      setMessageTurnSink(sink);
+      try {
+        registry.setSessionId(clientId, 'sess-bind-1');
+        await runQueryLoop(
+          eventStream([
+            {
+              type: 'stream_event',
+              event: { type: 'message_start', message: { id: 'bind-turn' } },
+            },
+            { type: 'result', session_id: 'sess-bind-1', is_error: false },
+          ]),
+          clientId,
+          registry,
+          abortController,
+          undefined,
+          undefined,
+          {
+            turnTraceAttributes: () => ({
+              'gen_ai.request.model': 'claude-opus-5-5',
+              'mitzo.account.id': 'acct-1',
+            }),
+          },
+        );
+        expect(sink).toHaveBeenCalledTimes(1);
+        expect(sink).toHaveBeenCalledWith(
+          expect.objectContaining({
+            conversationId: 'sess-bind-1',
+            messageId: 'bind-turn',
+            traceId,
+            model: 'claude-opus-5-5',
+            accountId: 'acct-1',
+          }),
+        );
+      } finally {
+        setMessageTurnSink(undefined);
+        start.mockRestore();
+      }
+    });
+
+    it('ends the turn span at message_delta for harness streams without message_stop', async () => {
+      // Harness-backed runtimes (Responses, Gemini, adviser replay) never emit
+      // message_stop; their parent message_delta is terminal and must close
+      // the span promptly with the completion usage, not at the next command.
+      registry.setSessionId(clientId, 'sess-usage-harness');
+      let spanEndedBeforeResult = false;
+      async function* harnessStream() {
+        yield {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'harness-turn', usage: { input_tokens: 50, output_tokens: 1 } },
+          },
+        };
+        yield {
+          type: 'stream_event',
+          event: { type: 'message_delta', usage: { output_tokens: 20 } },
+        };
+        spanEndedBeforeResult = recordedSpans.find((s) => s.name === 'turn')?.ended === true;
+        yield { type: 'result', session_id: 'sess-usage-harness', is_error: false };
+      }
+      await runQueryLoop(
+        harnessStream(),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'openai-responses' },
+      );
+      expect(spanEndedBeforeResult).toBe(true);
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 50,
+        'gen_ai.usage.output_tokens': 20,
+      });
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // The runtime label comes from the call site, not a claude-sdk default.
+      expect(line.context).toMatchObject({
+        runtime: 'openai-responses',
+        usageStatus: 'reported',
+        inputTokens: 50,
+        outputTokens: 20,
+      });
+    });
+
+    it('keeps the turn span open past the per-block assistant envelope until the completion delta', async () => {
+      // Real SDK 0.3.322 order: the normalized assistant envelope arrives per
+      // content block, before the final message_delta. The span must not end
+      // at the rendering flush or the completion usage is lost; it ends at the
+      // parent message_delta, with message_stop as an idempotent backstop.
+      registry.setSessionId(clientId, 'sess-usage-order');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'order-turn',
+                usage: {
+                  input_tokens: 90,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 5,
+                  output_tokens: 2,
+                },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'text', text: '' },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: 'Done.' },
+            },
+          },
+          { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+          {
+            type: 'assistant',
+            session_id: 'sess-usage-order',
+            message: {
+              id: 'order-turn',
+              content: [{ type: 'text', text: 'Done.' }],
+            },
+          },
+          {
+            type: 'stream_event',
+            event: { type: 'message_delta', usage: { output_tokens: 40 } },
+          },
+          { type: 'stream_event', event: { type: 'message_stop' } },
+          { type: 'result', session_id: 'sess-usage-order', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 105,
+        'gen_ai.usage.output_tokens': 40,
+      });
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({
+        usageStatus: 'reported',
+        inputTokens: 105,
+        outputTokens: 40,
+      });
+    });
+
+    it('classifies what woke the turn from its command id', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'trigger-turn', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-trigger', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'session-prompt:t1' }),
+          turnTriggerLookups: {
+            deliveryKind: (id) => (id === 'session-prompt:t1' ? ('timer' as const) : undefined),
+            agentCommunicationCommand: (id) => id === 'peer-1',
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'session-prompt:t1',
+        triggerKind: 'timer',
+      });
+    });
+
+    it('reports unknown for an owned session whose command was not selected', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-unknown', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-unknown', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'unknown' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // An unselected command id is not proof of an operator turn.
+      expect(line.context).toMatchObject({
+        triggerKind: 'unknown',
+      });
+      expect(line.context).not.toHaveProperty('commandId');
+    });
+
+    it('classifies an operator-typed owned turn as a user message', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-cmd', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-cmd', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'cmd-42' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'cmd-42',
+        triggerKind: 'user_message',
+      });
+    });
+
+    it('marks a turn that fails before completion as partial', async () => {
+      registry.setSessionId(clientId, 'sess-usage-2');
+      async function* failingStream() {
+        yield {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'partial-turn', usage: { input_tokens: 80, output_tokens: 1 } },
+          },
+        };
+        throw Error('offline-provider-failure');
+      }
+      await runQueryLoop(failingStream(), clientId, registry, abortController);
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'partial',
+        'gen_ai.usage.input_tokens': 80,
+      });
+      expect(turn.attributes['gen_ai.usage.output_tokens']).toBeUndefined();
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({ usageStatus: 'partial', inputTokens: 80 });
+    });
+
+    it('warns about absent usage once per session across turns without usage', async () => {
+      registry.setSessionId(clientId, 'sess-usage-3');
+      await runQueryLoop(
+        eventStream([
+          { type: 'stream_event', event: { type: 'message_start', message: { id: 'no-usage-a' } } },
+          { type: 'result', session_id: 'sess-usage-3', is_error: false },
+          { type: 'stream_event', event: { type: 'message_start', message: { id: 'no-usage-b' } } },
+          { type: 'result', session_id: 'sess-usage-3', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const turns = recordedSpans.filter((s) => s.name === 'turn');
+      expect(turns).toHaveLength(2);
+      for (const turn of turns) {
+        expect(turn.attributes['mitzo.usage.status']).toBe('absent');
+        expect(turn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      }
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(2);
+      const warns = turnUsageLogs.filter((l) => l.level === 'warn');
+      expect(warns).toHaveLength(1);
+      expect(warns[0].context).toMatchObject({
+        code: 'provider_turn_usage_absent',
+        stage: 'turn_usage',
+        runtime: 'claude-sdk',
+        sessionId: 'sess-usage-3',
+      });
+    });
+
+    it('records nothing for renderer-only synthetic turns', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            renderer_only: true,
+            event: {
+              type: 'message_start',
+              message: { id: 'synthetic', usage: { input_tokens: 0, output_tokens: 0 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-usage-4', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes['mitzo.usage.status']).toBeUndefined();
+      expect(turn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      expect(turnUsageLogs).toHaveLength(0);
+    });
+
+    it('records subagent turn usage with the subagent model on the subagent turn span', async () => {
+      registry.setSessionId(clientId, 'sess-usage-5');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'parent', model: 'claude-opus-5' },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'tool_use', name: 'Agent', id: 'agent-call' },
+            },
+          },
+          {
+            type: 'stream_event',
+            parent_tool_use_id: 'agent-call',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'child',
+                model: 'claude-haiku-5',
+                usage: { input_tokens: 20, output_tokens: 1 },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            parent_tool_use_id: 'agent-call',
+            event: { type: 'message_delta', usage: { output_tokens: 5 } },
+          },
+          { type: 'result', session_id: 'sess-usage-5', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const subagentTurn = recordedSpans.find((s) => s.name === 'subagent.turn')!;
+      expect(subagentTurn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 20,
+        'gen_ai.usage.output_tokens': 5,
+      });
+      const parentTurn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(parentTurn.attributes['mitzo.usage.status']).toBe('absent');
+      expect(parentTurn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      const line = turnUsageLogs.find(
+        (l) =>
+          l.context?.event === 'model_turn_usage' &&
+          (l.context as Record<string, unknown>).subagent === true,
+      );
+      // The subagent's own model, never the parent's.
+      expect(line?.context).toMatchObject({
+        runtime: 'claude-sdk',
+        usageStatus: 'reported',
+        model: 'claude-haiku-5',
+        inputTokens: 20,
+        outputTokens: 5,
+        turnIndex: 0,
+      });
     });
   });
 

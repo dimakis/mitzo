@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "block_start",
+  "source": "synthetic",
+  "description": "Text block begins.",
+  "message": {
+    "type": "block_start",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 11,
+    "messageId": "msg-fixture-1",
+    "blockId": "block-fixture-1",
+    "blockType": "text"
+  }
+}

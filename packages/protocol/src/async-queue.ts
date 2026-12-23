@@ -10,6 +10,11 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
   private resolve: (() => void) | null = null;
   private closed = false;
 
+  /** True once closed; a later push is dropped. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   /** Push a value to the queue. No-op if already closed. */
   push(value: T): void {
     if (this.closed) return;

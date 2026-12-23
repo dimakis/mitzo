@@ -42,6 +42,11 @@ import { ConversationContextSelection } from './ConversationContextSelection';
 import { useConversationContextArtifacts } from '../hooks/useConversationContextArtifacts';
 import type { ConversationContextMessageMetadata } from '../lib/conversation-context-selection';
 
+const sharedIdentityStatus = {
+  loading: 'Agent membership is refreshing',
+  stale: 'Agent membership could not be refreshed',
+} as const;
+
 export interface ConversationAgent {
   id: string;
   name: string;
@@ -309,7 +314,12 @@ function ConversationAgentsBody({
             className={`conversation-participants-trigger${compact && !namesVisible ? ' header-action' : ''}`}
             aria-label={`Agents${names ? ', ' + names : ''}`}
             aria-description={
-              sharedIdentity ? sharedConversationLabel(sharedIdentity.agentCount) : undefined
+              sharedIdentity
+                ? sharedConversationLabel(sharedIdentity.agentCount) +
+                  (sharedIdentity.state === 'current'
+                    ? ''
+                    : `. ${sharedIdentityStatus[sharedIdentity.state]}`)
+                : undefined
             }
             data-discussion-id={sharedIdentity?.collaborationId}
             aria-expanded={open}
@@ -321,19 +331,28 @@ function ConversationAgentsBody({
           >
             <UiIcon name={compact || agents.length <= 1 ? 'bot' : 'agents'} />
             {sharedIdentity ? (
-              <span className="conversation-shared-identity">
+              <span className="conversation-shared-identity" data-state={sharedIdentity.state}>
                 <strong>{sharedConversationLabel(sharedIdentity.agentCount)}</strong>
-                {sharedIdentity.state !== 'current' && (
-                  <small
-                    aria-label={
-                      sharedIdentity.state === 'stale'
-                        ? 'Agent membership could not be refreshed'
-                        : 'Agent membership is refreshing'
-                    }
-                  >
-                    {sharedIdentity.state === 'stale' ? 'Membership not refreshed' : 'Refreshing…'}
-                  </small>
-                )}
+                {/* The status slot is always reserved, so refresh/stale changes
+                    never move the header. States differ by glyph shape, not
+                    colour alone: a loader while refreshing, a warning if stale. */}
+                <span
+                  className="conversation-shared-identity-status"
+                  {...(sharedIdentity.state === 'current'
+                    ? { 'aria-hidden': true }
+                    : {
+                        role: 'img',
+                        'aria-label': sharedIdentityStatus[sharedIdentity.state],
+                        title: sharedIdentityStatus[sharedIdentity.state],
+                      })}
+                >
+                  {sharedIdentity.state !== 'current' && (
+                    <UiIcon
+                      name={sharedIdentity.state === 'stale' ? 'warning' : 'loading'}
+                      size={16}
+                    />
+                  )}
+                </span>
               </span>
             ) : (
               namesVisible && (

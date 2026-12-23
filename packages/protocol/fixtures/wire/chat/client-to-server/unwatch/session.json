@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "unwatch",
+  "source": "synthetic",
+  "description": "Stop receiving events for a session.",
+  "message": {
+    "type": "unwatch",
+    "sessionId": "00000000-0000-4000-8000-00000000a001"
+  }
+}

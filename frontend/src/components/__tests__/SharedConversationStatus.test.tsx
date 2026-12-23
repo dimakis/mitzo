@@ -296,3 +296,46 @@ it.each(['setup', 'view'] as const)(
     expect(progressReads).toBeGreaterThan(0);
   },
 );
+
+// Release skew: a newer server adds a field this client's strict schema rejects.
+function skewedHistory(participantSessionIds: string[], revision: number) {
+  const view = { ...sharedConversationView(), participantSessionIds, futureField: true };
+  return vi.fn(async (url: string) => {
+    if (url.includes('source-setup'))
+      return Response.json({
+        state: 'selected',
+        sourceConversationId: 'architect',
+        collaboration: {
+          version: 1,
+          collaborationId: view.collaborationId,
+          revision,
+          participantSessionIds,
+        },
+      });
+    if (url.endsWith('/conversation')) return Response.json(view);
+    return Response.json({ error: 'unavailable' }, { status: 503 });
+  });
+}
+
+it('says a failed history read failed instead of checking forever', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  render(startingTree(skewedHistory(sharedConversationView().participantSessionIds, 2)));
+  await screen.findByText('Couldn’t load the discussion history. Refresh to try again.');
+  expect(screen.queryByText('Checking retained discussion history…')).toBeNull();
+  // The unverified ordinary transcript stays deferred, and no raw schema dump appears.
+  expect(screen.queryByText('Investigate the logs')).toBeNull();
+  expect(document.body.textContent).not.toMatch(/unrecognized_keys/);
+});
+
+it('names an unreadable history response in the rail without raw schema output', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  surface(skewedHistory(['architect'], 1));
+  const rail = screen.getByRole('region', { name: 'Conversation status' });
+  await waitFor(() =>
+    expect(within(rail).getByRole('alert').textContent).toContain(
+      'Mitzo couldn’t read the server’s response',
+    ),
+  );
+  expect(rail.textContent).not.toMatch(/unrecognized_keys|futureField/);
+  expect(within(rail).getByRole('button', { name: 'Refresh collaboration' })).toBeTruthy();
+});

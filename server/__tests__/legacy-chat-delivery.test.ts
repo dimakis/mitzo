@@ -160,3 +160,63 @@ it('preserves successful legacy saved-message delivery and ordinary terminal err
     new SessionControlRejected('child', 'stop', 'Stop from panel').toMessage(),
   ).not.toHaveProperty('clientMsgId');
 });
+
+it('reports a rejected legacy startup to a stage-coded log and the client without escaping', async () => {
+  const { startLegacyChat } = await import('../legacy-chat-delivery.js');
+  const transport = { send: vi.fn(), isOpen: () => true };
+  const log = { error: vi.fn(), warn: vi.fn() };
+  const failure = Object.assign(new Error('workspace unavailable'), { code: 'ENOENT' });
+
+  await expect(
+    startLegacyChat(
+      transport,
+      () => Promise.reject(failure),
+      { clientId: 'c1', clientMsgId: 'm1' },
+      log,
+    ),
+  ).resolves.toBeUndefined();
+
+  expect(log.error).toHaveBeenCalledExactlyOnceWith('legacy chat startup failed', {
+    stage: 'legacy_start_chat',
+    code: 'ENOENT',
+    clientId: 'c1',
+    clientMsgId: 'm1',
+    error: 'workspace unavailable',
+    stack: failure.stack,
+  });
+  expect(transport.send).toHaveBeenCalledExactlyOnceWith({
+    type: 'error',
+    error: 'workspace unavailable',
+    clientMsgId: 'm1',
+  });
+});
+
+it('keeps the ownership refusal contract and survives a closed socket on legacy startup', async () => {
+  const { startLegacyChat } = await import('../legacy-chat-delivery.js');
+  const refusal = new SessionControlRejected('owned-child', 'send', 'Use directed messages');
+  const transport = { send: vi.fn(), isOpen: () => true };
+  const log = { error: vi.fn(), warn: vi.fn() };
+  await startLegacyChat(
+    transport,
+    () => Promise.reject(refusal),
+    { clientId: 'c1', clientMsgId: 'm1' },
+    log,
+  );
+  expect(transport.send).toHaveBeenCalledExactlyOnceWith(refusal.toMessage('m1'));
+  expect(log.error.mock.calls[0][1]).toMatchObject({ code: 'LEGACY_START_CHAT_FAILED' });
+
+  const closed = {
+    send: vi.fn(() => {
+      throw new Error('socket closed');
+    }),
+    isOpen: () => false,
+  };
+  await expect(
+    startLegacyChat(closed, () => Promise.reject(new Error('boom')), { clientId: 'c2' }, log),
+  ).resolves.toBeUndefined();
+  expect(log.warn).toHaveBeenCalledExactlyOnceWith('legacy chat startup error delivery failed', {
+    stage: 'legacy_start_chat_error_delivery',
+    clientId: 'c2',
+    error: 'socket closed',
+  });
+});

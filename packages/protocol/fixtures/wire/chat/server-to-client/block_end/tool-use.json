@@ -1,0 +1,22 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "block_end",
+  "source": "synthetic",
+  "description": "Tool-use block ends with its input.",
+  "message": {
+    "type": "block_end",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 13,
+    "messageId": "msg-fixture-1",
+    "blockId": "block-fixture-2",
+    "blockType": "tool_use",
+    "toolName": "Bash",
+    "toolId": "toolu_fixture_1",
+    "input": "ls",
+    "rawInput": {
+      "command": "ls"
+    }
+  }
+}

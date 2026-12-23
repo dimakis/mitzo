@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import {
   RuntimeReadinessSchema,
   SessionHelperSupportSchema,
@@ -14,6 +15,9 @@ import { UiIcon } from './UiIcon';
 import { ReusableAccessGrants } from './ReusableAccessGrants';
 import { SessionChatLinks } from './SessionChatLinks';
 import { SessionCapabilities } from './SessionCapabilities';
+import { PrWatchBadge, PrWatchSection } from './PrWatch';
+import { usePrWatchRefresh } from '../lib/pr-watch-store';
+import { prBadgeLabel, useSessionPrStatuses } from '../lib/pr-watch-presentation';
 import type { SessionLinksData } from '../hooks/useSessionLaunch';
 import '../styles/session-access.css';
 import '../styles/chat-sheets.css';
@@ -195,6 +199,7 @@ function AccessContent({
           data={launches}
           disabled={Boolean(disabled || !connected || launches?.error)}
         />
+        <PrWatchSection sessionId={sessionId} disabled={Boolean(disabled || !connected)} />
         {!sessionId && (
           <p>
             No session has started. The selected account has not been used in this conversation.
@@ -344,6 +349,28 @@ function AccessContent({
     </div>
   );
 }
+/** Opens Links & access when navigation adds ?access=links (Session details →
+ * "Manage in Links & access"), including while this chat is already mounted.
+ * The parameter is consumed so it cannot reopen the dialog later. */
+function AccessLinkRequest({ onOpen }: { onOpen(): void }) {
+  const [params, setParams] = useSearchParams();
+  const requested = params.get('access') === 'links';
+  const open = useRef(onOpen);
+  open.current = onOpen;
+  useEffect(() => {
+    if (!requested) return;
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.delete('access');
+        return next;
+      },
+      { replace: true },
+    );
+    open.current();
+  }, [requested, setParams]);
+  return null;
+}
 export function SessionAccess(props: Props) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<AccessPage>('links');
@@ -351,18 +378,34 @@ export function SessionAccess(props: Props) {
   useEffect(() => {
     if (page === 'links' && paneTrigger.current?.isConnected) paneTrigger.current.focus();
   }, [page]);
+  const inRouter = useInRouterContext();
   useEffect(() => {
     const lost = () => setOpen(false);
     window.addEventListener(AUTH_LOST_EVENT, lost);
     return () => window.removeEventListener(AUTH_LOST_EVENT, lost);
   }, []);
+  usePrWatchRefresh({ sessionId: props.sessionId }, props.connected ?? true);
+  const pr = useSessionPrStatuses(props.sessionId);
+  // A failed read never leaves the last healthy colour in place.
+  const prUnavailable = Boolean(pr.inventory?.error) && pr.projections.length > 0;
+  const label = `Links & access${prBadgeLabel(pr.watched, pr.needsYou)}${
+    prUnavailable ? ', pull request status unavailable' : ''
+  }`;
   return (
     <>
+      {inRouter && (
+        <AccessLinkRequest
+          onOpen={() => {
+            setPage('links');
+            setOpen(true);
+          }}
+        />
+      )}
       <button
         type="button"
         className="session-access-trigger header-action"
-        aria-label="Links & access"
-        title="Links & access"
+        aria-label={label}
+        title={label}
         onClick={(event) => {
           event.currentTarget.focus();
           setPage('links');
@@ -371,6 +414,7 @@ export function SessionAccess(props: Props) {
       >
         <UiIcon name="connections" />
         <span className="session-access-label">Links &amp; access</span>
+        <PrWatchBadge urgency={pr.urgency} needsYou={pr.needsYou} unavailable={prUnavailable} />
       </button>
       {open && (
         <HomeDialog

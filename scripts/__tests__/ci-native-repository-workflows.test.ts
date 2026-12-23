@@ -1,13 +1,30 @@
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import process from 'node:process';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   nativeRepositoryCases,
   runNativeRepositoryWorkflows,
 } from '../ci-native-repository-workflows.mjs';
 const roots: string[] = [];
-afterEach(() => roots.splice(0).forEach((p) => rmSync(p, { recursive: true, force: true })));
+// The enclosing unit job runs on GitHub Actions. Deliberate failures driven here
+// must reach only the injected sink, never the job's real check annotations.
+let annotations: string[] = [];
+let stderr: ReturnType<typeof vi.spyOn>;
+const annotate = (line: string) => annotations.push(line);
+beforeEach(() => {
+  annotations = [];
+  vi.stubEnv('GITHUB_ACTIONS', 'true');
+  stderr = vi.spyOn(process.stderr, 'write');
+});
+afterEach(() => {
+  const leaked = stderr.mock.calls.filter(([chunk]) => String(chunk).includes('::error'));
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  roots.splice(0).forEach((p) => rmSync(p, { recursive: true, force: true }));
+  expect(leaked).toEqual([]);
+});
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'native-ci-'));
   roots.push(root);
@@ -80,6 +97,7 @@ it('runs each unchanged account file in a fresh command and retains both actual 
   writeFileSync(join(root, 'test-results/native-repository-workflows.json'), 'stale');
   await runNativeRepositoryWorkflows({
     root,
+    annotate,
     runner: async (options: {
       args: string[];
       directory: string;
@@ -112,6 +130,7 @@ it('runs each unchanged account file in a fresh command and retains both actual 
   });
   expect(admitted).toEqual(['subscription', 'api']);
   expect(existsSync(join(root, 'test-results/native-repository-workflows.json'))).toBe(false);
+  expect(annotations).toEqual([]);
 });
 it.each([
   'skip',
@@ -130,6 +149,7 @@ it.each([
   await expect(
     runNativeRepositoryWorkflows({
       root,
+      annotate,
       runner: async (o: { directory: string }) => {
         const c = nativeRepositoryCases[calls++];
         const r = report(c);
@@ -167,6 +187,12 @@ it.each([
     }),
   ).rejects.toThrow();
   expect(calls).toBe(2);
+  // Only the failed account is annotated, against its own file.
+  expect(annotations.length).toBeGreaterThan(0);
+  for (const line of annotations)
+    expect(line).toMatch(
+      /^::error file=server\/__tests__\/native-local-repository-read-registration\.test\.ts,line=1::subscription: \S/,
+    );
 });
 it('stops account admission on cancellation and leaves incomplete qualification red', async () => {
   const root = fixture();
@@ -174,6 +200,7 @@ it('stops account admission on cancellation and leaves incomplete qualification 
   await expect(
     runNativeRepositoryWorkflows({
       root,
+      annotate,
       runner: async (o: { directory: string }) => {
         calls++;
         writeFileSync(
@@ -197,6 +224,8 @@ it('stops account admission on cancellation and leaves incomplete qualification 
       ),
     ),
   ).toHaveLength(1);
+  expect(annotations).toHaveLength(1);
+  expect(annotations[0]).toContain('::subscription: ');
 });
 
 it('applies only a CI outer envelope while preserving local and per-operation bounds', async () => {

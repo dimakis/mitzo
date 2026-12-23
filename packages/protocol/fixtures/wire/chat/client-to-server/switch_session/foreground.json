@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "switch_session",
+  "source": "synthetic",
+  "description": "Bring a session to the foreground.",
+  "message": {
+    "type": "switch_session",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "clientManagedWatches": true,
+    "historyCursor": 12
+  }
+}

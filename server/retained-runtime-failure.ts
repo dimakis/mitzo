@@ -1,7 +1,9 @@
 import type { ManagedSession, SessionTransport } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
-import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
+import { SessionRuntimeError, findReportableRuntimeFailure } from './session-runtime-error.js';
 import { createLogger } from './logger.js';
+import { localCodexCauseSite } from './local-codex-observation.js';
+import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 
 const log = createLogger('retained-runtime-failure');
 const unclassified = new WeakMap<Error, SessionRuntimeError>();
@@ -20,7 +22,8 @@ export function reportRetainedRuntimeFailure(input: {
   /** Owning session delivery preserves watcher fan-out and suspended-driver buffering. */
   deliver?: (event: Record<string, unknown>) => void;
 }): void {
-  const retained = findSessionRuntimeError(input.error);
+  // A free-space floor refusal is reported by name rather than as runtime_unavailable.
+  const retained = findReportableRuntimeFailure(input.error);
   let failure =
     retained ?? (input.error instanceof Error ? unclassified.get(input.error) : undefined);
   if (!failure) {
@@ -67,14 +70,38 @@ export function reportRetainedRuntimeFailure(input: {
       seq,
       prevSessionSeq: input.store.getSessionPredecessorSeq(input.sessionId, seq),
     };
-  } catch {
+  } catch (retentionCause) {
+    let retentionCauseType = 'unknown';
+    try {
+      retentionCauseType = runtimeFailureDiagnostics(retentionCause).causeType;
+    } catch {
+      /* The fixed code below still reports the unretained failure. */
+    }
     log.warn('Runtime failure could not be retained', {
       sessionId: input.sessionId,
+      code: 'runtime_failure_unretained',
+      retentionCauseType,
       ...failure.telemetry(),
     });
   }
+  // The public event carries only the reviewed code and reference. The log also
+  // names the failing stage of a wrapped plain failure, which is otherwise lost
+  // (Work CoS 765ab9e2: recovery_unavailable logged with no cause).
+  // An unusual cause chain (throwing stack or name getters) must never prevent
+  // the log line or the live delivery below.
+  let causeDiagnostics: Record<string, unknown>;
+  try {
+    const causeSite = localCodexCauseSite(input.error);
+    causeDiagnostics = {
+      ...runtimeFailureDiagnostics(input.error),
+      ...(causeSite ? { causeSite } : {}),
+    };
+  } catch {
+    causeDiagnostics = { causeDiagnosticsUnavailable: true };
+  }
   log.warn('Saved runtime work requires attention', {
     sessionId: input.sessionId,
+    ...causeDiagnostics,
     ...failure.telemetry(),
   });
   if (input.deliver) {

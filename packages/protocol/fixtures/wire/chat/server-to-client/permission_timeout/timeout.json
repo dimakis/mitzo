@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "permission_timeout",
+  "source": "synthetic",
+  "description": "Approval expired.",
+  "message": {
+    "type": "permission_timeout",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 25,
+    "permId": "perm-fixture-1"
+  }
+}

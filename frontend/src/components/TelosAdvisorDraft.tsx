@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
-import { TelosWorkApiClient } from '@mitzo/client';
+import { TelosWorkApiClient, sessionRoutes } from '@mitzo/client';
 import { useMitzoStore } from '@mitzo/client/hooks';
 import {
   TelosWorkRoleContextSelectionSchema,
@@ -61,7 +61,7 @@ export function TelosAdvisorDraft({ conversationId }: { conversationId?: string 
     setPending(false);
     if (!conversationId) return;
     const abort = new AbortController();
-    void apiFetch(`/api/sessions/${encodeURIComponent(conversationId)}/meta`, {
+    void apiFetch(sessionRoutes.meta(conversationId), {
       signal: abort.signal,
     })
       .then(async (response) => {
@@ -159,7 +159,7 @@ export function TelosAdvisorDraft({ conversationId }: { conversationId?: string 
       if (!retained) {
         const proposed = TelosWorkAdvisorDraftProposalSchema.parse(fields);
         const response = await apiFetch(
-          `/api/sessions/${encodeURIComponent(conversationId)}/messages?transcript=1`,
+          sessionRoutes.messages(conversationId, { transcript: true }),
         );
         if (!response.ok) throw Error('The planning discussion is unavailable.');
         const history = transcript.parse(await response.json());

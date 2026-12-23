@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
+import { restoreGitWorkspaceSnapshot } from '../git-workspace-retirement.js';
 import type { AccountBinding, SessionRuntimeBindingV2 } from '@mitzo/protocol';
 import type { OrdinaryRepositoryRuntimeSelection } from '../ordinary-repository-preparation.js';
 import * as localRepository from '../local-repository-worktree.js';
@@ -448,6 +449,57 @@ it('uses an existing local repository without GitHub or import, and resumes the 
   expect(f.deps.authorize).not.toHaveBeenCalled();
   expect(f.deps.inspect).not.toHaveBeenCalled();
   expect(f.deps.prepare).not.toHaveBeenCalled();
+});
+
+it('retires a linked local worktree task as bundle plus patch and removes only its worktree', async () => {
+  const f = await fixture();
+  const service = f.reopen();
+  const ready = await service.selectLocalRepository(
+    binding,
+    'primary',
+    selectionFor(f),
+    AbortSignal.timeout(10000),
+  );
+  const reservation = {
+    id: ready.id,
+    binding,
+    conversationId: 'session-linked-retire',
+    taskRoot: f.taskRoot,
+    runtimeBinding: f.runtime,
+    commandFingerprint: 'c'.repeat(64),
+    signal: AbortSignal.timeout(10000),
+  };
+  await service.reserveHostTask(reservation);
+  const claimed = await service.claimReservedHostTask(reservation);
+  expect(claimed.taskIdentity?.linkedGit).toBeDefined();
+  const path = claimed.directory!;
+  writeFileSync(join(path, 'task.txt'), 'linked task commit');
+  f.git(path, 'add', 'task.txt');
+  f.git(path, 'commit', '-qm', 'linked task work');
+  writeFileSync(join(path, 'code.txt'), 'uncommitted linked edit');
+  mkdirSync(join(path, 'node_modules'));
+  writeFileSync(join(path, 'node_modules', 'cache.js'), 'regenerable');
+  await service.retireTask(ready.id, binding, {
+    assertCurrent: async () => {},
+    assertTaskStopped: () => {},
+  });
+  const record = service.get(ready.id);
+  expect(record.retirement).toMatchObject({
+    disposition: 'retired',
+    receipt: { state: 'retired' },
+  });
+  expect(existsSync(path)).toBe(false);
+  expect(f.git(f.repo, 'worktree', 'list', '--porcelain')).not.toContain(path);
+  // The source checkout keeps its own uncommitted work and the task branch.
+  expect(f.git(f.repo, 'status', '--short')).toContain('uncommitted.txt');
+  expect(f.git(f.repo, 'log', '-1', '--format=%s', ready.featureBranch)).toBe('linked task work');
+  const snapshot = record.retirement!.receipt.snapshot!;
+  const restored = join(f.root, 'restored-linked');
+  f.git(f.repo, 'branch', '-D', ready.featureBranch);
+  await restoreGitWorkspaceSnapshot(snapshot.directory, restored, { commonRepository: f.repo });
+  expect(f.git(restored, 'log', '-1', '--format=%s')).toBe('linked task work');
+  expect(f.git(restored, 'diff')).toContain('uncommitted linked edit');
+  expect(existsSync(join(restored, 'node_modules'))).toBe(false);
 });
 
 it('shares only configured runtime directories with the local worktree', async () => {

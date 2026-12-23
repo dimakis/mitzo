@@ -11,6 +11,7 @@ import { createReviewedOutboxStorage } from './lib/reviewed-outbox-storage';
 
 import { createMitzoStore } from '@mitzo/client';
 import { recordCommandDeliveryDiagnostic } from './lib/command-delivery-tracing';
+import { reportTransportReset } from './lib/client-diagnostics';
 import type { SseConnectionConfig } from '@mitzo/client';
 import {
   apiFetch,
@@ -50,6 +51,7 @@ const sseConfig: SseConnectionConfig | undefined = useSSE
       fetch: (url, init) => apiFetch(url, init),
       buildEventUrl: () => getEventSourceUrl('/api/chat/events'),
       suspendUrl: `${getApiBaseUrl()}/api/sessions/suspend`,
+      onTransportReset: reportTransportReset,
     }
   : undefined;
 
@@ -105,7 +107,7 @@ if (typeof window !== 'undefined') {
 // Wire Capacitor app lifecycle → recover the event stream on resume, suspend on background
 registerCapacitorLifecycle(
   () => {
-    clientStore.getState().forceReconnect();
+    clientStore.getState().forceReconnect('app_resumed');
     ensureEventBusConnected({ force: true });
     void initPushNotifications();
   },

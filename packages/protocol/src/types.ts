@@ -4,6 +4,7 @@ import type { AccountBinding } from './account-binding.js';
 import type { AgentLibraryVersion } from './agent-library.js';
 import type { AgentContextSnapshot } from './agent-context-recipe.js';
 import type { SessionType, SymposiumProvenance } from './symposium.js';
+import type { SessionSeatRetired } from './seat.js';
 export type { AccountBinding } from './account-binding.js';
 // Unified protocol types — single source of truth for both server and frontends.
 // Previously duplicated between server/session-registry.ts, server/tool-summary.ts,
@@ -19,12 +20,30 @@ export type AgentDefinitionSource = 'contexgin' | 'local' | 'fallback';
 export type ProviderFailureCategory =
   | 'overloaded'
   | 'rate_limited'
+  /** A subscription plan's usage window is used up until it resets. Credit,
+   * billing and spend caps do not reset on their own; they stay non-retryable
+   * `rate_limited` account limits with billing guidance. */
+  | 'usage_exhausted'
   | 'timeout'
   | 'transport'
   | 'policy'
   | 'context'
   | 'authentication'
+  /** The selected model cannot accept part of the request's input content
+   * (e.g. images for a text-only model). */
+  | 'input_modality'
   | 'unknown';
+
+/** Reviewed provider limit windows. Unknown native values are never persisted. */
+export type ProviderUsageLimitType =
+  | 'five_hour'
+  | 'seven_day'
+  | 'seven_day_opus'
+  | 'seven_day_sonnet'
+  | 'seven_day_overage_included'
+  | 'overage'
+  | 'credits'
+  | 'spend_limit';
 
 /** Sanitized provider failure data that is safe to persist and replay. */
 export interface ProviderFailure {
@@ -36,6 +55,13 @@ export interface ProviderFailure {
   attempt: number;
   correlationId: string;
   retryAfterMs?: number;
+  /** usage_exhausted: provider-reported reset (epoch milliseconds), when known. */
+  resetsAt?: number;
+  /** Which reviewed limit was reached, when known: a plan window on
+   * usage_exhausted, or credits/spend_limit on a non-retryable rate_limited. */
+  limitType?: ProviderUsageLimitType;
+  /** usage_exhausted or account limit: the operator's own label for the account. */
+  accountLabel?: string;
   message: string;
 }
 
@@ -397,6 +423,8 @@ export interface Session {
   conversationAncestors?: Array<
     Pick<Session, 'id' | 'summary' | 'parentConversationId' | 'parentConversationTitle'>
   >;
+  /** A former seat term or retired worker: hidden from the default chat list. */
+  seatRetired?: SessionSeatRetired;
   treeUnavailable?: boolean;
   parentRelationship?: 'assignment' | 'creation' | 'retained_setup';
   workRole?: {
@@ -482,6 +510,8 @@ export interface ServiceHealthStatus {
 export interface ServiceHealthPayload {
   services: ServiceHealthStatus[];
   checkedAt: number;
+  /** Seat ledger counts per seat (REST only): open rows, retained writes, compaction. */
+  seatLedgers?: Array<import('./seat.js').SeatLedgerHealth>;
 }
 
 // --- Event store types ---
@@ -489,6 +519,8 @@ export interface ServiceHealthPayload {
 /** Optional logger interface — keeps the protocol package free of server dependencies. */
 export interface EventStoreLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
+  /** Unexpected failures; loggers without it report through info. */
+  warn?(msg: string, meta?: Record<string, unknown>): void;
 }
 
 export interface StoredEvent {

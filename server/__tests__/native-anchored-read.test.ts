@@ -34,6 +34,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 import { executeNativeAnchoredReadOperation } from '../native-file-operation.js';
+import { MAX_NATIVE_POLICY_ROOTS } from '../home-credential-stores.js';
 let root: string;
 let source: string;
 const identity = async (path: string) => {
@@ -252,7 +253,7 @@ it('excludes an actual denied child before stat without disclosing names or coun
 it.each([
   undefined,
   ['relative'],
-  Array(257).fill('/private/denied'),
+  Array(MAX_NATIVE_POLICY_ROOTS + 1).fill('/private/denied'),
   Array.from({ length: 32 }, (_, i) => '/' + String(i) + 'x'.repeat(3000)),
 ])(
   'refuses missing, invalid, or oversized actual denial projections before any filesystem operation (%#)',

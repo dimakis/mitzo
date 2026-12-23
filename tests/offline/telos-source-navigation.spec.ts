@@ -1,5 +1,6 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { openChatSetting, settingRow, settingsHome } from '../support/chat-settings';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
@@ -87,6 +88,8 @@ for (const { theme, sourceStatus } of sourceCases)
         });
         return route.fulfill({ json: [{ ...data.work.links[0], itemId: 'studio' }] });
       }
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       expect(route.request().method()).toBe('GET');
       if (path === '/api/telos/work/items/studio/record')
         return route.fulfill({ json: data.record });
@@ -155,6 +158,8 @@ for (const { theme, sourceStatus } of sourceCases)
           json: { sessionId: 'planning', config: null, seats: [], deliveries: [] },
         });
       if (path === '/api/accounts') return route.fulfill({ json: [account] });
+      // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+      if (path === '/api/seats') return route.fulfill({ json: { seats: [] } });
       if (path === '/api/sessions')
         return route.fulfill({
           json: {
@@ -189,6 +194,10 @@ for (const { theme, sourceStatus } of sourceCases)
       if (path === '/api/service-health')
         return route.fulfill({ json: { services: [], checkedAt: 1792144800000 } });
       if (['/api/config', '/api/version'].includes(path)) return route.fulfill({ json: {} });
+      if (/^\/api\/sessions\/[^/]+\/access-grants\/pr-monitor$/.test(path))
+        return route.fulfill({
+          json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
+        });
       if (path.startsWith('/api/')) {
         unexpected.push(path);
         return route.fulfill({

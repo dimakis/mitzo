@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { SessionRuntimeError } from './session-runtime-error.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 
 const Thread = z.object({
   id: z.string().min(1),
@@ -23,6 +24,39 @@ const Turns = z.object({
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
 
+type IdentityCheck =
+  | 'thread_id'
+  | 'root_lineage'
+  | 'root_cwd'
+  | 'lineage_cycle'
+  | 'child_parent'
+  | 'child_session'
+  | 'child_cwd'
+  | 'child_model_provider'
+  | 'thread_changed'
+  | 'child_turn_changed';
+/** The check name is a log/span diagnostic only (`runtimeFailureDiagnostics`);
+ * the public runtimeFailure payload stays `{runtimeFailureCode, diagnosticId}`. */
+const identity = (check: IdentityCheck) =>
+  annotateAuthorityFailure(
+    new SessionRuntimeError('provider_identity'),
+    `recovery.provider_identity.${check}`,
+  );
+
+/** A child belongs to the root's native session. A loaded child reports the
+ * tree's session. Codex reads an unloaded thread from its stored metadata and
+ * reports that thread's own id as its session (pinned 0.171.0, app-server
+ * `thread_from_stored_thread`), so after a transport restart a cold child can
+ * never share the root's session id. Its membership is then proven by the
+ * parent lineage `qualify` verifies up to the exact root, with the same cwd and
+ * model provider. Any other session id still refuses. */
+function sameNativeSession(thread: z.infer<typeof Thread>, root: z.infer<typeof Thread>): boolean {
+  return (
+    thread.sessionId === root.sessionId ||
+    (thread.status.type === 'notLoaded' && thread.sessionId === thread.id)
+  );
+}
+
 /** Activities are references, not completion or parentage evidence. Verify the
  * actual tree and every retained child turn. Reads share the caller's I/O budget
  * and current authority; this never attaches, resumes or cancels a child. */
@@ -38,27 +72,24 @@ export async function inspectNativeRecoveryTree(
     const result = z
       .object({ thread: Thread })
       .parse(await read('thread/read', { threadId: id, includeTurns: false })).thread;
-    if (result.id !== id) throw new SessionRuntimeError('provider_identity');
+    if (result.id !== id) throw identity('thread_id');
     return result;
   };
   const root = await readThread(rootId);
-  if (root.parentThreadId !== null || root.cwd !== expectedCwd)
-    throw new SessionRuntimeError('provider_identity');
+  if (root.parentThreadId !== null) throw identity('root_lineage');
+  if (root.cwd !== expectedCwd) throw identity('root_cwd');
   const threads = new Map([[rootId, root]]);
   const visiting = new Set<string>();
   const qualify = async (id: string): Promise<void> => {
     if (threads.has(id)) return;
     if (threads.size + visiting.size >= 32) throw new SessionRuntimeError('recovery_history_limit');
-    if (visiting.has(id)) throw new SessionRuntimeError('provider_identity');
+    if (visiting.has(id)) throw identity('lineage_cycle');
     visiting.add(id);
     const thread = await readThread(id);
-    if (
-      !thread.parentThreadId ||
-      thread.sessionId !== root.sessionId ||
-      thread.cwd !== root.cwd ||
-      thread.modelProvider !== root.modelProvider
-    )
-      throw new SessionRuntimeError('provider_identity');
+    if (!thread.parentThreadId) throw identity('child_parent');
+    if (!sameNativeSession(thread, root)) throw identity('child_session');
+    if (thread.cwd !== root.cwd) throw identity('child_cwd');
+    if (thread.modelProvider !== root.modelProvider) throw identity('child_model_provider');
     await qualify(thread.parentThreadId);
     references.add(thread.parentThreadId);
     threads.set(id, thread);
@@ -96,8 +127,7 @@ export async function inspectNativeRecoveryTree(
     } while (cursor !== undefined);
   }
   for (const [id, original] of threads) {
-    if (!isDeepStrictEqual(await readThread(id), original))
-      throw new SessionRuntimeError('provider_identity');
+    if (!isDeepStrictEqual(await readThread(id), original)) throw identity('thread_changed');
     if (id === rootId) continue; // The caller rechecks the exact original root terminal last.
     const page = Turns.parse(
       await read('thread/turns/list', {
@@ -108,6 +138,6 @@ export async function inspectNativeRecoveryTree(
       }),
     );
     if (page.data.length !== 1 || !isDeepStrictEqual(page.data[0], latest.get(id)))
-      throw new SessionRuntimeError('provider_identity');
+      throw identity('child_turn_changed');
   }
 }

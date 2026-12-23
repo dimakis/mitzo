@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { createRepositoryWorkspaceRouter } from '../repository-workspace-router.js';
 import type { AccountBinding } from '@mitzo/protocol';
 import { RepositorySourceLimitError, RepositorySpaceError } from '../github-repository-source.js';
+import { DiskSpaceFloorError } from '../disk-guard.js';
 
 it.each([
   ['preview', 'source'],
@@ -75,6 +76,66 @@ it.each([
     const unknown = await request(app).post(path).send(body);
     expect(unknown.status).toBe(409);
     expect(JSON.stringify(unknown.body)).not.toContain('private credential');
+  },
+);
+it.each(['preview', 'prepare', 'local'] as const)(
+  'names a free-space floor refusal for %s instead of the generic fallback',
+  async (operation) => {
+    const app = express();
+    app.use(express.json());
+    app.use((_req, res, next) => {
+      res.locals.authSession = { id: 'operator', expiresAt: Date.now() + 60000 };
+      next();
+    });
+    const refuse = vi.fn(async () => {
+      throw new DiskSpaceFloorError('workspace', 15 * 1024 ** 3, 20 * 1024 ** 3);
+    });
+    app.use(
+      '/repositories',
+      createRepositoryWorkspaceRouter({
+        resolveBinding: () =>
+          ({ accountId: 'work', model: 'model', provider: 'openai' }) as AccountBinding,
+        catalog: vi.fn(),
+        preview: refuse,
+        prepare: refuse,
+        selectLocal: refuse,
+      }),
+    );
+    const [path, body] =
+      operation === 'preview'
+        ? [
+            '/repositories/preview',
+            { accountId: 'work', model: 'model', connectionId: 'c', repository: 'example/repo' },
+          ]
+        : operation === 'prepare'
+          ? [
+              '/repositories/8ca30b0d-3e65-4eeb-8244-f6277350818f/prepare',
+              { accountId: 'work', model: 'model' },
+            ]
+          : [
+              '/repositories/local',
+              {
+                accountId: 'work',
+                model: 'model',
+                repositoryId: 'primary',
+                ordinaryRuntime: {
+                  runOn: 'local',
+                  runtime: {
+                    account: { accountId: 'work', provider: 'openai', profileRevision: 'rev' },
+                    harness: 'responses',
+                    targetId: 'mac',
+                  },
+                },
+                requestId: '8ca30b0d-3e65-4eeb-8244-f6277350818f',
+              },
+            ];
+    const response = await request(app).post(path).send(body);
+    expect(refuse).toHaveBeenCalled();
+    expect(response.status).toBe(507);
+    expect(response.body).toEqual({
+      code: 'disk_space_below_floor',
+      error: expect.stringContaining('15.0 GB free, below the 20.0 GB floor'),
+    });
   },
 );
 it('selects a configured Mac repository without preview/import and refuses paths or sandbox selection', async () => {

@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "send",
+  "source": "synthetic",
+  "description": "Start a new session with a first prompt.",
+  "message": {
+    "type": "send",
+    "sessionId": null,
+    "prompt": "List the files in this repository.",
+    "clientMsgId": "client-msg-fixture-1",
+    "mode": "agent",
+    "cwd": "/tmp/mitzo-fixture/workspace"
+  }
+}

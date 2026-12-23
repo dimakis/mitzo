@@ -1,0 +1,11 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "update_available",
+  "source": "synthetic",
+  "description": "A newer server build is available.",
+  "message": {
+    "type": "update_available"
+  }
+}

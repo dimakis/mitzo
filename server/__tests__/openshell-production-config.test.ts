@@ -77,6 +77,39 @@ function createFixtureReleaseScript(root: string): string {
   return script;
 }
 
+/** A one-commit fixture repository holding only `paths` from this checkout's
+ * HEAD, with `remote` as origin. The release journeys exercise real git, but
+ * cloning, pushing and checking out the whole Mitzo tree dominated their cost
+ * (several seconds per copy). The scripts read only these paths, and each
+ * journey still proves full verification passes on the reduced tree. */
+function createFixtureSource(source: string, remote: string, paths: string[]): string {
+  const repoRoot = new URL('../..', import.meta.url).pathname;
+  execFileSync('git', ['init', '-q', source]);
+  const archive = execFileSync(
+    'git',
+    ['-C', repoRoot, 'archive', '--format=tar', 'HEAD', ...paths],
+    {
+      maxBuffer: 256 * 1024 * 1024,
+    },
+  );
+  execFileSync('tar', ['-x', '-C', source], { input: archive });
+  execFileSync('git', ['-C', source, 'remote', 'add', 'origin', remote]);
+  execFileSync('git', ['-C', source, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', source, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', source, 'add', '-A']);
+  execFileSync('git', [
+    '-C',
+    source,
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-q',
+    '-m',
+    'fixture',
+  ]);
+  return repoRoot;
+}
+
 it('isolates the release fixture lock without changing the executable guard semantics', () => {
   const root = mkdtempSync(join(tmpdir(), 'mitzo-release-lock-fixture-'));
   try {
@@ -474,6 +507,10 @@ describe('OpenShell production bundle validation', () => {
     expect(release).toContain('MITZO_RELEASE_SEED is not a directory');
     expect(release).toContain('MITZO_RELEASE_SEED has no sibling baseline.json');
     expect(release).toContain('rewrite_env_value MITZO_OPENSHELL_SEED "$RELEASE_SEED"');
+    expect(release).toContain(
+      'bash "$RELEASE_DIR/scripts/link-release-certs.sh" "$RUNTIME_ROOT" "$RELEASE_ROOT" "$RELEASE_DIR"',
+    );
+    expect(release).not.toContain('ln -s "$RUNTIME_ROOT/certs"');
     expect(release).toContain('shlock -f "$LOCK_FILE" -p "$$"');
     expect(release).toContain('LOCK_FILE="/tmp/com.mitzo.server.$(id -u).deploy.lock"');
     expect(release).not.toContain('LOCK_FILE="$RELEASE_ROOT');
@@ -527,21 +564,10 @@ describe('OpenShell production bundle validation', () => {
     const remote = join(root, 'origin.git');
     const source = join(root, 'source');
     const release = join(root, 'release');
-    const repoRoot = new URL('../..', import.meta.url).pathname;
 
     execFileSync('git', ['init', '--bare', remote]);
-    execFileSync('git', ['--git-dir', remote, 'config', 'receive.shallowUpdate', 'true']);
-    execFileSync('git', ['clone', '--depth=1', '--no-local', repoRoot, source]);
-    execFileSync('git', [
-      '-C',
-      source,
-      'config',
-      'remote.origin.fetch',
-      '+refs/heads/*:refs/remotes/origin/*',
-    ]);
-    execFileSync('git', ['-C', source, 'remote', 'set-url', 'origin', remote]);
-    execFileSync('git', ['-C', source, 'config', 'user.email', 'test@example.com']);
-    execFileSync('git', ['-C', source, 'config', 'user.name', 'Test']);
+    // The guard reads only git state and its own script.
+    const repoRoot = createFixtureSource(source, remote, ['scripts/assert-deployable.sh']);
     cpSync(
       join(repoRoot, 'scripts/assert-deployable.sh'),
       join(source, 'scripts/assert-deployable.sh'),
@@ -628,24 +654,22 @@ describe('OpenShell production bundle validation', () => {
     const preparedSeed = join(root, 'prepared-seed');
     const seed = join(preparedSeed, 'mgmt');
     const accounts = join(root, 'accounts.json');
-    const repoRoot = new URL('../..', import.meta.url).pathname;
 
     execFileSync('git', ['init', '--bare', remote]);
-    execFileSync('git', ['--git-dir', remote, 'config', 'receive.shallowUpdate', 'true']);
-    execFileSync('git', ['clone', '--depth=1', '--no-local', repoRoot, source]);
-    execFileSync('git', [
-      '-C',
-      source,
-      'config',
-      'remote.origin.fetch',
-      '+refs/heads/*:refs/remotes/origin/*',
+    // Everything the release script and its production verification read from
+    // the release checkout; the successful run below proves this is sufficient.
+    const repoRoot = createFixtureSource(source, remote, [
+      'scripts/link-release-certs.sh',
+      'scripts/verify-openshell-production.mjs',
+      'scripts/lib',
+      'infra/openshell',
+      'docs/spikes/openshell-codex/runtime-codex-version',
+      'docs/spikes/openshell-codex/openshell-openai-api-policy.yaml',
+      'com.mitzo.server.plist',
     ]);
     const stack = JSON.parse(
       readFileSync(join(source, 'infra/openshell/production-stack.lock.json'), 'utf8'),
     );
-    execFileSync('git', ['-C', source, 'remote', 'set-url', 'origin', remote]);
-    execFileSync('git', ['-C', source, 'config', 'user.email', 'test@example.com']);
-    execFileSync('git', ['-C', source, 'config', 'user.name', 'Test']);
     writeFileSync(join(source, 'scripts/deploy.sh'), '#!/bin/sh\nexit 73\n');
     chmodSync(join(source, 'scripts/deploy.sh'), 0o755);
     execFileSync('git', ['-C', source, 'add', 'scripts/deploy.sh']);

@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "hello",
+  "source": "synthetic",
+  "description": "Handshake the client sends when the WebSocket opens.",
+  "message": {
+    "type": "hello",
+    "protocolVersion": 2
+  }
+}

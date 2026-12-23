@@ -13,6 +13,7 @@ function fixture(login: string | null = 'signed-user') {
     create: vi.fn(async () => ({ id: 'timer' })),
     change: vi.fn(() => ({ id: 'timer', status: 'cancelled' })),
     sessions: vi.fn(async () => [{ sessionId: 'worker', title: 'Worker' }]),
+    resumeBlocked: vi.fn(() => [{ id: 't1', outcome: 'resumed' }]),
   };
   const app = express();
   app.use(express.json(), (_req, res, next) => {
@@ -107,6 +108,43 @@ it('requires a current login and same origin for revision-fenced timer deletion'
     body,
     expect.objectContaining({ id: 'signed-user' }),
   );
+});
+it('resumes only the exact reviewed blocked timers for a current same-origin login', async () => {
+  const body = {
+    requestId: '9fce2bfc-cffe-4b5a-99f7-e02670774e3a',
+    timers: [{ id: 't1', expectedRevision: 4 }],
+  };
+  const f = fixture();
+  expect(
+    (await request(fixture('revoked').app).post('/api/session-timers/resume-blocked').send(body))
+      .status,
+  ).toBe(403);
+  expect(
+    (
+      await request(f.app)
+        .post('/api/session-timers/resume-blocked')
+        .set('Origin', 'https://hostile.example')
+        .send(body)
+    ).status,
+  ).toBe(403);
+  expect(
+    (
+      await request(f.app)
+        .post('/api/session-timers/resume-blocked')
+        .send({ ...body, timers: [] })
+    ).status,
+  ).toBe(400);
+  expect(f.service.resumeBlocked).not.toHaveBeenCalled();
+  const response = await request(f.app).post('/api/session-timers/resume-blocked').send(body);
+  expect(response.status).toBe(200);
+  expect(response.body).toEqual({ results: [{ id: 't1', outcome: 'resumed' }] });
+  expect(f.service.resumeBlocked).toHaveBeenCalledWith(
+    expect.objectContaining({ id: 'signed-user' }),
+    body.requestId,
+    body.timers,
+  );
+  // Not mistaken for a single-timer change named "resume-blocked".
+  expect(f.service.change).not.toHaveBeenCalled();
 });
 it('exposes read-only sessions/list endpoints with no execution or private caching', async () => {
   const f = fixture();

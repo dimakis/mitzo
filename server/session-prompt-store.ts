@@ -16,10 +16,19 @@ export class SessionPromptError extends Error {
   constructor(
     message: string,
     readonly status = 409,
+    /** The recipient was not ready yet (for example, still settling after a
+     * restart or admitting another command). Only refusals proven to have
+     * admitted nothing may be retried, and only a bounded number of times. */
+    readonly retryable = false,
   ) {
     super(message);
   }
 }
+
+/** Waits between automatic retries of a refusal that admitted nothing. After
+ * the last one the timer is blocked (or the message failed) and Needs you
+ * offers the operator a one-tap resume. Total ≈ 63 minutes. */
+export const SESSION_PROMPT_RETRY_DELAYS_MS = [1, 2, 5, 10, 15, 30].map((m) => m * 60_000);
 /** Canonical PR Watch wake target: exact event identities on one head generation. */
 export interface SessionPromptPrWake {
   subscriptionId: string;
@@ -33,7 +42,9 @@ export interface SessionPromptPrWake {
 export interface SessionPromptDelivery {
   id: string;
   commandId: string;
-  kind: 'timer' | 'agent' | 'pr-monitor';
+  /** `rotation`: Mitzo's own host prompt to a worker being rotated (its flush),
+   * under an id the rotation derives; never moved with the worker's check-ins. */
+  kind: 'timer' | 'agent' | 'pr-monitor' | 'rotation';
   timerId: string | null;
   timerRevision: number | null;
   manual: boolean;
@@ -41,6 +52,14 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
+  /** 'mitzo': Mitzo wrote this agent delivery about `aboutSessionId` (for
+   * example a chat it started that stopped). That chat did not send it, and
+   * the recipient is not invited to reply to it. */
+  attribution?: 'mitzo';
+  /** The chat a Mitzo notice is about: attribution only, never a lifecycle
+   * participant. Notices recorded before this field named it in
+   * `senderSessionId`. */
+  aboutSessionId?: string;
   /** 'blocked' is only recorded for PR wakes refused before admission. */
   state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
@@ -49,6 +68,10 @@ export interface SessionPromptDelivery {
   pr?: SessionPromptPrWake;
   reason?: PrMonitorDeliveryReason | null;
   updatedAt?: number;
+  /** Automatic retries already used after refusals that admitted nothing. */
+  refusals?: number;
+  /** A retried delivery is not offered again before this time. */
+  notBefore?: number;
 }
 export type SessionPromptPrWakeIntent = SessionPromptPrWake & {
   recipientSessionId: string;
@@ -71,6 +94,8 @@ interface TimerEnvelope {
   deliveryId: string | null;
   /** Removal hides the timer; receipts and request deduplication retain their identity. */
   deleted?: true;
+  /** Blocked only because its automatic retries ran out (operator one-tap resume). */
+  retriesExhausted?: true;
 }
 type JsonRow = { data: string };
 
@@ -114,14 +139,26 @@ export class SessionPromptStore {
   close() {
     this.db.close();
   }
-  private assertSessionOpen(sessionId: string | null) {
-    if (
-      sessionId &&
-      this.db
+  private sessionClosed(sessionId: string | null) {
+    return (
+      !!sessionId &&
+      !!this.db
         .prepare('SELECT 1 FROM session_prompt_closed_sessions WHERE session_id=?')
         .get(sessionId)
-    )
-      throw new SessionPromptError('This chat is being removed.');
+    );
+  }
+  /** Read-only: the chat is being removed and accepts no new prompts. */
+  isSessionClosed(sessionId: string): boolean {
+    return this.sessionClosed(sessionId);
+  }
+  /** Read-only: a request with this exact ID was already recorded. */
+  hasRequest(requestId: string): boolean {
+    return !!this.db
+      .prepare('SELECT 1 FROM session_prompt_requests WHERE request_id=?')
+      .get(requestId);
+  }
+  private assertSessionOpen(sessionId: string | null) {
+    if (this.sessionClosed(sessionId)) throw new SessionPromptError('This chat is being removed.');
   }
   keepSession(sessionId: string) {
     // Explicitly keeping the chat permits future admissions, never resumes a
@@ -245,6 +282,7 @@ export class SessionPromptStore {
         lastRunAt: null,
         runCount: 0,
         lastError: null,
+        ...(input.seatCheckIn ? { seatCheckIn: true } : {}),
       };
       this.save({ timer, auth: { ...auth }, deliveryId: null });
       return timer;
@@ -276,6 +314,8 @@ export class SessionPromptStore {
         );
       timer.revision++;
       timer.updatedAt = now;
+      // Resume, pause, cancel or delete ends the "retries ran out" state.
+      if (input.action !== 'update') delete envelope.retriesExhausted;
       if (['cancel', 'pause', 'update', 'delete'].includes(input.action)) {
         if (previous?.state === 'pending') {
           previous.state = 'cancelled';
@@ -303,6 +343,8 @@ export class SessionPromptStore {
         timer.prompt = input.prompt ?? timer.prompt;
         timer.intervalMinutes = input.intervalMinutes ?? timer.intervalMinutes;
         if (input.maxRuns !== undefined) timer.maxRuns = input.maxRuns;
+        if (input.seatCheckIn === true) timer.seatCheckIn = true;
+        else if (input.seatCheckIn === false) delete timer.seatCheckIn;
         if (timer.maxRuns !== null && timer.maxRuns <= timer.runCount)
           throw new SessionPromptError('Run limit must exceed the checks already sent.');
         if (timer.status === 'active') timer.nextRunAt = now + timer.intervalMinutes * 60_000;
@@ -359,6 +401,7 @@ export class SessionPromptStore {
           }
         }
         return this.pendingPage().filter((d) => {
+          if (d.notBefore !== undefined && d.notBefore > now) return false;
           if (!d.timerId) return true;
           const status = this.get(d.timerId).status;
           return (
@@ -414,18 +457,58 @@ export class SessionPromptStore {
     if (!row) throw new SessionPromptError('Message not found', 404);
     return JSON.parse(row.data) as SessionPromptDelivery;
   }
+  /** The delivery kind behind a `session-prompt:` command id, or undefined.
+   * Never throws: trigger classification degrades to unknown, not failure. */
+  deliveryKindForCommand(commandId: string): SessionPromptDelivery['kind'] | undefined {
+    if (!commandId.startsWith('session-prompt:')) return undefined;
+    const id = commandId.slice('session-prompt:'.length);
+    const row = this.db.prepare('SELECT data FROM session_prompt_deliveries WHERE id=?').get(id) as
+      JsonRow | undefined;
+    if (!row) return undefined;
+    try {
+      return (JSON.parse(row.data) as SessionPromptDelivery).kind;
+    } catch {
+      return undefined;
+    }
+  }
   message(
     raw: unknown,
     auth: AuthSession,
     senderSessionId: string,
     now = Date.now(),
   ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, senderSessionId, undefined, now);
+  }
+  /** A Mitzo notice to another chat, queued and delivered like an agent
+   * message but attributed to Mitzo, not a chat. `aboutSessionId` names the
+   * chat it concerns; null when it concerns no other chat (for example a
+   * reviewer card that never started a chat). */
+  notice(
+    raw: unknown,
+    auth: AuthSession,
+    aboutSessionId: string | null,
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, aboutSessionId, 'mitzo', now);
+  }
+  private queueMessage(
+    raw: unknown,
+    auth: AuthSession,
+    senderSessionId: string | null,
+    attribution: SessionPromptDelivery['attribution'],
+    now: number,
+  ): SessionPromptDelivery {
     const input = SessionMessageSendSchema.parse(raw);
+    if (senderSessionId === null && attribution !== 'mitzo')
+      throw new SessionPromptError('A sending session is required.', 422);
     if (input.sessionId === senderSessionId)
       throw new SessionPromptError('Select another session.', 422);
-    return this.request(input.requestId, ['message', input, senderSessionId], () => {
+    const operation = attribution ? 'notice' : 'message';
+    return this.request(input.requestId, [operation, input, senderSessionId], () => {
       this.assertSessionOpen(input.sessionId);
-      this.assertSessionOpen(senderSessionId);
+      // A Mitzo notice has no sending chat. The chat it is about is attribution
+      // only: removing that chat must not refuse or cancel the notice.
+      if (!attribution) this.assertSessionOpen(senderSessionId);
       const id = randomUUID();
       const delivery: SessionPromptDelivery = {
         id,
@@ -434,10 +517,16 @@ export class SessionPromptStore {
         timerId: null,
         timerRevision: null,
         manual: false,
-        senderSessionId,
+        ...(attribution
+          ? {
+              senderSessionId: null,
+              ...(senderSessionId !== null ? { aboutSessionId: senderSessionId } : {}),
+            }
+          : { senderSessionId }),
         recipientSessionId: input.sessionId,
         text: input.text,
         workId: input.workId ?? null,
+        ...(attribution ? { attribution } : {}),
         state: 'pending',
         error: null,
         createdAt: now,
@@ -446,6 +535,60 @@ export class SessionPromptStore {
       this.saveDelivery(delivery);
       return delivery;
     });
+  }
+  /**
+   * Mitzo's own host prompt to a worker being rotated (its flush). The id is
+   * the rotation's derived delivery id, exactly: the worker's hold exempts
+   * that id. Idempotent per id; a chat being removed is refused.
+   */
+  enqueueRotation(
+    input: { id: string; recipientSessionId: string; text: string; auth: AuthSession },
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.db
+      .transaction(() => {
+        const existing = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(input.id) as JsonRow | undefined;
+        if (existing) return JSON.parse(existing.data) as SessionPromptDelivery;
+        this.assertSessionOpen(input.recipientSessionId);
+        const delivery: SessionPromptDelivery = {
+          id: input.id,
+          commandId: `session-prompt:${input.id}`,
+          kind: 'rotation',
+          timerId: null,
+          timerRevision: null,
+          manual: false,
+          senderSessionId: null,
+          recipientSessionId: input.recipientSessionId,
+          text: input.text,
+          workId: null,
+          state: 'pending',
+          error: null,
+          createdAt: now,
+          auth: { ...input.auth },
+        };
+        this.saveDelivery(delivery);
+        return delivery;
+      })
+      .immediate();
+  }
+  /** End a rotation prompt that has not started; a started one is left alone. */
+  cancelRotation(id: string, reason: string): boolean {
+    return this.db
+      .transaction(() => {
+        const row = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(id) as JsonRow | undefined;
+        if (!row) return false;
+        const delivery = JSON.parse(row.data) as SessionPromptDelivery;
+        if (delivery.kind !== 'rotation' || delivery.state !== 'pending') return false;
+        delivery.state = 'cancelled';
+        delivery.error = reason;
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
   }
   /** Read-only: event ids not yet recorded for this subscription. Returns none
    * while an earlier wake for the same head generation and Watch revision is
@@ -587,11 +730,16 @@ export class SessionPromptStore {
     }
     return delivery;
   }
-  claim(id: string): boolean {
+  /** `recipientSessionId` is the recipient the caller inspected: a delivery
+   * moved to another chat meanwhile (seat term rotation) is not claimed and
+   * stays queued for its new recipient. */
+  claim(id: string, recipientSessionId?: string): boolean {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
         if (delivery.state !== 'pending') return false;
+        if (recipientSessionId !== undefined && delivery.recipientSessionId !== recipientSessionId)
+          return false;
         this.assertDeliveryCurrent(id);
         delivery.state = 'dispatching';
         this.saveDelivery(delivery);
@@ -599,12 +747,111 @@ export class SessionPromptStore {
       })
       .immediate();
   }
+  /** Return a delivery whose attempt provably admitted nothing (no command
+   * receipt exists) to the queue under its original identity, so the exact
+   * same request is retried later. Never used for uncertain or accepted
+   * work, PR wakes, or once the bounded retries are spent (returns null).
+   * Its timer stays active and keeps its consent and login; only the next
+   * attempt time moves. Returns the retry time. */
+  retry(id: string, error: string, now = Date.now()): number | null {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        const used = delivery.refusals ?? 0;
+        if (
+          this.sessionClosed(delivery.recipientSessionId) ||
+          this.sessionClosed(delivery.senderSessionId) ||
+          delivery.kind === 'pr-monitor' ||
+          !['pending', 'dispatching'].includes(delivery.state) ||
+          used >= SESSION_PROMPT_RETRY_DELAYS_MS.length
+        )
+          return null;
+        const notBefore = now + SESSION_PROMPT_RETRY_DELAYS_MS[used]!;
+        delivery.state = 'pending';
+        delivery.error = error;
+        delivery.refusals = used + 1;
+        delivery.notBefore = notBefore;
+        if (delivery.timerId) {
+          const envelope = this.envelope(delivery.timerId),
+            timer = envelope.timer;
+          if (
+            envelope.deliveryId !== id ||
+            timer.revision !== delivery.timerRevision ||
+            (timer.status !== 'active' && !(delivery.manual && timer.status === 'paused'))
+          )
+            return null;
+          timer.revision++;
+          timer.updatedAt = now;
+          timer.lastError = `${error} Mitzo retries automatically (attempt ${used + 1} of ${SESSION_PROMPT_RETRY_DELAYS_MS.length}).`;
+          if (timer.status === 'active') timer.nextRunAt = notBefore;
+          // Same intent under the same consent; it follows the timer's revision.
+          delivery.timerRevision = timer.revision;
+          this.save(envelope);
+        }
+        this.saveDelivery(delivery);
+        return notBefore;
+      })
+      .immediate();
+  }
+  /** Shutdown interrupted an attempt that admitted nothing: keep it queued,
+   * unchanged, for the next process. No retry is consumed. */
+  /**
+   * `heldWorker`: the recipient became held for its rotation after the claim
+   * and the caller proved nothing was admitted. A PR wake may then return to
+   * the queue too: its next dispatch re-runs the PR fence, so a wake that went
+   * stale meanwhile is still cancelled there, and otherwise it follows the
+   * worker's subscription to the successor instead of failing for good.
+   */
+  requeue(id: string, options: { heldWorker?: boolean } = {}): boolean {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (
+          (delivery.kind === 'pr-monitor' && !options.heldWorker) ||
+          delivery.state !== 'dispatching'
+        )
+          return false;
+        delivery.state = 'pending';
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
+  }
+  /** Blocked timers whose automatic retries ran out without admitting
+   * anything: the operator may resume them. Timers blocked by a final refusal
+   * (revoked login, stopped chat, changed runtime) or an uncertain delivery
+   * are excluded; those need their chat, never a blind resume. */
+  resumableBlockedTimers(): SessionTimer[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT data FROM session_prompt_timers WHERE json_extract(data, '$.timer.status')='blocked' ORDER BY rowid DESC",
+        )
+        .all() as JsonRow[]
+    )
+      .map((row) => JSON.parse(row.data) as TimerEnvelope)
+      .filter(
+        (envelope) =>
+          !envelope.deleted &&
+          envelope.retriesExhausted &&
+          (!envelope.deliveryId ||
+            !['dispatching', 'uncertain'].includes(this.delivery(envelope.deliveryId).state)),
+      )
+      .map((envelope) => envelope.timer);
+  }
+  /** True when this delivery has used every automatic retry. */
+  retriesExhausted(id: string): boolean {
+    return (this.delivery(id).refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length;
+  }
   finish(
     id: string,
     state: 'accepted' | 'failed' | 'uncertain',
     error: string | null,
     now = Date.now(),
     reason: PrMonitorDeliveryReason | null = null,
+    /** The caller classified this last refusal as retryable (nothing admitted,
+     * recipient not ready). A final refusal is never marked as exhausted. */
+    retryableRefusal = false,
   ) {
     this.db
       .transaction(() => {
@@ -620,6 +867,9 @@ export class SessionPromptStore {
         if (!delivery.timerId) return;
         const envelope = this.envelope(delivery.timerId),
           timer = envelope.timer;
+        // A delivery detached from its timer (the timer moved to a new seat
+        // term while this one was uncertain) keeps its own receipt only.
+        if (envelope.deliveryId !== id) return;
         timer.updatedAt = now;
         timer.revision++;
         if (state === 'accepted') {
@@ -642,9 +892,142 @@ export class SessionPromptStore {
           if (timer.status === 'active') {
             timer.status = 'blocked';
             timer.nextRunAt = null;
+            if (
+              state === 'failed' &&
+              retryableRefusal &&
+              (delivery.refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length
+            )
+              envelope.retriesExhausted = true;
           }
         }
+        if (state === 'accepted') delete envelope.retriesExhausted;
         this.save(envelope);
+      })
+      .immediate();
+  }
+  /**
+   * Seat term rotation: move everything addressed to the old term to the new
+   * one, in one transaction. Idempotent (a second call finds nothing left).
+   *
+   * - Live timers (active, paused, blocked) re-point at the new chat under a new
+   *   revision, keeping their consent and login. A timer blocked only by the old
+   *   chat resumes when its login is still current.
+   * - A queued (unadmitted) check-in, message or PR wake follows the new chat
+   *   under its original identity. A dispatching or uncertain delivery keeps its
+   *   receipt in the old chat and is detached from its timer; it is never resent.
+   */
+  retargetSession(
+    from: string,
+    to: string,
+    authCurrent: (auth: AuthSession) => boolean,
+    /** A queued PR wake follows only once its subscription lives in `to`;
+     * otherwise its fence would cancel it as conversation_unavailable. */
+    prFollows: (subscriptionId: string) => boolean,
+    now = Date.now(),
+  ): { timers: string[]; queuedMessages: number; detached: string[] } {
+    if (from === to) return { timers: [], queuedMessages: 0, detached: [] };
+    return this.db
+      .transaction(() => {
+        this.assertSessionOpen(to);
+        const timers: string[] = [];
+        const detached: string[] = [];
+        let queuedMessages = 0;
+        const rows = this.db.prepare('SELECT data FROM session_prompt_timers').all() as JsonRow[];
+        for (const row of rows) {
+          const envelope = JSON.parse(row.data) as TimerEnvelope;
+          const timer = envelope.timer;
+          if (envelope.deleted || timer.sessionId !== from) continue;
+          if (!['active', 'paused', 'blocked'].includes(timer.status)) continue;
+          timer.sessionId = to;
+          if (timer.sourceSessionId === from) timer.sourceSessionId = to;
+          timer.revision++;
+          timer.updatedAt = now;
+          if (timer.status === 'blocked' && authCurrent(envelope.auth)) {
+            timer.status = 'active';
+            timer.lastError = null;
+            timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+            delete envelope.retriesExhausted;
+          }
+          if (envelope.deliveryId) {
+            const delivery = this.delivery(envelope.deliveryId);
+            if (delivery.state === 'pending') {
+              delivery.recipientSessionId = to;
+              if (delivery.senderSessionId === from) delivery.senderSessionId = to;
+              delivery.timerRevision = timer.revision;
+              this.saveDelivery(delivery);
+            } else if (['dispatching', 'uncertain'].includes(delivery.state)) {
+              detached.push(delivery.id);
+              envelope.deliveryId = null;
+              if (timer.status === 'active' && timer.nextRunAt === null)
+                timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+            } else envelope.deliveryId = null;
+          }
+          this.save(envelope);
+          timers.push(timer.id);
+        }
+        for (const delivery of this.deliveries(['pending'])) {
+          if (delivery.recipientSessionId !== from || delivery.timerId) continue;
+          // A rotation's flush prompt belongs to the worker it was sent to.
+          if (delivery.kind === 'rotation') continue;
+          if (
+            delivery.kind === 'pr-monitor' &&
+            !(delivery.pr && prFollows(delivery.pr.subscriptionId))
+          )
+            continue;
+          delivery.recipientSessionId = to;
+          this.saveDelivery(delivery);
+          queuedMessages++;
+        }
+        return { timers, queuedMessages, detached };
+      })
+      .immediate();
+  }
+  /** A queued agent message (or a PR wake whose subscription moved) addressed
+   * to a former seat term follows the seat to its current term, under its
+   * original identity. */
+  retargetDelivery(id: string, to: string): boolean {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (delivery.state !== 'pending' || !['agent', 'pr-monitor'].includes(delivery.kind))
+          return false;
+        this.assertSessionOpen(to);
+        delivery.recipientSessionId = to;
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
+  }
+  /** Logins behind this chat's live timers: the operator's standing consent to
+   * automated prompts there. Read-only; the caller rechecks currency. */
+  timerAuths(sessionId: string): AuthSession[] {
+    return this.list(sessionId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status))
+      .map((timer) => ({ ...this.envelope(timer.id).auth }));
+  }
+  /**
+   * End a due check-in without a model turn (its seat's ledgers are unchanged
+   * since the last delivered check-in). The next check-in is scheduled as if
+   * this one ran; nothing is sent and the run count is unchanged.
+   */
+  skipTimerDelivery(id: string, reason: string, now = Date.now()): boolean {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (delivery.kind !== 'timer' || delivery.state !== 'pending' || !delivery.timerId)
+          return false;
+        const envelope = this.envelope(delivery.timerId),
+          timer = envelope.timer;
+        if (envelope.deliveryId !== id || timer.status !== 'active') return false;
+        delivery.state = 'cancelled';
+        delivery.error = reason;
+        this.saveDelivery(delivery);
+        envelope.deliveryId = null;
+        timer.revision++;
+        timer.updatedAt = now;
+        timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+        this.save(envelope);
+        return true;
       })
       .immediate();
   }

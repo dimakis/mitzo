@@ -213,6 +213,10 @@ for (const theme of ['dark', 'light'])
       });
       const identity = heading.getByText('Symposium · 2 agents', { exact: true });
       await expect(identity).toBeVisible();
+      // Enlarged text wraps the label; it must never clip the agent count.
+      expect(await identity.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(
+        true,
+      );
       const agents = heading.getByRole('button', { name: /Agents,/ });
       await agents.click();
       await expect(page.getByRole('dialog', { name: 'Agents', exact: true })).toHaveCount(1);
@@ -273,7 +277,11 @@ for (const theme of ['dark', 'light'])
       for (const width of [320, 390, 1280]) {
         await page.setViewportSize({ width, height: 844 });
         await page.evaluate(() => (document.documentElement.style.fontSize = '200%'));
-        await expect(heading.getByText('Symposium · 2 agents', { exact: true })).toBeVisible();
+        const identity = heading.getByText('Symposium · 2 agents', { exact: true });
+        await expect(identity).toBeVisible();
+        expect(await identity.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(
+          true,
+        );
         await expect(heading.getByLabel(state, { exact: true })).toBeVisible();
         for (const action of await heading.getByRole('button').all()) {
           await expectMotionSettled(action);

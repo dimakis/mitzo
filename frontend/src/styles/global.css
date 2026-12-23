@@ -1794,6 +1794,12 @@ textarea:focus {
   min-height: 0;
   overscroll-behavior-y: contain;
 }
+/* Transcript items keep their full height; the list scrolls instead. A
+   squeezed item lets its text spill over its own rows (an agent message's
+   body over its delivery footer). Symposium relied on the same rule (#750). */
+.chat-messages > * {
+  flex-shrink: 0;
+}
 
 .chat-seat-attribution {
   display: flex;
@@ -8387,11 +8393,6 @@ option {
 .symposium-recipient-picker p {
   width: 100%;
   margin: 0;
-}
-
-/* Delivery history belongs to the transcript scroller, leaving the composer visible. */
-.symposium-perspectives .chat-messages > * {
-  flex-shrink: 0;
 }
 
 .symposium-deliveries {

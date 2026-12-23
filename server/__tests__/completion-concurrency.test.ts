@@ -78,6 +78,11 @@ it.each(measure ? Array.from({ length: 11 }, (_, i) => i) : [0])(
     const native = new CodexConversationStore(join(root, 'native.db'));
     cleanup.push(() => native.close());
     const db = (native as unknown as { db: Database.Database }).db;
+    // Each streamed store transition still commits separately and is visible to
+    // later reads, but crash durability is not under test here. Under the store's
+    // synchronous=FULL every commit waits for a disk flush; with real flushes the
+    // stream phase alone took about 5 s. Measured samples keep the production setting.
+    if (!measure) db.pragma('synchronous = OFF');
     const account = {
       accountId: 'offline',
       accountLabel: 'Offline',

@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import process from 'node:process';
-import { restagedLockFields } from './openshell-stack-lock-fields.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { rebuiltSupervisorFields, restagedLockFields } from './openshell-stack-lock-fields.mjs';
 import {
   checkReviewedHandlerRegistration,
   parseReviewedHandlerRegistration,
@@ -109,7 +110,8 @@ export function readAcceptedReviewedHandlerArtifacts(root, commit, source) {
 
 export const stackLockPath = 'infra/openshell/production-stack.lock.json';
 
-/** Remove the fields an image restage may rewrite; what remains must not move. */
+/** Remove the fields an image restage or supervisor rebuild may rewrite; what
+ * remains must not move. A supervisor section is never added or removed. */
 function unchangedByRestage(lock) {
   const omit = (value, fields) =>
     Object.fromEntries(Object.entries(value ?? {}).filter(([key]) => !fields.includes(key)));
@@ -117,17 +119,23 @@ function unchangedByRestage(lock) {
     ...lock,
     runtime: omit(lock?.runtime, restagedLockFields.runtime),
     policy: omit(lock?.policy, restagedLockFields.policy),
+    ...(lock?.supervisor === undefined
+      ? {}
+      : { supervisor: omit(lock.supervisor, rebuiltSupervisorFields) }),
   };
 }
 
-/** A candidate may adopt a restaged OpenShell image only through its accepted
- * stack lock: the selected manifest must be the candidate checkout's own lock
- * file, equal to the Git blob of an accepted main commit; that lock must pin
- * the configured image and declare the candidate's Codex pin; and it may
- * differ from the prior release's lock only in fields image staging rewrites.
- * Any other stack change (gateway, supervisor, providers, defaults, base image)
- * is still refused. The deployment preflight separately proves the local image
- * digest and its Codex version.
+/** A candidate may adopt a restaged OpenShell image, or a supervisor rebuilt
+ * from its pinned source commit, only through its accepted stack lock: the
+ * selected manifest must be the candidate checkout's own lock file, equal to
+ * the Git blob of an accepted main commit; that lock must pin the configured
+ * image; a changed runtime entry must declare the candidate's Codex pin; a
+ * changed supervisor must keep its sourceCommit; and the lock may differ from
+ * the prior release's only in fields image staging or that rebuild rewrites.
+ * Any other stack change (gateway, supervisor source, providers, defaults, base
+ * image) is still refused. The deployment preflight separately proves the local
+ * runtime and supervisor digests, the supervisor's revision label and the
+ * image's Codex version.
  */
 export function assertAcceptedOpenShellImageAdoption(root, env, config, priorConfig, codexVersion) {
   assert.equal(realpathSync(env.MITZO_OPENSHELL_STACK_MANIFEST), join(root, stackLockPath));
@@ -141,8 +149,15 @@ export function assertAcceptedOpenShellImageAdoption(root, env, config, priorCon
   const accepted = JSON.parse(git('show', `HEAD:${stackLockPath}`));
   assert.deepEqual(config.seedStackManifest, accepted);
   assert.equal(accepted.runtime?.image, config.image);
-  assert.equal(accepted.runtime?.codexVersion, codexVersion);
-  assert.deepEqual(unchangedByRestage(accepted), unchangedByRestage(priorConfig.seedStackManifest));
+  const prior = priorConfig.seedStackManifest;
+  // An unchanged runtime entry was accepted with the prior release's contract;
+  // a restaged one must attest the candidate's Codex pin.
+  if (!isDeepStrictEqual(accepted.runtime, prior?.runtime))
+    assert.equal(accepted.runtime?.codexVersion, codexVersion);
+  // A rebuilt supervisor names the commit the preflight checks its label against.
+  if (!isDeepStrictEqual(accepted.supervisor, prior?.supervisor))
+    assert.match(String(accepted.supervisor?.sourceCommit), /^[a-f0-9]{40}$/);
+  assert.deepEqual(unchangedByRestage(accepted), unchangedByRestage(prior));
 }
 
 export function previousOpenShellContract(config, cliSha256, source) {

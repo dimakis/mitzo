@@ -16,6 +16,7 @@ import { getSessionPrompts } from './session-prompt-runtime.js';
 import { sessionPromptReceipt } from './session-prompt-service.js';
 import type { ProfileToolCall } from './session-profile-tools.js';
 import { sessionTaskExecutionTools } from './task-execution-tools.js';
+import { prStatusSchema, readPrStatus } from './pr-status-tool.js';
 
 export function sessionPromptTools(
   sessionId: string,
@@ -60,6 +61,16 @@ export function sessionPromptTools(
           return owner;
         };
         const owner = current();
+        if (name === 'PrStatus') {
+          // A cached, read-only view of the operator's own PR Watch. It needs
+          // no interactive operator capture, so a chat woken by PR Watch in the
+          // background can read why it was woken. No GitHub call is made.
+          await assertRuntimeCurrent();
+          current();
+          const value = readPrStatus(prStatusSchema.parse(input), sessionId);
+          current();
+          return { content: JSON.stringify(value), isError: false };
+        }
         const connectionId = sessionToolOperatorConnection(owner.session, owner.clientId);
         const captured = captureAgentLibraryAuthorization(connectionId);
         const verify = () => {
@@ -131,6 +142,7 @@ export function sessionPromptTools(
                   prompt: operation.prompt,
                   intervalMinutes: operation.intervalMinutes,
                   maxRuns: operation.maxRuns,
+                  seatCheckIn: operation.seatCheckIn,
                 }),
                 captured.auth,
               );

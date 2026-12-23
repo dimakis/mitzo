@@ -62,8 +62,15 @@ export type { ProtocolCallbacks, ProtocolParserState, ParseResult } from './prot
 export type { ServerMessage, WsMsg } from './server-messages.js';
 
 // API client
-export { MitzoApiClient } from './api-client.js';
+export { MitzoApiClient, parseStartupContextStatus, parseToolLibraryStatus } from './api-client.js';
+export { sessionRoutes } from './session-routes.js';
 export { CollaborationApiClient, CollaborationApiError } from './collaboration-api.js';
+export {
+  ResponseValidationError,
+  onResponseValidationFailure,
+  parseServerResponse,
+} from './response-validation.js';
+export type { ResponseValidationIssue } from './response-validation.js';
 export {
   createCollaborationProjection,
   applyCollaborationEvents,
@@ -76,9 +83,13 @@ export type {
   AuthCheckResult,
   VersionInfo,
   GitInfo,
+  ClientBuildStatus,
   FileEntry,
   CalendarData,
   SessionMetaResponse,
+  ToolLibraryMissingSource,
+  ToolLibraryStatus,
+  StartupContextStatus,
 } from './api-client.js';
 
 // WS connection (v2)
@@ -94,7 +105,7 @@ export type { ChatConnection } from './chat-connection.js';
 
 // SSE chat connection (v2 — SSE + HTTP POST transport)
 export { SseConnection } from './sse-connection.js';
-export type { SseConnectionConfig } from './sse-connection.js';
+export type { SseConnectionConfig, TransportResetReason } from './sse-connection.js';
 
 // SSE event bus (broadcast events)
 export { EventBus } from './event-bus.js';
@@ -107,6 +118,28 @@ export type {
 export { TelosWorkApiClient, TelosWorkApiError } from './telos-work-api.js';
 
 export { OrdinaryWorkspaceApiClient, OrdinaryWorkspaceApiError } from './ordinary-workspace-api.js';
+
+export {
+  GithubRepositoryScopeApiClient,
+  GITHUB_REPOSITORY_PATTERN,
+  parseGithubRepository,
+} from './github-repository-scope-api.js';
+
+export {
+  PrWatchCoverageApiClient,
+  PrWatchCoverageCardSchema,
+  type PrWatchCoverageCard,
+  type PrWatchCoverageDecision,
+  type PrWatchCoverageOutcome,
+} from './pr-watch-coverage-api.js';
+
+export {
+  MessageReactionsApiClient,
+  type MessageReaction,
+  type MessageReactionChange,
+  type MessageReactionLevel,
+  type MessageReactionTag,
+} from './message-reactions-api.js';
 
 // Shared validation for browser persistence of the existing local command outbox.
 export { parseLocalCommandDelivery, localCommandSessionId } from './local-command-delivery.js';

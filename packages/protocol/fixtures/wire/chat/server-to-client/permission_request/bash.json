@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "permission_request",
+  "source": "synthetic",
+  "description": "Tool approval request.",
+  "message": {
+    "type": "permission_request",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 24,
+    "permId": "perm-fixture-1",
+    "toolName": "Bash",
+    "toolInput": "rm -rf build",
+    "tier": "elevated",
+    "approvalScope": "request",
+    "expiresAt": 1800000000000
+  }
+}

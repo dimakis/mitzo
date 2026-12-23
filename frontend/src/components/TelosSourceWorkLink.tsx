@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useTelosSourceNavigation } from '../hooks/useTelosSourceNavigation';
 import { SessionWorkLink } from './SessionWorkLink';
 import { useEffect, useRef, useState } from 'react';
@@ -74,7 +75,7 @@ export function TelosSourceWorkLink({
       startup.current = sessionStartupReadWindow(conversationId);
     const controller = new AbortController();
     let startupProbe: ReturnType<typeof setTimeout> | undefined;
-    void apiFetch(`/api/sessions/${encodeURIComponent(conversationId)}/meta`, {
+    void apiFetch(sessionRoutes.meta(conversationId), {
       signal: controller.signal,
     })
       .then(async (response) => {

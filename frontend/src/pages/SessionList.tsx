@@ -1,4 +1,5 @@
 import { ConversationPins } from '../components/ConversationPins';
+import { CosSeatPinnedRow } from '../components/CosSeatPinnedRow';
 import { SharedConversationMarker } from '../components/SharedConversationMarker';
 import { SessionTimersDialog } from '../components/SessionTimersDialog';
 import { SessionRemovalDialog } from '../components/SessionRemovalDialog';
@@ -457,10 +458,16 @@ export function SessionList() {
     modelObservations.current,
   );
   const {
-    sessions: all,
+    sessions: ordered,
     pendingCount,
     showLatest,
   } = useSessionOrdering([...combined.values()], activities, paused);
+  // Former seat terms and retired workers leave the default list (decision 3 of
+  // docs/features/worker-rotation.md). A retired chat that is live again stays.
+  const [showRetired, setShowRetired] = useState(false);
+  const retired = ordered.filter((s) => s.seatRetired && !s.isActive);
+  const all =
+    showRetired || !retired.length ? ordered : ordered.filter((s) => !retired.includes(s));
   const active = all.filter((s) => s.isActive);
   const attention = all.filter((s) => {
     const activity = byId.get(s.id);
@@ -665,10 +672,19 @@ export function SessionList() {
               >
                 Tree
               </button>
+              {retired.length > 0 && (
+                <button
+                  aria-pressed={showRetired}
+                  onClick={() => setShowRetired((value) => !value)}
+                >
+                  Show retired <span>{retired.length}</span>
+                </button>
+              )}
             </div>
           )}
+          <CosSeatPinnedRow onOpen={openSession} />
           <ConversationPins
-            sessions={all}
+            sessions={ordered}
             activities={displayById}
             connected={connected}
             selectedId={desktop ? selectedPreview?.id : undefined}

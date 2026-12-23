@@ -1,6 +1,7 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { settingsHome, settingRow } from '../support/chat-settings';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -271,6 +272,8 @@ for (const { software, regression } of [
           });
           return route.fulfill({ json: { records, failures: [] } });
         }
+        const reactions = fulfillMessageReactions(route, path);
+        if (reactions) return reactions;
         if (route.request().method() !== 'GET') {
           writes.push(path);
           return route.fulfill({ status: 405, json: { error: 'No implicit writes allowed' } });

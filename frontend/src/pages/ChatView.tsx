@@ -30,6 +30,7 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatChrome } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -41,6 +42,7 @@ import {
 } from '../lib/chat-runtime-route';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
 import { chatComposerCapabilities } from '../lib/chat-composer-capabilities';
+import { modelAcceptsImageAttachments } from '../lib/model-image-input';
 import { isChatExecutionLocked } from '../lib/chat-runtime-selection';
 import { AgentSettingsFields } from '../components/AgentSettingsPicker';
 import { ChatExecutionPicker } from '../components/ChatExecutionPicker';
@@ -94,6 +96,8 @@ import { SessionAccess } from '../components/SessionAccess';
 import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
+import { StartupContextStatus } from '../components/StartupContextStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
@@ -1448,6 +1452,16 @@ function ChatViewContent() {
       .find((account) => account.id === localRuntime.intent.account?.accountId)
       ?.models.find((model) => model.id === localRuntime.intent.account?.model)?.label ??
     localRuntime.intent.account?.model;
+  const runtimeModelAccount = runtimeModelAccounts(
+    localRuntime.intent,
+    localRuntime.inventory,
+  ).find((account) => account.id === localRuntime.intent.account?.accountId);
+  const modelImageInput = modelAcceptsImageAttachments({
+    provider:
+      localRuntime.intent.accountReference?.provider ?? runtimeModelAccount?.account.provider,
+    modelId: localRuntime.intent.account?.model,
+    models: runtimeModelAccount?.models,
+  });
   const agentHarness = localRuntime.bound
     ? localRuntime.binding?.harness.implementation
     : selectedRuntimeRoute(localRuntime.intent, localRuntime.inventory)?.harness;
@@ -1880,6 +1894,7 @@ function ChatViewContent() {
           conversationId={activeSessionId ?? undefined}
           hideItemLink={!!telosRoute.data}
         />
+        {!isSymposium && <SeatChatChrome chatId={activeSessionId} keyboardOpen={keyboardOpen} />}
         <AgentLibraryChatLink sources={builderSources} />
         {builderLinkError && <p role="alert">{builderLinkError}</p>}
         {isSymposium && (
@@ -2084,6 +2099,14 @@ function ChatViewContent() {
                     : undefined
                 }
               />
+              <ToolLibraryStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.toolLibrary}
+              />
+              <StartupContextStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.startupContext}
+              />
               <CodexQueueStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}
                 deliveryStatus={
@@ -2150,6 +2173,7 @@ function ChatViewContent() {
                       draftId: newChatDraft.draft.id,
                       blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
                     })}
+                    imageInput={modelImageInput}
                     steeringTargetCommandId={steerTarget}
                     replyTarget={
                       replySelection?.session === activeSessionId

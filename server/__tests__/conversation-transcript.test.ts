@@ -268,3 +268,29 @@ it('still refuses a duplicate identity within one Symposium seat', () => {
   }
   expect(() => replayEventsToTranscript(events)).toThrow(/Ambiguous|Symposium/);
 });
+it.each([
+  ['with a stored running state', true],
+  ['when only its reply proves it started (owner restarted)', false],
+])(
+  'ends a queued Claude prompt at its turn end %s instead of leaving it queued or running',
+  (_case, running) => {
+    const events: StoredEvent[] = [];
+    const add = (type: string, payload: Record<string, unknown>) =>
+      events.push({ type, payload, seq: events.length + 1, sessionId: 's', createdAt: 1 });
+    add('user_message', { v: 2, type: 'user_message', messageId: 'queued-prompt', text: 'Next' });
+    add('ordinary_command_state', { messageId: 'queued-prompt', commandState: 'queued' });
+    if (running)
+      add('ordinary_command_state', { messageId: 'queued-prompt', commandState: 'running' });
+    add('ordinary_reply_source', { version: 2, commandId: 'queued-prompt', messageId: 'reply' });
+    add('message_start', { messageId: 'reply' });
+    add('message_end', { messageId: 'reply' });
+    add('session_end', {});
+    const state = () =>
+      replayEventsToMessages(events).find((message) => message.messageId === 'queued-prompt')
+        ?.commandState;
+    expect(state()).toBe('ended');
+    // A durable final state, when recorded, is kept as is.
+    add('ordinary_command_state', { messageId: 'queued-prompt', commandState: 'completed' });
+    expect(state()).toBe('completed');
+  },
+);

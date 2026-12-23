@@ -1,4 +1,5 @@
 import { disabledLocalCapabilities } from '../support/disabled-local-capabilities';
+import { readChatStorage } from '../support/persisted-chat-storage';
 import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
@@ -77,7 +78,8 @@ test.beforeEach(async ({ page }) => {
                       type: 'snapshot',
                       data: long
                         ? draw(saved !== null)
-                        : '~/tools/mitzo\r\n❯ pwd\r\n/Users/operator/tools/mitzo\r\n❯ git status --short\r\n M frontend/src/pages/TerminalView.tsx\r\n❯ ',
+                        : // tmux puts its client in application cursor/keypad mode, as here.
+                          '\x1b[?1h\x1b=~/tools/mitzo\r\n❯ pwd\r\n/Users/operator/tools/mitzo\r\n❯ git status --short\r\n M frontend/src/pages/TerminalView.tsx\r\n❯ ',
                       seq: 1,
                     }) +
                     '\n\n',
@@ -165,6 +167,27 @@ test.beforeEach(async ({ page }) => {
         planConnected = true;
         return route.fulfill({ json: { id: 'attempt-offline', state: 'connected' } });
       }
+      if (url.pathname === '/api/terminals/term-offline/text')
+        return route.fulfill({
+          json: {
+            text: [
+              '~/tools/mitzo',
+              '❯ pwd',
+              '/Users/operator/tools/mitzo',
+              '❯ git status --short',
+              ' M frontend/src/pages/TerminalView.tsx',
+              '❯',
+            ].join('\n'),
+            truncated: false,
+          },
+        });
+      if (url.pathname === '/api/sessions')
+        return route.fulfill({
+          json: {
+            sessions: [{ id: 'chat-a', summary: 'Explore terminal routing' }],
+            hasMore: false,
+          },
+        });
       const data =
         url.pathname === '/api/auth/check'
           ? { authenticated: true }
@@ -581,7 +604,7 @@ test('reviews adviser output and stages commands before explicit execution', asy
   expect(mutations.filter((item) => item.path.endsWith('/input'))).toEqual([
     { path: '/api/terminals/term-offline/input', body: { data: 'pwd\r' } },
   ]);
-  await page.getByRole('button', { name: 'Previous command' }).click();
+  await page.getByLabel('Command', { exact: true }).press('ArrowUp');
   await expect(page.getByLabel('Command', { exact: true })).toHaveValue('pwd');
   await page.screenshot({ path: testInfo.outputPath('terminal-chat.png') });
 });
@@ -723,4 +746,154 @@ test('returns to live output after navigating away from retained history', async
     lines: null,
   });
   expect(mutations.filter((item) => item.path.endsWith('/input'))).toHaveLength(0);
+});
+
+const inputs = () =>
+  mutations.filter((item) => item.path.endsWith('/input')).map((item) => item.body.data);
+
+test('key bar drives arrow-key menus with application cursor keys while the keyboard stays up', async ({
+  page,
+}, testInfo) => {
+  await page.goto('/terminal');
+  await expect(page.locator('.terminal-status')).toContainText('Connected');
+  const keys = page.getByRole('toolbar', { name: 'Terminal keys' });
+  const command = page.getByLabel('Command', { exact: true });
+  await command.focus();
+  if (testInfo.project.name.startsWith('mobile')) {
+    // The visual viewport shrinks when the phone keyboard opens.
+    const original = page.viewportSize()!;
+    await page.setViewportSize({ ...original, height: 460 });
+    await expect
+      .poll(async () => {
+        const box = await keys.boundingBox();
+        return box!.y + box!.height;
+      })
+      .toBeLessThanOrEqual(460);
+  }
+  // The emulator saw DECCKM from the program, so cursor keys use SS3 like a hardware keyboard.
+  for (const name of ['Down arrow', 'Down arrow', 'Up arrow', 'Enter'])
+    await keys.getByRole('button', { name, exact: true }).click();
+  await expect.poll(inputs).toEqual(['\x1bOB', '\x1bOB', '\x1bOA', '\r']);
+  // Tapping keys never takes focus from the field that owns the phone keyboard.
+  await expect(command).toBeFocused();
+  await keys.getByRole('button', { name: 'Control', exact: true }).click();
+  await expect(keys.getByRole('button', { name: 'Control', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await page.screenshot({ path: testInfo.outputPath('terminal-keybar-ctrl.png') });
+  await command.pressSequentially('r');
+  await expect.poll(inputs).toEqual(['\x1bOB', '\x1bOB', '\x1bOA', '\r', '\x12']);
+  await expect(command).toHaveValue('');
+  await expect(keys.getByRole('button', { name: 'Control', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  );
+  for (const name of ['Escape', 'Tab', 'Control C', 'Page down'])
+    await keys.getByRole('button', { name, exact: true }).click();
+  await expect.poll(() => inputs().slice(5)).toEqual(['\x1b', '\t', '\x03', '\x1b[6~']);
+  for (const button of await keys.getByRole('button').all()) {
+    await button.scrollIntoViewIfNeeded();
+    const box = (await button.boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+  }
+  expect(await page.locator('body').evaluate((element) => element.scrollWidth <= innerWidth)).toBe(
+    true,
+  );
+  await page.screenshot({ path: testInfo.outputPath('terminal-keybar-dark.png') });
+  await page.evaluate(() => {
+    document.documentElement.dataset.theme = 'light';
+    document.documentElement.dataset.accent = 'teal';
+    document.documentElement.dataset.font = 'georgia';
+  });
+  await page.screenshot({ path: testInfo.outputPath('terminal-keybar-light.png') });
+});
+
+test('copies terminal output ranges and sends the selected range to a chat draft', async ({
+  page,
+}, testInfo) => {
+  await page.addInitScript(() => {
+    const copied: string[] = [];
+    (window as unknown as { copied: string[] }).copied = copied;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => void copied.push(text) },
+    });
+  });
+  await page.goto('/terminal');
+  await expect(page.locator('.terminal-status')).toContainText('Connected');
+  await page.getByRole('button', { name: 'Copy or send output' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Terminal output' });
+  const text = dialog.getByLabel('Terminal output text');
+  await expect(text).toHaveText(' M frontend/src/pages/TerminalView.tsx');
+  await expect(dialog.getByRole('button', { name: 'Last output' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
+  await expect(dialog.getByRole('status')).toHaveText('Copied 1 line.');
+  await dialog.getByRole('button', { name: 'All', exact: true }).click();
+  await expect(text).toContainText('❯ pwd');
+  // Native selection inside the sheet narrows what is copied.
+  await text.evaluate((element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element.firstChild!);
+    range.setStart(element.firstChild!, element.textContent!.indexOf('/Users'));
+    range.setEnd(element.firstChild!, element.textContent!.indexOf('\n❯ git'));
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(range);
+  });
+  await dialog.getByRole('button', { name: 'Copy selection' }).click();
+  expect(await page.evaluate(() => (window as unknown as { copied: string[] }).copied)).toEqual([
+    ' M frontend/src/pages/TerminalView.tsx',
+    '/Users/operator/tools/mitzo',
+  ]);
+  for (const button of await dialog.getByRole('button').all())
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('terminal-output-sheet.png') });
+  await dialog.getByRole('button', { name: 'Since last command' }).click();
+  await dialog.getByRole('button', { name: 'Send to chat' }).click();
+  const chats = page.getByRole('dialog', { name: 'Send to chat' });
+  await expect(chats.getByRole('button', { name: 'Explore terminal routing' })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('terminal-send-to-chat.png') });
+  await chats.getByRole('button', { name: 'Explore terminal routing' }).click();
+  await page.waitForURL((url) => url.pathname === '/chat/chat-a');
+  // The output goes to that chat's message-box draft, never into the URL or history.
+  expect(new URL(page.url()).search).toBe('');
+  // Browsers keep drafts in the durable chat store (IndexedDB), not plain Web Storage.
+  await expect
+    .poll(() => readChatStorage(page, (storage) => storage.getItem('mitzo-draft-chat-a')))
+    .toBe(
+      [
+        'Terminal output (since last command) from Your Mac:',
+        '',
+        '```text',
+        '❯ git status --short',
+        ' M frontend/src/pages/TerminalView.tsx',
+        '```',
+      ].join('\n'),
+    );
+  expect(inputs()).toEqual([]);
+});
+
+test('long-pressing the terminal opens selectable output', async ({ page }, testInfo) => {
+  test.skip(!testInfo.project.name.startsWith('mobile'), 'Touch long press');
+  await page.goto('/terminal');
+  await expect(page.locator('.terminal-status')).toContainText('Connected');
+  await page.getByLabel('Interactive terminal').evaluate(async (element) => {
+    const touch = (type: string) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'touches', {
+        value: type === 'touchend' ? [] : [{ identifier: 9, clientX: 40, clientY: 80 }],
+      });
+      element.dispatchEvent(event);
+    };
+    touch('touchstart');
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    touch('touchend');
+  });
+  await expect(page.getByRole('dialog', { name: 'Terminal output' })).toBeVisible();
+  expect(inputs()).toEqual([]);
 });

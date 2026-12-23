@@ -8,6 +8,7 @@ import { assembleSourceSnapshots } from '../source-snapshot-context.js';
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventStore } from '../event-store.js';
+import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
 import express from 'express';
 import request from 'supertest';
 import { SessionRegistry } from '../session-registry.js';
@@ -18,9 +19,10 @@ import { revokeAuthSession } from '../auth.js';
 import { reportRetainedRuntimeFailure } from '../retained-runtime-failure.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import * as runtimeDiagnostics from '../codex-runtime-diagnostics.js';
+import * as turnUsageTelemetry from '../turn-usage-telemetry.js';
 import { codexRuntimeDiagnostic } from '../codex-runtime-diagnostics.js';
 import { codexRolloverHistory, codexRolloverSources } from '../codex-rollover-context.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -59,6 +61,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { OwnedCodexLifecycleBridge } from '../owned-codex-lifecycle-bridge.js';
 import { OwnedLocalCodexChatAdmission } from '../owned-local-codex-chat-admission.js';
 import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstrap.js';
+import { CHAT_GH_CONFIG_DIRECTORY } from '../home-credential-stores.js';
 const cleanup: (() => void)[] = [];
 const binding = {
   accountId: 'personal',
@@ -1687,6 +1690,7 @@ describe('host GitHub login for native commands', () => {
     expect(resolve).toHaveBeenCalledOnce();
     expect(config['shell_environment_policy.set']).toEqual({
       GH_TOKEN: 'gho_fixtureLogin',
+      GH_CONFIG_DIR: CHAT_GH_CONFIG_DIRECTORY,
       GH_PROMPT_DISABLED: '1',
       GH_NO_UPDATE_NOTIFIER: '1',
       GIT_TERMINAL_PROMPT: '0',
@@ -1726,6 +1730,54 @@ describe('host GitHub login for native commands', () => {
       MITZO_GWS_SOCKET: '/fixture/gws.sock',
       GH_TOKEN: 'gho_fixtureLogin',
     });
+  });
+
+  it('gives native commands the workspace build caches, with or without the host login', async () => {
+    vi.stubEnv('PATH', '/usr/bin:/bin');
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-codex-caches-')));
+    try {
+      const devtools = join(workspace, '.mitzo-devtools');
+      const toolchain = join(devtools, 'rust-toolchains', 'k'.repeat(64));
+      for (const path of [join(devtools, 'cargo-home'), join(devtools, 'npm-cache')])
+        mkdirSync(path, { recursive: true });
+      mkdirSync(join(toolchain, 'bin'), { recursive: true });
+      writeFileSync(
+        join(devtools, 'rust-toolchains', 'selection.json'),
+        JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
+      );
+      // A nested task checkout uses the caches of the workspace that holds it.
+      const nested = join(workspace, '.repository-tasks', 'mitzo-core');
+      mkdirSync(nested, { recursive: true });
+      const owner = {
+        ...nativeOwner(),
+        nativeExecution: codexNativeExecutionPolicy({
+          bindingRevision: 'owner-v1',
+          mode: 'auto',
+          cwd: nested,
+          readableRoots: ['/'],
+          writableRoots: [workspace],
+          deniedRoots: ['/private/auth'],
+        }),
+      };
+      const caches = {
+        CARGO_HOME: join(devtools, 'cargo-home'),
+        npm_config_cache: join(devtools, 'npm-cache'),
+        RUSTUP_TOOLCHAIN: toolchain,
+        PATH: `/usr/bin:/bin:${join(toolchain, 'bin')}`,
+      };
+      const without = await start({ ...owner, hostGithubCredential: () => undefined });
+      expect(without.config['shell_environment_policy.set']).toEqual(caches);
+      const withLogin = await start({
+        ...owner,
+        hostGithubCredential: () => ({ token: 'gho_fixtureLogin', gh: '/fixture/gh' }),
+      });
+      expect(withLogin.config['shell_environment_policy.set']).toMatchObject({
+        ...caches,
+        GH_TOKEN: 'gho_fixtureLogin',
+      });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('never resolves the host login for non-native threads', async () => {
@@ -2606,6 +2658,346 @@ it.each([
   },
 );
 
+it('sums per-response usage on the codex turn span and drops replays', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'timer' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
+  await c.send({ id: 'usage-turn', prompt: 'private prompt' });
+  expect(span.attributes['session.id']).toBe('app');
+  const usage = (last: Record<string, number>, totalTokens: number) => ({
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        reasoningOutputTokens: 5,
+        totalTokens,
+      },
+      last,
+    },
+  });
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 40, cachedInputTokens: 15, outputTokens: 12, totalTokens: 52 }, 130),
+  );
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  expect(turnTriggerKind).toHaveBeenCalledWith('usage-turn');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(40);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(12);
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  // The span carries the running turn sum; the log line stays per response.
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(100);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(32);
+  expect(span.attributes['gen_ai.usage.cache_read_tokens']).toBe(25);
+  // A reconnect replay of the same cumulative total is never counted twice.
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  // A late update after the span ended stays a log-only observation, and it
+  // cannot be attributed to a command: no trigger classification happens.
+  const classifiedCalls = turnTriggerKind.mock.calls.length;
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 1, totalTokens: 6 }, 216),
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  expect(turnTriggerKind).toHaveBeenCalledTimes(classifiedCalls);
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records absent usage on a codex turn without any provider update', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'user_message' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
+  await c.send({ id: 'absent-turn', prompt: 'private prompt' });
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('absent');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(turnTriggerKind).toHaveBeenCalledWith('absent-turn');
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records no usage line when dispatch failed before reaching the provider', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, rpc, callbacks } = await setup();
+  const request = rpc.request.getMockImplementation()!;
+  rpc.request.mockImplementation(async (method, params) => {
+    if (method === 'turn/start') throw new Error('lost native ACK');
+    return request(method, params);
+  });
+  await expect(c.send({ id: 'dispatch-failed', prompt: 'private prompt' })).rejects.toThrow(
+    'lost native ACK',
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.failure.category']).toBe('dispatch');
+  // Dispatch never reached the provider: no usage, so no absent line either.
+  expect(span.attributes['mitzo.usage.status']).toBeUndefined();
+  // The late observation stays log-only; the ended dispatch span is untouched.
+  span.setAttribute.mockClear();
+  callbacks.onNotification('thread/tokenUsage/updated', {
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+      last: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+    },
+  });
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('labels codex usage lines with the model the turn actually ran with', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'override-turn', prompt: 'private prompt', model: 'other-model' });
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // The usage line names the command's override, not the binding model.
+    expect(metas[0]).toMatchObject({ runtime: 'codex', model: 'other-model' });
+    expect(metas[0]).not.toMatchObject({ model: 'test-model' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-1', status: 'completed' },
+    });
+    // Without any provider update, the absent line keeps the same override,
+    // which persists to the next command without restating it.
+    await c.send({ id: 'override-absent', prompt: 'private prompt' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+    expect(metas.at(-1)).toMatchObject({ runtime: 'codex', model: 'other-model' });
+  } finally {
+    spy.mockRestore();
+  }
+  c.close();
+  expect(span.end).toHaveBeenCalledTimes(2);
+});
+
+it('records native child-thread usage as a late observation without touching the turn span', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'child-usage-turn', prompt: 'private prompt' });
+    span.setAttribute.mockClear();
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'child-thread',
+      turnId: 'child-turn',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // Child-thread usage is accounting evidence: late, marked, and never
+    // attributed to a command or merged into this turn's span counts.
+    expect(metas.at(-1)).toMatchObject({
+      runtime: 'codex',
+      late: true,
+      nativeChildThread: true,
+      turnId: 'child-turn',
+    });
+    expect(metas.at(-1)).not.toHaveProperty('commandId');
+    expect(span.setAttribute).not.toHaveBeenCalled();
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    // The child thread keeps its own dedupe key: this turn's responses are
+    // unaffected by the child's high-water mark.
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+        last: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+      },
+    });
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBe(5);
+  } finally {
+    spy.mockRestore();
+  }
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
 it('ends dispatch, acknowledgment and first-output spans and labels the selected route', async () => {
   const spans = new Map<
     string,
@@ -3103,7 +3495,9 @@ async function setup(
     onError,
     onTransportClosed,
     validateModel: (model: string) => {
-      if (!['test-model', 'other-model'].includes(model)) throw new Error('Model unavailable');
+      // gpt-5 is the image-capable fixture model; unknown ids resolve text-only.
+      if (!['test-model', 'other-model', 'gpt-5'].includes(model))
+        throw new Error('Model unavailable');
     },
     executeTool: execute,
     onToolResultDurable: nativeTool?.onToolResultDurable,
@@ -6585,7 +6979,8 @@ it('clears a stale thinking override when switching to a model without an effort
 it('sends attached images as native image input and retains them for recovery', async () => {
   const { c, requests } = await setup();
   const images = [{ data: 'aGVsbG8=', mediaType: 'image/png' }];
-  await c.send({ id: 'image', prompt: 'Describe this', images });
+  // An image-capable model: unknown fixture ids resolve text-only and drop images.
+  await c.send({ id: 'image', prompt: 'Describe this', images, model: 'gpt-5' });
   expect(c.queue()[0].images).toEqual(images);
   expect(requests.find((r) => r.method === 'turn/start')?.params.input).toEqual([
     { type: 'text', text: 'Describe this' },
@@ -9638,6 +10033,82 @@ it('records only fresh original settlement facts and invalidates them when recei
   expect(f.store.deploymentRecoveryPending()).toBe(true);
   expect(f.execute).toHaveBeenCalledOnce();
 });
+it('settles a host call refused before its claim as never executed, and only a failed one', async () => {
+  // Work CoS 765ab9e2 (7-8 Dec 2026): a host tool admission timeout closed the
+  // transport before the conversation claimed the call. Codex recorded it as a
+  // failed dynamic tool call with no codex_tools row, and every recovery refused.
+  const db = async () => {
+    const f = await setup();
+    await f.c.send({ id: 'refused-before-claim', prompt: 'Original task' });
+    const target = f.c.captureInterruptTarget()!;
+    const call = (callId: string, tool: string) =>
+      f.callbacks.onRequest(
+        'item/tool/call',
+        { threadId: target.threadId, turnId: target.turnId, callId, tool, arguments: {} },
+        new AbortController().signal,
+      );
+    await call('known-read', 'Read');
+    // A conversation-level refusal before the claim leaves no row either.
+    await expect(call('unavailable', 'NotARegisteredTool')).rejects.toMatchObject({
+      category: 'tool_unavailable',
+    });
+    const store = (f.store as unknown as { db: Database.Database }).db;
+    expect(store.prepare('SELECT call_id FROM codex_tools ORDER BY call_id').all()).toEqual([
+      { call_id: 'known-read' },
+    ]);
+    f.callbacks.onNotification('turn/completed', {
+      threadId: target.threadId,
+      turn: { id: target.turnId, status: 'interrupted' },
+    });
+    await vi.waitFor(() => expect(f.c.deploymentTurnSettled(target)).toBe(true));
+    return { f, target };
+  };
+  const observe = async (refusedSuccess: boolean) => {
+    const { f, target } = await db();
+    const request = f.rpc.request.getMockImplementation()!;
+    const item = (id: string, tool: string, success: boolean) => ({
+      type: 'dynamicToolCall',
+      id,
+      tool,
+      arguments: {},
+      status: success ? 'completed' : 'failed',
+      success,
+    });
+    f.rpc.request.mockImplementation(async (method, params) =>
+      method === 'thread/turns/list' || method === 'thread/items/list'
+        ? recoveryPage(method, params, {
+            id: target.turnId,
+            status: 'interrupted',
+            error: null,
+            itemsView: 'full',
+            items: [
+              item('known-read', 'Read', true),
+              item('unavailable', 'NotARegisteredTool', false),
+              // Refused by the lifecycle bridge before the conversation saw it.
+              item('admission-refused', 'Read', refusedSuccess),
+            ],
+          })
+        : request(method, params),
+    );
+    return { f, settled: f.c.observeDeploymentSettlement(target, () => {}) };
+  };
+  const refused = await observe(false);
+  expect(await refused.settled).toBe(true);
+  expect(refused.f.execute).toHaveBeenCalledOnce();
+  // An unclaimed call that Codex reports as successful contradicts the ledger.
+  const contradicted = await observe(true);
+  const error = await contradicted.settled.then(
+    () => undefined,
+    (cause: unknown) => cause,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe(
+    'Native terminal host effects lack matching settled receipts',
+  );
+  expect(runtimeFailureDiagnostics(error)).toMatchObject({
+    failedCheck: 'recovery.host_receipt.unclaimed_success',
+  });
+});
 it('refuses a retired target before pausing or cancelling the successor', async () => {
   const f = await setup();
   await f.c.send({ id: 'target-a', prompt: 'First' });
@@ -12333,7 +12804,8 @@ it.each(['admission', 'submission'] as const)(
 
 it('steers screenshot bytes only to the selected active turn with an immutable receipt', async () => {
   const f = await setup();
-  await f.c.send({ id: 'a', prompt: 'First' });
+  // An image-capable model: unknown fixture ids resolve text-only and drop images.
+  await f.c.send({ id: 'a', prompt: 'First', model: 'gpt-5' });
   const rpc = f.rpc.request.getMockImplementation()!;
   f.rpc.request.mockImplementation(async (method, params) =>
     method === 'turn/steer'
@@ -12532,4 +13004,57 @@ it('delivers server-prepared reply context through steering without changing the
     expectedTurnId: 'turn-1',
     input: [{ type: 'text', text: 'Quoted source: Original answer.\nNew reply: Correct this.' }],
   });
+});
+
+/** After a completed turn the queue pump re-verifies the binding when a runtime
+ * admission boundary is installed (native Mac execution in production). Hold
+ * that verification and fail it, optionally closing the runtime first. */
+async function failHeldPostTurnCheck(closeDuringCheck: boolean) {
+  const f = await setup();
+  await f.c.send({ id: 'completed-turn', prompt: 'Task' });
+  f.conversationOptions.beforeRuntimeAdmission = {
+    kind: 'prepared-repository-primary',
+    admit: vi.fn(async () => {}),
+  };
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.conversationOptions.verifyBinding = async () => {
+    held();
+    await released;
+    // What a retired owner lease reports once the runtime is closed.
+    throw Error('Owned local Codex chat unavailable');
+  };
+  f.callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  await holding;
+  if (closeDuringCheck) f.c.close();
+  release();
+  await vi.waitFor(() =>
+    expect(f.store.commands('app', f.getBinding())).toMatchObject([
+      { id: 'completed-turn', status: 'completed' },
+    ]),
+  );
+  // Let the rejected check reach the pump's handler.
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  return f;
+}
+
+it('does not report a post-turn queue check that its own close interrupts', async () => {
+  const f = await failHeldPostTurnCheck(true);
+  expect(f.onError).not.toHaveBeenCalled();
+});
+
+it('still reports a post-turn queue check failure when the runtime was not closed', async () => {
+  const f = await failHeldPostTurnCheck(false);
+  expect(f.onError).toHaveBeenCalledWith(
+    expect.objectContaining({ message: 'Owned local Codex chat unavailable' }),
+  );
 });

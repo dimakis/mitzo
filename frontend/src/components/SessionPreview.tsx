@@ -181,6 +181,7 @@ export function SessionPreview({
             onOpen={onOpen}
             onRename={onRename}
             onDelete={onDelete}
+            onSeat={onClose}
           />
         </div>
       </div>

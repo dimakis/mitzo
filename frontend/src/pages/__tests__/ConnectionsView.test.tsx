@@ -1136,3 +1136,30 @@ it('opens enrolled API controls from the account management link and requires re
   expect(getByLabelText(container, 'New API key')).toHaveProperty('type', 'password');
   expect(container.textContent).toContain('gpt-6-luna');
 });
+
+it('shows operator-managed services as unavailable, not absent, when their read fails', async () => {
+  const renderLegacy = async () => {
+    act(() =>
+      root.render(
+        <MemoryRouter>
+          <ConnectionsView mode="legacy" />
+        </MemoryRouter>,
+      ),
+    );
+    await flush();
+  };
+  vi.mocked(connections.getConnections).mockResolvedValue({
+    ...catalog,
+    legacy: [],
+    legacyUnavailable: true,
+  });
+  await renderLegacy();
+  const alert = container.querySelector('[role=alert]');
+  expect(alert?.textContent).toContain('Operator-managed services are unavailable right now.');
+  expect(container.textContent).not.toContain('No provider reported.');
+  vi.mocked(connections.getConnections).mockResolvedValue(catalog);
+  await act(async () => button('Retry').click());
+  await flush();
+  expect(container.querySelector('[role=alert]')).toBeNull();
+  expect(container.textContent).toContain('GitHub');
+});

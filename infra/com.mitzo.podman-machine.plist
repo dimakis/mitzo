@@ -8,8 +8,9 @@
     <array>
         <string>/bin/bash</string>
         <string>-c</string>
-        <string>PODMAN=$(command -v podman || echo /opt/homebrew/bin/podman); "$PODMAN" machine init 2>/dev/null; exec "$PODMAN" machine start</string>
+        <string>PODMAN=$(command -v podman || echo /opt/homebrew/bin/podman); case "$("$PODMAN" machine inspect --format '{{.State}}' 2>/dev/null)" in [Rr]unning) exit 0;; esac; "$PODMAN" machine init 2>/dev/null; exec "$PODMAN" machine start</string>
     </array>
+    <!-- Every deploy reloads this job; a VM that is already running is success, not exit 125. -->
     <key>RunAtLoad</key>
     <true/>
     <!-- podman machine start exits after spawning the VM; preserve its processes. -->

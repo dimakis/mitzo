@@ -323,3 +323,43 @@
 .connections-focused-page .connections-capabilities .workspace-muted {
   font-size: 13px;
 }
+/* GitHub repository scope: readable list, phone-sized input and actions. */
+.connections-focused-page .connections-repositories {
+  margin: var(--space-5) 0;
+  min-width: 0;
+}
+.connections-focused-page .connections-repositories h3 {
+  font-size: var(--text-section-title);
+  font-weight: 500;
+  margin: 0 0 var(--space-2);
+}
+.connections-focused-page .connections-repository-list {
+  list-style: none;
+  margin: var(--space-3) 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.connections-focused-page .connections-repository-list li {
+  padding: var(--space-1h) 0;
+  overflow-wrap: anywhere;
+}
+.connections-focused-page .connections-repositories input {
+  min-height: var(--control-height);
+  min-width: 0;
+  width: 100%;
+  font-size: var(--text-base);
+}
+.connections-focused-page .connections-repositories button {
+  min-height: var(--control-height);
+}
+.connections-focused-page .connections-repository-confirmation {
+  border: 1px solid var(--workspace-line);
+  border-radius: var(--radius-panel);
+  padding: var(--space-4);
+  margin: var(--space-3) 0;
+  overflow-wrap: anywhere;
+}
+.connections-focused-page .connections-repository-confirmation .connections-actions {
+  flex-wrap: wrap;
+}

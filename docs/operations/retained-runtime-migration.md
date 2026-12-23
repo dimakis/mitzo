@@ -2,7 +2,7 @@
 
 An accepted dynamic knowledge runtime can replace a supported retained runtime at startup/resume or the next completed-turn admission boundary. No active command is claimed until migration succeeds. The shared lifecycle reservation serializes the source/candidate transition with ordinary stop/checkpoint/reconnect operations. A transport owned by that conversation is closed; a fresh checkpoint process scan proves actual source quiescence. The migration never kills unknown writers.
 
-The conversation database is authoritative for ordinary ownership, account/provider/model/profile binding, the existing provider thread and its generation. If an old ordinary conversation lacks an artifact mapping, the transaction can bootstrap one only after the trusted adapter observes its owned physical sandbox, actual immutable Podman image and actual gateway policy. Labels alone cannot authorize migration. The reviewed supported source image is `sha256:b89016abe4c17850ee31e2c4613697f6a4871356953952b0edcdb4fdfb8db624`; unknown images, policies, ambiguous provider activity and unsupported provider/Git layouts remain blocked with a safe user-facing reason.
+The conversation database is authoritative for ordinary ownership, account/provider/model/profile binding, the existing provider thread and its generation. If an old ordinary conversation lacks an artifact mapping, the transaction can bootstrap one only after the trusted adapter observes its owned physical sandbox, actual immutable Podman image and actual gateway policy. Labels alone cannot authorize migration. The reviewed supported source images are listed in `reviewedRetainedMigrationSourceImages` (`server/openshell-runtime-migration-adapter.ts`): the Codex 0.160.0 unified base `sha256:b89016abe4c17850ee31e2c4613697f6a4871356953952b0edcdb4fdfb8db624` and the 30 October 2026 knowledge runtime `sha256:333934e31cff714365b917973c33a9ce97503f4ebf5dae96f5f46cd9f8ea3af7`, admitted before the Codex 0.171.0 image rebuild; unknown images, policies, ambiguous provider activity and unsupported provider/Git layouts remain blocked with a safe user-facing reason.
 
 The SQLite migration relation preserves the immutable original checkpoint identity, old physical source, target image/policy and a random candidate name committed before external creation. Each update uses a generation compare-and-swap. Candidate routing must retain the same workspace, gateway, workdir and full account route, with a distinct physical ID. The target must have the exact accepted immutable image and protected runtime attestation. The existing strict checkpoint restore verifies the original identity; it is never rewritten to pretend the source archive belongs to the target.
 
@@ -97,6 +97,16 @@ stack manifest SHA at both initial comparison and final admission fence. The fin
 fence repeats selected account/grant validation and checks physical workspace and
 sandbox-owned policy source, so metadata or OAuth grant changes cannot retain a
 stale successful observation.
+
+A later image rebuild can retarget a conversation whose sandbox already migrated.
+Only a committed migration chains: its committed candidate, which must still be the
+authoritative mapping with the same routing, becomes the new source. The committed
+record moves into the new record's immutable `previous` history with its source,
+candidate and checkpoint evidence, so every sandbox in the chain stays protected as
+conversation-owned. The new generation then follows the same capture, candidate,
+attestation, restore, native validation and atomic switch as a first migration, and
+its source image must still be a reviewed source. A migration that has not committed
+keeps its original target and blocks with `Retained migration target changed`.
 
 Unknown profiles and unsupported materialization contracts remain visibly blocked.
 

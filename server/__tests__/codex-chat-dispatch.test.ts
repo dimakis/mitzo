@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,6 +65,12 @@ vi.mock('../codex-app-server-client.js', async (original) => ({
   codexEnvironment: () => ({ PATH: '/bin' }),
 }));
 const fixturePrivateRoots: string[] = [];
+// Warm the chat module graph once so the first test is not charged for the
+// cold transform; resetModules keeps each test's own fresh module instance.
+beforeAll(async () => {
+  await import('../chat.js');
+  vi.resetModules();
+}, 30_000);
 beforeEach(async () => {
   const root = await mkdtemp(join(tmpdir(), 'mitzo-dispatch-private-'));
   fixturePrivateRoots.push(root);
@@ -103,7 +109,12 @@ it('routes a bound Codex account to its controller with context and canonical du
         credentialRef: '/login',
         email: 'test@example.com',
         planType: 'test',
-        models: [{ id: 'luna', label: 'Luna' }],
+        models: [
+          // The fixture model id is not in the reviewed allowlist, so the
+          // test declares the image capability a real catalog entry would
+          // publish; the modality gate then admits the attachment below.
+          { id: 'luna', label: 'Luna', inputModalities: ['text', 'image'] },
+        ],
       },
     ],
     { codexEnabled: true },
@@ -597,7 +608,11 @@ it('routes API image attachments through OpenShell without resolving host creden
       provider: 'openai',
       credentialRef: { provider: 'keychain', service: 'mitzo', account: 'work' },
       sandboxProvider: 'openai-work',
-      models: [{ id: 'test', label: 'Test' }],
+      models: [
+        // Placeholder id outside the reviewed allowlist: declare the image
+        // capability the way an operator publishes it for a real model.
+        { id: 'test', label: 'Test', inputModalities: ['text', 'image'] },
+      ],
     },
   ]);
   vi.mocked(openCodexChat).mockImplementation(async (options) => {

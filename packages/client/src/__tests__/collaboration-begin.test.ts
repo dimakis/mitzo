@@ -1,3 +1,4 @@
+import { ResponseValidationError } from '../response-validation.js';
 import { expect, it, vi } from 'vitest';
 import { ZodError } from 'zod';
 import { CollaborationApiClient } from '../collaboration-api.js';
@@ -40,6 +41,6 @@ it.each([
 ])('refuses a malformed or foreign receipt', async (body) => {
   const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
   await expect(new CollaborationApiClient(fetch).begin(group, input)).rejects.toBeInstanceOf(
-    ZodError,
+    ResponseValidationError,
   );
 });

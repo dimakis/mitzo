@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, onTestFinished } from 'vitest';
 import type { ManagedSession } from '@mitzo/harness';
 
 // This unit fixture needs no host MCP configuration or executable integrations.
@@ -27,6 +27,12 @@ vi.mock('../repo-config.js', async (importOriginal) => {
 });
 
 describe('chat module exports', () => {
+  // The first import transforms the whole chat module graph; keep that one-off
+  // cost out of the first test's duration budget.
+  beforeAll(async () => {
+    await import('../chat.js');
+  }, 30_000);
+
   it('exports expected functions', async () => {
     const chat = await import('../chat.js');
     expect(typeof chat.startChat).toBe('function');
@@ -43,6 +49,25 @@ describe('chat module exports', () => {
   it('isActive returns false for unknown client', async () => {
     const { isActive } = await import('../chat.js');
     expect(isActive('nonexistent-client')).toBe(false);
+  });
+
+  it('marks a user interrupt, and clears the mark when the interrupt fails', async () => {
+    const { interruptByUser } = await import('../chat.js');
+    const session = {} as ManagedSession;
+    await interruptByUser(session, { interrupt: async () => {} });
+    expect(session.userInterruptRequested).toBe(true);
+
+    const failure = new Error('interrupt failed');
+    session.userInterruptRequested = undefined;
+    await expect(
+      interruptByUser(session, {
+        interrupt: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    // The turn may still end in a genuine failure, which must be shown.
+    expect(session.userInterruptRequested).toBe(false);
   });
 
   it('stopChat is safe to call for unknown client', async () => {
@@ -287,6 +312,7 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
       isolation: true,
       resolvedVenvPaths: [],
       toolTierOverrides: {},
+      runtimeSymlinks: [],
     });
 
     realNow = Date.now;
@@ -300,26 +326,22 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
 
   it('creates only primary worktree (no secondary repos)', async () => {
     const { createSessionWorktrees } = await import('../chat.js');
-    // createSessionWorktrees checks isIsolationEnabled() and BASE_REPO internally.
-    // When isolation is disabled or BASE_REPO is empty, it returns early without
-    // calling createWorktree — which is correct behavior. This test verifies
-    // that when it DOES create worktrees, only the primary is created.
-    //
-    // We call with isolation: true and pass a real-looking baseCwd. The function
-    // checks `!BASE_REPO` (from env), so if REPO_PATH isn't set the early return
-    // fires and createWorktree is never called — that's the "disabled" path.
+    // Vitest always sets REPO_PATH (BASE_REPO) to a per-run directory and the
+    // repo config enables isolation, so the primary worktree is created. Give
+    // it a real (fake) directory for its session marker; secondaries are lazy.
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const primary = mkdtempSync(join(tmpdir(), 'chat-primary-worktree-'));
+    onTestFinished(() => rmSync(primary, { recursive: true, force: true }));
+    createWorktreeMock.mockResolvedValue(primary);
     const mockTransport = { send: vi.fn(), isOpen: () => true };
     const result = await createSessionWorktrees(mockTransport as never, '/repo', 'test-id', {});
 
-    if (createWorktreeMock.mock.calls.length === 0) {
-      // Isolation disabled (no REPO_PATH) — verify we got the passthrough result
-      expect(result.repoWorktrees.size).toBe(0);
-      expect(result.cwd).toBe('/repo');
-    } else {
-      // Isolation enabled — verify ONLY primary worktree was created, not secondaries
-      expect(createWorktreeMock).toHaveBeenCalledTimes(1);
-      expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
-    }
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
+    expect([...result.repoWorktrees.keys()]).toEqual(['primary']);
+    expect(result.cwd).toBe(primary);
   });
 });
 
@@ -427,14 +449,95 @@ describe('resume resolves SDK session ID', () => {
     const queryIdx = chatSource.indexOf('createSdkTurnQuery({');
     expect(resolveIdx).toBeGreaterThan(-1);
     expect(queryIdx).toBeGreaterThan(resolveIdx);
+    // A fresh start for a missing agent conversation keeps the same SDK identity.
     expect(chatSource.slice(queryIdx)).toContain(
-      'sdkSessionId: resolvedResume ?? newSdkSessionId!',
+      'sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
     );
   });
 
   it('warns when REPO_PATH is unset during resume', () => {
     expect(chatSource).toContain(
       'REPO_PATH unset — resume will use raw worktree ID, SDK may reject it',
+    );
+  });
+});
+
+// Structural tests: image-block recovery from a saved SDK transcript requires
+// the full Agent SDK query() pipeline, so we assert the wiring against the
+// source. The repair itself is covered by model-input-history.test.ts and the
+// per-turn hook invocation by the query-factory suites.
+describe('resumed history image repair wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('repairs the cold-resume path before the first query reads the transcript', () => {
+    const gate = 'if (resolvedResume && !modelImageSupport(options.model))';
+    const gateIdx = chatSource.indexOf(gate);
+    expect(gateIdx).toBeGreaterThan(-1);
+    const repairIdx = chatSource.indexOf('await repairSdkSessionHistory({', gateIdx);
+    expect(repairIdx).toBeGreaterThan(gateIdx);
+    expect(chatSource.slice(repairIdx, repairIdx + 300)).toContain('sdkSessionId: resolvedResume');
+  });
+
+  it('repairs every later turn of the legacy turn-query path with the session SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: createSdkHistoryImageRepair({');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'sdkSessionId: () => resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
+    );
+    // The repair is not gated on a cold resume: a fresh session's own history
+    // is repaired too.
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'modelImageSupport: () => modelImageSupport(options.model)',
+    );
+  });
+
+  it('repairs every later turn of the owned-runtime path with its own SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: (selection) =>');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
+      'options.ordinarySdkAuthority!.sdkSessionId()',
+    );
+    // The owned runtime repairs the turn's own selection, falling back to the
+    // session model when the selection carries none.
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
+      'modelImageSupport: (model) => modelImageSupport(model ?? options.model)',
+    );
+  });
+});
+
+describe('model input Read denial wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('denies image-extension Reads for a text-only model with a notebook-specific hint', () => {
+    const gateIdx = chatSource.indexOf('MODEL_READ_IMAGE_EXTENSIONS.has(extension)');
+    expect(gateIdx).toBeGreaterThan(-1);
+    const block = chatSource.slice(gateIdx, gateIdx + 700);
+    // The reviewed message function (behaviorally tested in
+    // model-input-modality.test.ts) carries the notebook hint.
+    expect(block).toContain('modelImageReadDeniedMessage({');
+    expect(block).toContain('filePath: input.file_path');
+    expect(block).toContain("code: 'model_input_image_read_denied'");
+  });
+
+  it('guards against the account default model when no model was selected', () => {
+    const wrapperIdx = chatSource.indexOf('const modelImageSupport = (model?: string): boolean =>');
+    expect(wrapperIdx).toBeGreaterThan(-1);
+    // Every repair and Read-denial gate goes through this wrapper, so a send
+    // without an explicit model still resolves the bound default's modality.
+    expect(chatSource.slice(wrapperIdx, wrapperIdx + 300)).toContain(
+      'model ?? accountBinding?.model',
     );
   });
 });
@@ -715,7 +818,7 @@ describe('closeout prompts echo to frontend', () => {
     expect(fallback).toContain('inputObserved');
     expect(fallback).toContain('markFallbackCloseoutInputObserved');
     expect(queryOptions).toContain('onUserInput: (cId, inputUuid)');
-    expect(queryOptions).toContain('onResult: async (cId, result, inputUuid)');
+    expect(queryOptions).toContain('onResult: async (cId, result, inputUuid, evidence)');
     expect(queryOptions).toContain("result.is_error === true ? 'failed' : 'completed',");
     expect(fallback).toContain('inputUuid !== tracked.inputUuid');
     const onTurnEnd = queryOptions.slice(

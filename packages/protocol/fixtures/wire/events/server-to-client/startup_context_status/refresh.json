@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "startup_context_status",
+  "source": "synthetic",
+  "description": "A running chat's latest command started with reduced context, or recovered.",
+  "message": {
+    "event": "startup_context_status",
+    "data": {
+      "action": "refresh"
+    }
+  }
+}

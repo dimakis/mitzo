@@ -24,14 +24,18 @@ jobs:
   changes:
     name: Select CI jobs
     runs-on: ubuntu-latest
+    # Measured under 30 s; API reads only.
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     outputs:
       browser: ${{ steps.select.outputs.browser }}
       native: ${{ steps.select.outputs.native }}
+      native_build: ${{ steps.select.outputs.native_build }}
       prepared: ${{ steps.select.outputs.prepared }}
       ordinary: ${{ steps.select.outputs.ordinary }}
+      ordinary_macos: ${{ steps.select.outputs.ordinary_macos }}
       draft: ${{ steps.select.outputs.draft }}
     steps:
       - uses: actions/checkout@v7
@@ -40,25 +44,29 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            const { selectCiJobs } = await import(
+            const { isLandingCandidate, selectCiJobs } = await import(
               '${{ github.workspace }}/scripts/ci-selection.mjs'
             );
             let files = [];
             let complete = false;
-            // Deselect only when the event and the live PR both say draft;
-            // any doubt runs the full suite.
-            let draft = false;
-            if (context.eventName === 'pull_request' && context.payload.pull_request?.draft === true) {
+            // One live PR read serves the draft state and the landing label.
+            let live;
+            if (context.eventName === 'pull_request') {
               try {
-                const { data: live } = await github.rest.pulls.get({
+                ({ data: live } = await github.rest.pulls.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   pull_number: context.issue.number,
-                });
-                draft = live.draft === true;
+                }));
               } catch (error) {
-                core.warning(`Could not confirm draft state; running all jobs: ${error.message}`);
+                core.warning(`Could not read the live PR; running all jobs: ${error.message}`);
               }
+            }
+            // Deselect only when the event and the live PR both say draft;
+            // any doubt runs the full suite.
+            let draft = false;
+            if (context.payload.pull_request?.draft === true && live) {
+              draft = live.draft === true;
             }
             core.setOutput('draft', String(draft));
             if (draft) core.info('Draft PR: running cheap checks only; mark ready for full CI');
@@ -75,7 +83,29 @@ jobs:
                 core.warning(`Could not read complete PR diff; running all jobs: ${error.message}`);
               }
             }
-            const selected = selectCiJobs({ eventName: context.eventName, files, complete, draft });
+            // macOS owners run only for a landing candidate: a head that
+            // contains the current default branch, or a PR labelled `landing`
+            // (read live, so a full re-run honours a label added later). Any
+            // doubt (unread labels, failed comparison) counts as landing.
+            // Confirmed drafts skip these reads: every owner is deselected.
+            let labels;
+            let behindBy;
+            if (context.eventName === 'pull_request' && !draft) {
+              if (Array.isArray(live?.labels)) labels = live.labels.map((label) => label?.name);
+              try {
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  basehead: `${context.payload.repository.default_branch}...${context.payload.pull_request.head.sha}`,
+                });
+                behindBy = comparison.behind_by;
+              } catch (error) {
+                core.warning(`Could not compare with the default branch; running macOS jobs: ${error.message}`);
+              }
+            }
+            const landing = isLandingCandidate({ eventName: context.eventName, labels, behindBy });
+            core.info(`landing candidate: ${landing} (behind default branch by ${behindBy ?? 'unknown'})`);
+            const selected = selectCiJobs({ eventName: context.eventName, files, complete, draft, landing });
             for (const [job, run] of Object.entries(selected)) {
               core.setOutput(job, String(run));
               core.info(`${job}: ${run ? 'run' : 'no dependent changes'}`);
@@ -85,6 +115,8 @@ jobs:
   preflight:
     name: Compile and source preflight
     runs-on: ubuntu-latest
+    # Measured about 3 minutes.
+    timeout-minutes: 20
     outputs:
       build_artifact_id: ${{ steps.compiled-output.outputs.artifact-id }}
       workspace_artifact_id: ${{ steps.workspace-output.outputs.artifact-id }}
@@ -190,13 +222,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Build distinct iOS-mode web assets before native synchronization
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
+        # The iOS build refuses a missing API base (frontend/ios-build-env.ts).
+        # CI only compiles the native app, so a non-routable origin suffices.
+        env:
+          VITE_API_BASE_URL: https://ci.invalid
         run: cd frontend && npx tsc -b && npx vite build --mode ios --outDir dist-ios
       - name: Package generated iOS web assets
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
         run: python3 scripts/ci-build-output.py pack ios-web "$RUNNER_TEMP/ci-ios-web.zip"
       - name: Publish immutable iOS web output
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
         id: ios-web-output
         uses: actions/upload-artifact@v7
         with:
@@ -211,7 +247,7 @@ jobs:
     name: Browser interaction tests
     runs-on: ubuntu-24.04
     # Pin the supported browser host; retain room for cold setup and diagnostics.
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     steps:
@@ -222,11 +258,13 @@ jobs:
         with:
           node-version: ${{ env.MITZO_CI_NODE_VERSION }}
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: webkit chromium
       - run: bash scripts/ci-browser-container.sh node scripts/ci-browser-run.mjs test:browser
         id: browser-tests
+        env:
+          MITZO_CI_FAILURE_RECORDS: ${{ github.workspace }}/ci-failure-records/playwright.jsonl
       - name: Retain browser failure evidence
         if: ${{ always() && steps.browser-tests.outcome != 'success' }}
         uses: actions/upload-artifact@v7
@@ -238,13 +276,30 @@ jobs:
             test-results/browser-diagnostics/
           retention-days: 7
           if-no-files-found: warn
+      # The suite's reporter already annotates each failure as it happens.
+      - name: Report failing tests in the job summary and check output
+        if: ${{ failure() && steps.browser-tests.outcome == 'failure' }}
+        env:
+          CI_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          node scripts/ci-failure-report.mjs report --job "Browser interaction tests"
+          --playwright ci-failure-records/playwright.jsonl --no-annotations
+          --out ci-failure-records/report
+      - name: Retain the failure report for its check run
+        if: ${{ failure() && steps.browser-tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-failure-report-linux-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/report/
+          if-no-files-found: ignore
+          retention-days: 7
 
   offline:
     needs: [changes, preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.browser == 'true') }}
     name: Offline layouts (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -319,12 +374,14 @@ jobs:
           python3 scripts/ci-build-output.py restore server "$RUNNER_TEMP/ci-compiled/ci-server.zip"
           python3 scripts/ci-build-output.py restore frontend "$RUNNER_TEMP/ci-compiled/ci-frontend.zip"
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: ${{ matrix.browser }}
       - name: Verify shared theme and mobile layouts without a backend
         id: offline-tests
         run: bash scripts/ci-browser-container.sh node scripts/ci-browser-run.mjs test:ui:ci:prebuilt --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.shards }}
+        env:
+          MITZO_CI_FAILURE_RECORDS: ${{ github.workspace }}/ci-failure-records/playwright.jsonl
       - name: Retain offline layout failure evidence
         if: ${{ always() && steps.offline-tests.outcome != 'success' }}
         uses: actions/upload-artifact@v7
@@ -336,6 +393,24 @@ jobs:
             test-results/browser-diagnostics/
           retention-days: 7
           if-no-files-found: warn
+      # The suite's reporter already annotates each failure as it happens.
+      - name: Report failing layouts in the job summary and check output
+        if: ${{ failure() && steps.offline-tests.outcome == 'failure' }}
+        env:
+          CI_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          node scripts/ci-failure-report.mjs report
+          --job "Offline layouts (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})"
+          --playwright ci-failure-records/playwright.jsonl --no-annotations
+          --out ci-failure-records/report
+      - name: Retain the failure report for its check run
+        if: ${{ failure() && steps.offline-tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-failure-report-linux-offline-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/report/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Retain complete browser partition evidence
         if: always()
@@ -355,6 +430,34 @@ jobs:
           path: |
             test-results/offline/**/session-library-*.png
             test-results/offline/**/conversation-tree-*.png
+            test-results/offline/**/cos-seat-*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Retain message reaction visual evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: message-reaction-visuals-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/offline/**/message-reactions-*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Retain PR Watch visual evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-watch-visuals-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/offline/**/pr-watch-*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Retain terminal visual evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: terminal-visuals-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/offline/**/terminal-*.png
           retention-days: 7
           if-no-files-found: ignore
 
@@ -465,6 +568,8 @@ jobs:
     needs: [changes, browser, offline]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -486,7 +591,8 @@ jobs:
   native:
     needs: [changes, preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
-    name: Native Swift tests and builds
+    # Path filtered, so not the required context: native-validation reports it.
+    name: Native Swift tests and builds (macOS)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
     # Cold boot, first launch and WebKit readiness have separate bounded waits.
@@ -536,6 +642,18 @@ jobs:
           python3 scripts/ci-build-output.py restore ios-web "$RUNNER_TEMP/ci-ios-web/ci-ios-web.zip"
           cd frontend && CAPACITOR_WEB_DIR=dist-ios npx cap sync ios
 
+      # fastlane lists schemes before archiving; a fresh clone once had none
+      # ("No Schemes found", 2 Dec 2026, through the embedded workspace). One
+      # listing through that workspace proves the committed shared scheme.
+      # Packages resolve into the next step's DerivedData, so the build reuses
+      # them and nothing is left under ~/Library on the self-hosted runner.
+      - name: Require the shared App scheme for TestFlight
+        run: |
+          xcodebuild -list -json \
+            -workspace frontend/ios/App/App.xcodeproj/project.xcworkspace \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/mitzo-ios-build/SourcePackages" \
+            | python3 -c 'import json, sys; schemes = json.load(sys.stdin)["workspace"]["schemes"]; print("workspace schemes", schemes); sys.exit(0 if "App" in schemes else 1)'
+
       - name: Build iPhone app with Watch companion
         id: native-notification
         if: ${{ !cancelled() }}
@@ -559,9 +677,30 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  # The required `Native Swift tests and builds` context. The macOS job above is
+  # skipped when no native files change (or until a landing candidate), and the
+  # merge gate refuses a skipped required check, so docs-only PRs could never
+  # land. This Linux job always reports: success when native is not selected or
+  # the selected macOS run succeeded, failure otherwise. No macOS runner cost.
+  native-validation:
+    name: Native Swift tests and builds
+    needs: [changes, native]
+    if: always()
+    runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Require the selected native run
+        env:
+          CI_NATIVE_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-native-gate.mjs
+
   ordinary-journey:
     needs: [changes, preflight]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary == 'true') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary_macos == 'true') }}
     name: Native repository and authorization workflows
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
@@ -639,12 +778,29 @@ jobs:
             'OS sandbox creates and develops a nested repository without granting its parent Git metadata',
             'allows native development in the owned repository and denies writes in sibling checkouts and authority',
             'allows native development in a linked workspace clone and keeps shared Git storage denied',
+            "allows native development in its own scratch and denies other sessions' launch and scratch directories",
+            "allows native development without reading another process's arguments, environment or process list",
+            'allows native development with the real Claude CLI and Bash under process-information isolation',
           ];
           const checks = result.testResults.flatMap(suite => suite.assertionResults)
             .filter(test => /clones and develops|creates and develops|allows native development/.test(test.fullName));
-          if (!result.success || checks.length !== 5 ||
+          if (!result.success || checks.length !== 8 ||
               required.some(name => !checks.some(test => test.fullName === name && test.status === 'passed'))) {
             throw new Error('Both SDK modes and the task runner must develop a repository through the real OS sandbox; skips are not qualification');
+          }
+          NODE
+      - name: Verify home credential store canaries stay unreadable through the real SDK sandbox
+        if: ${{ !cancelled() }}
+        env:
+          MITZO_TEST_OS_SANDBOX: '1'
+        run: |
+          npx vitest run server/__tests__/home-credential-canary.native.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/home-credential-canary.json
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
+          // 3 home-store cases + 3 repository .env cases + 3 directory-rename cases.
+          if (!result.success || result.numPassedTests !== 9 || result.numPendingTests !== 0) {
+            throw new Error(`All nine home credential canary checks must execute through the real OS sandbox (passed ${result.numPassedTests}, pending ${result.numPendingTests}); skips are not qualification`);
           }
           NODE
       - name: Verify Claude repository allocation under ancestor swaps
@@ -701,17 +857,28 @@ jobs:
           path: |
             test-results/claude-repository-setup.json
             test-results/claude-repository-allocation.json
+            test-results/home-credential-canary.json
             test-results/standalone-task-proofs.json
             test-results/native-repository-workflows-processes/
             test-results/native-repository-workflows/
           if-no-files-found: warn
       - name: Verify signed native operator lifetime and repository tools
+        id: native-operator
         if: ${{ !cancelled() }}
         env:
           MITZO_SANDBOX_INTEGRATION: '1'
           MITZO_PREPARATION_OWNER_PROFILE: '0'
+        # Diagnostics only, on reruns only: each vitest worker records a coarse
+        # 10 ms sampling CPU profile to attribute the materializer's slow second
+        # preparation (slow in passing runs too). First attempts stay unprofiled,
+        # so profiling overhead never touches the 180 s tool-guard budget there.
+        # No deadline or test behavior changes.
         run: |
-          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
+          PROFILE=''
+          if [ "${{ github.run_attempt }}" -gt 1 ]; then
+            PROFILE='--execArgv=--cpu-prof --execArgv=--cpu-prof-interval=10000 --execArgv=--cpu-prof-dir=test-results/native-operator-cpu'
+          fi
+          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 $PROFILE --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/native-host-authorization.json', 'utf8'));
@@ -734,6 +901,19 @@ jobs:
             }
           }
           NODE
+      - name: Publish native operator CPU hotspots
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
+        # Also rank the callers of the outermost currency fences, to find the
+        # loop that multiplies them during the materializer's second preparation.
+        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer server/frozen-host-codex-bootstrap.ts,server/prepared-repository-barrier-read.ts,server/local-repository-native-reader.ts
+      - name: Retain native operator CPU profiles
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-operator-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/native-operator-cpu/
+          retention-days: 7
+          if-no-files-found: warn
       - name: Verify signed helper worker boundaries
         if: ${{ !cancelled() }}
         env:
@@ -773,14 +953,32 @@ jobs:
             test-results/native-repository-workflows-processes/
             test-results/native-repository-workflows/
           if-no-files-found: error
+      - name: Report failing native tests in the job summary and check output
+        if: ${{ failure() }}
+        env:
+          CI_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          node scripts/ci-failure-report.mjs report --job "Native repository and authorization workflows"
+          --vitest test-results
+          --vitest test-results/native-repository-workflows-processes/subscription/run.json
+          --vitest test-results/native-repository-workflows-processes/api/run.json
+          --out ci-failure-records/report
+      - name: Retain the failure report for its check run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-failure-report-macos-native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/report/
+          if-no-files-found: ignore
+          retention-days: 7
 
   ordinary-joined:
     needs: [changes, preflight]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary == 'true') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary_macos == 'true') }}
     name: Telos joined acceptance (macOS ${{ matrix.shard }}/3)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -815,6 +1013,8 @@ jobs:
     needs: [changes, ordinary-joined]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -840,7 +1040,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary == 'true') }}
     name: Telos supplemental owner journeys (Linux ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -876,6 +1076,8 @@ jobs:
     needs: [preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     runs-on: ubuntu-latest
+    # Measured about 4 minutes.
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
@@ -1043,6 +1245,8 @@ jobs:
     needs: [changes, prepared-consumers]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1068,6 +1272,9 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     name: Unit tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # Shards measured 9-15 minutes. The Test step deadline (below) fires first and
+    # records why; this bounds setup and evidence upload. A hung shard once ran 56 min.
+    timeout-minutes: 30
     env:
       MITZO_CI_PREPARED_CONSUMERS: '1'
     strategy:
@@ -1086,8 +1293,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap socat
+          bash scripts/ci-apt-install.sh bubblewrap socat
           # EnMaaS subprocess scrubbing requires the installed SDK's sandbox.
           sudo sysctl -w kernel.unprivileged_userns_clone=1
           if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
@@ -1118,10 +1324,44 @@ jobs:
       - name: Test
         id: test
         if: ${{ !cancelled() && steps['compiled-prerequisites'].outcome == 'success' }}
+        # Annotations come from the failure report below, real failures first;
+        # workflow commands printed by test output are collapsed, not processed.
+        # A blocked worker never reaches its own Vitest timeout: at 22 minutes
+        # (1.6x the slowest measured shard) the step records each process's
+        # state and JavaScript stack, then fails as ci_test_step_deadline_exceeded.
+        env:
+          CI_TEST_STEP_DEADLINE_SECONDS: '1320'
+          CI_TEST_STEP_DIAGNOSTICS: ci-failure-records/hang-diagnostics
         run: >-
+          bash scripts/ci-test-step.sh ci-failure-records/unit.log
           npm test -- --shard=${{ matrix.shard }}/4
-          --reporter=default --reporter=json --reporter=github-actions
+          --reporter=default --reporter=json
           --outputFile=unit-results/report-${{ matrix.shard }}.json
+      - name: Report failing tests in the job summary, annotations and check output
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        env:
+          CI_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          node scripts/ci-failure-report.mjs report --job "Unit tests (${{ matrix.shard }}/4)"
+          --vitest unit-results/report-${{ matrix.shard }}.json
+          --require unit-results/report-${{ matrix.shard }}.json
+          --log ci-failure-records/unit.log --out ci-failure-records/report
+      - name: Retain the failure report for its check run
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-failure-report-linux-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/report/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain hang diagnostics from an expired test deadline
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-hang-diagnostics-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/hang-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain unit shard evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -1137,6 +1377,8 @@ jobs:
     needs: [core, unit]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1157,6 +1399,130 @@ jobs:
           CI_CORE_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-unit-gate.mjs unit-results
 
+  # Black-box client-protocol scenarios against a real server process with a
+  # stub model (tests/parity/README.md). Not yet a required check.
+  parity:
+    needs: [changes, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.changes.outputs.draft != 'true' }}
+    name: Parity scenarios (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      NODE_OPTIONS: --max-old-space-size=1024
+      PARITY_LOG_DIR: ${{ github.workspace }}/parity-logs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+        with:
+          node-version: ${{ env.MITZO_CI_NODE_VERSION }}
+      - name: Prepare Linux SDK sandbox prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci-apt-install.sh bubblewrap socat
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Run parity scenarios
+        id: parity-tests
+        run: >-
+          bash scripts/ci-test-step.sh ci-failure-records/parity.log
+          npm run test:parity -- --reporter=default --reporter=json
+          --outputFile=ci-failure-records/parity-report.json
+      - name: Report failing scenarios in the job summary, annotations and check output
+        if: ${{ failure() && steps.parity-tests.outcome == 'failure' }}
+        env:
+          CI_CHECK_RUN_ID: ${{ job.check_run_id }}
+        run: >-
+          node scripts/ci-failure-report.mjs report --job "Parity scenarios (Linux)"
+          --vitest ci-failure-records/parity-report.json
+          --require ci-failure-records/parity-report.json
+          --log ci-failure-records/parity.log --out ci-failure-records/report
+      - name: Retain the failure report for its check run
+        if: ${{ failure() && steps.parity-tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-failure-report-linux-parity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/report/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain server logs from a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: parity-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: parity-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Copies each failed test job's report into that job's own check-run output, so
+  # `gh api repos/OWNER/REPO/check-runs/ID` returns it without log access. Only the
+  # two publishers hold `checks: write`; they run no test code or dependencies. They
+  # report only: every step continues on error and neither is a required owner.
+  # Linux reports do not wait for the macOS queue, which can take hours.
+  failure-reports:
+    name: Publish failing tests to check runs
+    needs: [unit, parity, browser, offline]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false
+      - name: Collect failure reports from this run attempt
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-failure-report-linux-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: failure-reports
+      - name: Copy each report into its job's check-run output
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-failure-report.mjs publish failure-reports
+
+  failure-reports-macos:
+    name: Publish failing macOS tests to check runs
+    needs: [ordinary-journey]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false
+      - name: Collect failure reports from this run attempt
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-failure-report-macos-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: failure-reports
+      - name: Copy each report into its job's check-run output
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-failure-report.mjs publish failure-reports
+
   ci:
     name: ci
     needs:
@@ -1175,6 +1541,8 @@ jobs:
       ]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

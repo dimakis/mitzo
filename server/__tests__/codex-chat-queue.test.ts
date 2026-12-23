@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ManagedSession } from '@mitzo/harness';
@@ -21,6 +21,23 @@ vi.mock('../account-session-name.js', () => ({ accountSessionName: vi.fn(async (
 vi.mock('../mcp-config.js', () => ({ loadMcpServers: () => ({}) }));
 const root = mkdtempSync(join(tmpdir(), 'codex-queue-retry-'));
 vi.stubEnv('REPO_PATH', root);
+// The send path refuses image attachments a model cannot read, reading the
+// account catalog. Register the synthetic work-api account with a declared
+// image-capable model so the API attachment validation below is what runs;
+// the bare 'gpt' id is not in the reviewed allowlist.
+writeFileSync(
+  join(root, 'accounts.json'),
+  JSON.stringify([
+    {
+      id: 'work-api',
+      label: 'Work API',
+      provider: 'openai',
+      credentialRef: { provider: 'keychain', service: 'synthetic-work', account: 'api-key' },
+      models: [{ id: 'gpt', label: 'GPT', inputModalities: ['text', 'image'] }],
+    },
+  ]),
+);
+vi.stubEnv('MITZO_ACCOUNT_PROFILES_FILE', join(root, 'accounts.json'));
 const chat = await import('../chat.js');
 beforeEach(() => {
   runtime.admitExplicitSend.mockReset().mockResolvedValue({
@@ -376,6 +393,50 @@ it('keeps an admitted message saved and reports a bounded reconnect failure', as
       }),
     ),
   );
+});
+
+it('carries a reply quote through an interrupt into the sent Codex prompt', async () => {
+  vi.restoreAllMocks();
+  const sessionId = 'codex-interrupt-reply';
+  chat.eventStore.upsertSession({ sessionId, cwd: root });
+  chat.eventStore.append(sessionId, 'user_message', {
+    v: 2,
+    type: 'user_message',
+    messageId: 'reply-source',
+    text: 'The earlier message being quoted',
+  });
+  vi.spyOn(chat.registry, 'get').mockReturnValue({
+    inputQueue: {},
+    queryInstance: { interrupt: vi.fn() },
+    sessionId,
+    cwd: root,
+    transport: { send: vi.fn(), isOpen: () => true },
+    observers: new Set(),
+  } as unknown as ManagedSession);
+  await expect(
+    chat.interruptChat(
+      'c',
+      'Change of plan',
+      undefined,
+      undefined,
+      'reply-interrupt',
+      undefined,
+      undefined,
+      undefined,
+      'reply-source',
+    ),
+  ).resolves.toBe(true);
+  expect(runtime.interrupt).toHaveBeenCalledOnce();
+  expect(runtime.admitExplicitSend).toHaveBeenCalledOnce();
+  const sent = runtime.admitExplicitSend.mock.calls[0][0] as { id: string; prompt: string };
+  expect(sent.id).toBe('reply-interrupt');
+  expect(sent.prompt).toContain('<mitzo_message_reply>');
+  expect(sent.prompt).toContain('The earlier message being quoted');
+  expect(sent.prompt).toContain('New user message:\nChange of plan');
+  expect(chat.eventStore.getMessageReplyContext(sessionId, 'reply-interrupt')).toMatchObject({
+    messageId: 'reply-source',
+    text: 'The earlier message being quoted',
+  });
 });
 
 it.each(['rejected', 'cancelled'] as const)(

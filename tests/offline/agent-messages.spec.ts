@@ -39,11 +39,12 @@ for (const theme of ['dark', 'light'])
         });
       return route.fulfill({
         contentType: 'text/html',
-        body: `<!doctype html><html data-theme="${theme}" data-accent="mint" data-font="georgia"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{font-size:20px}</style><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>`,
+        body: `<!doctype html><html data-theme="${theme}" data-accent="mint" data-font="georgia"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html{font-size:20px}.fixture-squeeze{display:flex;flex-direction:column;height:360px}</style><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>`,
       });
     });
     await page.goto('/');
-    const incoming = page.getByRole('article', { name: 'Agent message received' });
+    // The first received card; the long transcript below holds a second one.
+    const incoming = page.getByRole('article', { name: 'Agent message received' }).first();
     await expect(incoming).toContainText('This entire message remains visible before delivery.');
     await expect(incoming.getByRole('status')).toContainText('Queued — not delivered');
     await page.getByRole('button', { name: 'Record delivery' }).click();
@@ -73,6 +74,24 @@ for (const theme of ['dark', 'light'])
     await expect(original).toBeFocused();
     await page.getByRole('button', { name: 'Back to reply' }).click();
     await expect(composerQuote).toBeFocused();
+    // Long transcript in a short column: items never shrink, the list scrolls.
+    // flex-shrink is the regression check; spec-compliant engines may keep the
+    // geometry even without it, so the geometry is a guard, not the proof.
+    const squeezed = await page
+      .locator('.fixture-squeeze')
+      .getByRole('article', { name: 'Agent message received' })
+      .evaluate((card) => {
+        const body = card.querySelector('.msg-bubble-content')!.getBoundingClientRect();
+        const footer = card.querySelector('.agent-message-footer')!.getBoundingClientRect();
+        const list = card.closest('.chat-messages')!;
+        return {
+          shrink: getComputedStyle(card).flexShrink,
+          scrolls: list.scrollHeight > list.clientHeight,
+          fits: card.getBoundingClientRect().height >= card.scrollHeight - 1,
+          bodyAboveFooter: body.bottom <= footer.top + 1,
+        };
+      });
+    expect(squeezed).toEqual({ shrink: '0', scrolls: true, fits: true, bodyAboveFooter: true });
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);

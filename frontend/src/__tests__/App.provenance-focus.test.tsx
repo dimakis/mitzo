@@ -7,11 +7,13 @@ import { App } from '../App';
 vi.mock('../route-pages', () => {
   const names = [
     'SandboxesView',
+    'PullRequestsView',
     'TerminalView',
     'SettingsView',
     'DraftsView',
     'UpdatesView',
     'BackupsView',
+    'DiskView',
     'NotificationsView',
     'SymposiumSavedReviewRecordPage',
     'Login',

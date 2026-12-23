@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { OrdinaryRuntimeFirstCommandSchema } from '@mitzo/protocol';
 import { useMemo, useSyncExternalStore } from 'react';
 import { z } from 'zod';
@@ -469,9 +470,7 @@ export async function localBriefingConversation(
   if (existing) {
     let hidden: boolean;
     try {
-      const response = await apiFetch(
-        `/api/sessions/${encodeURIComponent(existing.binding.sessionId)}/meta`,
-      );
+      const response = await apiFetch(sessionRoutes.meta(existing.binding.sessionId));
       if (!response.ok) throw new Error('Conversation visibility unavailable');
       const meta: unknown = await response.json();
       if (

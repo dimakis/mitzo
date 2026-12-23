@@ -8,6 +8,8 @@ const paths = {
   bot: 'M12 3v3m-2-3h2M6 6h12a2 2 0 0 1 2 2v10H4V8a2 2 0 0 1 2-2ZM1 10v4m22-4v4M8 10v3m8-3v3M8 18v3m8-3v3',
   box: 'm12 3 9 5v8l-9 5-9-5V8Zm-9 5 9 5 9-5M12 13v8M7.5 5.5l9 5',
   laptop: 'M6 4h12a2 2 0 0 1 2 2v11H4V6a2 2 0 0 1 2-2ZM2 17h20v3H2Z',
+  // Chief of Staff seat: a simple briefcase in the shared outline style.
+  seat: 'M3 7h18v13H3ZM8 7V4h8v3M3 12h18',
   forward: 'm9 6 6 6-6 6',
   left: 'M20 12H4m6-6-6 6 6 6',
   right: 'M4 12h16m-6-6 6 6-6 6',
@@ -62,6 +64,9 @@ const paths = {
     'M6 3v12m0-7h7a5 5 0 0 0 5-5M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M15 3a3 3 0 1 0 6 0a3 3 0 1 0-6 0',
   connections:
     'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2',
+  // Lucide git-pull-request (ISC). Distinct from `worktree`, which the composer uses.
+  pullRequest:
+    'M18 15a3 3 0 1 0 0 6a3 3 0 1 0 0-6M6 3a3 3 0 1 0 0 6a3 3 0 1 0 0-6M13 6h3a2 2 0 0 1 2 2v7M6 9v12',
   edit: 'm16 3 5 5-12 12-6 1 1-6ZM14 5l5 5',
   undo: 'M9 5 4 10l5 5M4 10h10a6 6 0 0 1 0 12',
   redo: 'm15 5 5 5-5 5m5-5H10a6 6 0 0 0 0 12',

@@ -1,6 +1,7 @@
 // Transport-agnostic chat connection interface (WS and SSE both implement this).
 
 import type { ConnectionListener } from './connection.js';
+import type { TransportResetReason } from '@mitzo/protocol';
 
 export interface ChatConnection {
   /** Open the transport (start WS connection or SSE EventSource). */
@@ -43,6 +44,10 @@ export interface ChatConnection {
   getTrackedSessions(): string[];
   /** Signal the server that this client is about to be backgrounded. */
   sendSuspend(): void;
-  /** Check connectivity and reconnect if needed. force=true tears down unconditionally. */
-  checkAndReconnect(force?: boolean): void;
+  /**
+   * Check connectivity and reconnect if needed. force=true tears down
+   * unconditionally; `reason` names the caller's path in the reset report so
+   * distinct triggers are distinguishable (default 'external').
+   */
+  checkAndReconnect(force?: boolean, reason?: TransportResetReason): void;
 }

@@ -74,6 +74,7 @@ import {
   fixtureReadAnchor,
   fixtureReadExclusions,
 } from './fixtures/local-repository-read-owner.js';
+import { MAX_NATIVE_POLICY_ROOTS } from '../home-credential-stores.js';
 const inspectLocalRepository = (request: Parameters<typeof inspectRepository>[0]) =>
   inspectRepository({
     captureReadAnchor: fixtureReadAnchor,
@@ -362,7 +363,7 @@ it('withholds all source reads without a valid complete actual exclusion project
     inspectLocalRepository({
       path: selected,
       accessScope: { kind: 'roots', roots: [root] },
-      captureReadExclusions: async () => Array(257).fill(root),
+      captureReadExclusions: async () => Array(MAX_NATIVE_POLICY_ROOTS + 1).fill(root),
     }),
   ).rejects.toMatchObject({ kind: 'access', reason: 'read-exclusions-required' });
 });

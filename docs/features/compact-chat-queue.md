@@ -12,8 +12,31 @@ and a bounded scrolling list keep the transcript visible. Minimize retains the
 count, next-preview and pause action. Tap a row for inline full text, attachments,
 reply/context details, editing, removal and Make next. Reorder exposes direct
 earlier/later controls. These update the saved pending queue; they never dispatch,
-interrupt or steer. The existing composer drain chooses the new first entry when
-the current response finishes, and Stop still pauses the queue.
+interrupt or steer. Stop still pauses the queue.
+
+## Server hand-off (6 December 2026)
+
+In guarded conversations (owned local Claude SDK and Codex), an unpaused queue
+hands each prompt to the conversation's durable server queue as soon as it is
+queued, even mid-turn. The server runs it when the current turn ends, ahead of
+timer, PR-wake and peer prompts, whether or not a browser is still connected.
+The transcript shows it as "Queued — waiting for the current turn" until it
+starts; the queue drawer can cancel it until then. Prompts are handed off one at
+a time, each after the previous delivery receipt. A refused hand-off stays in
+the tray with Retry and pauses automatic dispatch.
+
+A paused queue keeps prompts in this browser for editing, reordering, Make next
+or steering. Resume hands them off in the shown order. Other conversations keep
+the earlier behaviour: they send the next prompt when this page sees the turn end.
+
+Why: on 5 December a prompt queued in chat `e2e67606` stayed in the phone's
+browser while the app was backgrounded. When the turn ended the server knew of no
+user prompt and ran a waiting timer first; the prompt was sent only when the app
+next opened on an idle chat. A reload onto an idle chat could leave a queued
+prompt unsent indefinitely. Dimitri chose immediate hand-off ("get them all in")
+over keeping the browser tray as the default holding place, via the Mitzo CoS
+seat on 6 December 2026. Editing and reordering prompts in the server queue
+itself is a follow-up.
 
 The implementation reuses UiIcon, MotionPresence, semantic theme roles, shared
 spacing/type/control tokens and the existing IndexedDB-backed queue. Storage flush

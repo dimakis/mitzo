@@ -24,6 +24,7 @@ import type {
 import { permissionRevision } from './session-permission-revision.js';
 import { findSessionRuntimeError } from './session-runtime-error.js';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
+import { reuseWorkspaceCheck } from './workspace-check-scope.js';
 import {
   ordinaryLocalCodexBootstrapId,
   type OrdinaryLocalCodexAdmissionExpectation,
@@ -496,11 +497,15 @@ export class OrdinaryLocalCodexSelectionOwner {
     this.assertCurrentSync(expected);
     const primary = this.preparedPrimary();
     const workspace = primary?.workspace ?? this.#workspace;
-    if (workspace.get().state === 'claimed')
-      await workspace.validate(
-        primary ? primary.transition.newWorkspace.directory : expected.workspace.cwd,
-        signal,
+    const record = workspace.get();
+    if (record.state === 'claimed') {
+      const cwd = primary ? primary.transition.newWorkspace.directory : expected.workspace.cwd;
+      // The physical validation is reused only within the current request
+      // (workspace-check-scope); the fences around it run on every call.
+      await reuseWorkspaceCheck(workspace, cwd, record, signal, () =>
+        workspace.validate(cwd, signal),
       );
+    }
     signal.throwIfAborted();
     this.assertCurrentSync(expected);
   }

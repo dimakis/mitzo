@@ -111,14 +111,32 @@ separate explicit user action. This stand-down also applies to Symposium staging
 
 Use one local test worker and a 1 GiB Node heap for focused regressions; leave
 broad builds/tests in CI while macOS reports memory pressure. Do not delete
-historical releases or uncertainty records to satisfy disk admission.
+releases, workspaces or uncertainty records by hand to satisfy disk admission.
+Retention is owned by the product: `create-release.sh` keeps the live release
+and one rollback, and the disk retention policy reclaims caches and idle
+workspaces (see [disk retention](docs/operations/disk-retention.md)).
 
 ## GitHub reads share one budget
 
 One account's 5,000 REST calls/hour serve the Mitzo server, Centaur and every
-agent chat. Do not poll PRs or CI. Prefer a PR Watch subscription: it observes a
-PR once and pushes events to the owning chat. When you must read, make one
-bounded read and wait between checks. `gh pr view --json
+agent chat. Do not poll PRs or CI. PR Watch is automatic: once a chat pushes a
+branch and a PR exists for it (opened with native `gh pr create`, `git push`,
+TaskExecution or `RequestGithubPublish`), Mitzo registers a read-only Watch in
+that chat and wakes it on CI failure or success for the head, a Centaur verdict
+(`merge`, `fix`, `human_decision`), a new review thread, a merge conflict, and
+merge or close. After pushing or opening a PR, end the turn and rely on those
+wakes. Do not run the Monitor tool, `sleep` loops, `gh run watch`, `gh pr checks
+--watch` or repeated `gh` reads to wait for PR status: they duplicate GitHub
+calls per chat, stop on restart and are invisible to the operator. The Watch
+shows in the chat's Links & access and in All pull requests; the operator can
+Stop it there. Registration needs exactly one read-only GitHub connection for
+the repository. When that connection omits a repository a chat pushed to (for
+example one created today), Mitzo raises one approval card to add it, and
+`PrStatus` with `repository` reports `notWatched` with the reason and remedy.
+If no PR Watch wake arrives within about
+30 minutes of pushing, make one bounded read, then schedule a later check-in
+instead of looping. Only a push from the chat's own checkout registers a
+Watch; fetching or checking out another chat's PR does not. `gh pr view --json
 state,headRefOid,statusCheckRollup` and `gh pr checks` are single GraphQL
 queries (a separate budget); avoid the REST combination of `pulls/N`,
 `commits/SHA/check-runs` and `commits/SHA/status`, and avoid `gh run watch` /
@@ -127,6 +145,12 @@ queries (a separate budget); avoid the REST combination of `pulls/N`,
 cache, ETag revalidation that GitHub does not charge). A `mitzo-gh: ... quota
 wait` message names the wait and its expected end; do not retry before then.
 See [the quota evidence](docs/features/github-read-quota-evidence.md).
+
+To learn why a CI job failed, do not request job logs. Read the failed job's
+check run: `gh api repos/dimakis/mitzo/check-runs/ID --jq .output.summary`
+lists each failing test (`file › name`), its source line and first assertion
+lines, real failures first; `/annotations` carries the same. See [reading CI
+failures without logs](docs/operations/ci-delivery.md#reading-ci-failures-without-logs).
 
 ## Required merge gate
 
@@ -158,7 +182,7 @@ host check. `--list` is safe inside the sandbox. The offline `npm run test:ui`
 suite intercepts all app traffic and needs no backend or model calls; live tests
 still require a separately selected and authorized target and the Luna requirements above.
 
-The `Centaur merge gate` workflow requires a dedicated GitHub App credential isolated in the default-branch-only `centaur-status-writer` environment. Branch protection must bind `Centaur final LGTM` to this App's numeric ID alongside CI. See `docs/operations/mgmt-knowledge-publication.md` for mandatory provisioning. Pushes, review comments and a credential-free review-event bridge wake the trusted writer. Scheduled reconciliation is a fallback with no timing guarantee. Missing or stale reports stay pending, blocking or dismissed reports fail. Verify App identity, environment restrictions, a real status and branch protection before claiming enforcement.
+The `Centaur merge gate` workflow requires a dedicated GitHub App credential isolated in the default-branch-only `centaur-status-writer` environment. Branch protection must bind `Centaur final LGTM` to this App's numeric ID alongside CI. See `docs/operations/mgmt-knowledge-publication.md` for mandatory provisioning. Review comments, manual dispatches and the credential-free `Centaur review event` bridge (reviews, and PR opens, pushes and reopens targeting `main`) wake the trusted writer; it does not use `pull_request_target`, which GitHub's default policy blocks in public repositories. Scheduled reconciliation is a fallback with no timing guarantee. Missing or stale reports stay pending, blocking or dismissed reports fail. Verify App identity, environment restrictions, a real status and branch protection before claiming enforcement.
 
 For a separate Centaur publishing account, configure the GitHub repository variable `CENTAUR_REVIEWER_LOGIN`; keep it consistent with Mitzo’s `trusted_reviewer`/host `CENTAUR_REVIEWER_LOGIN`. The MGMT CLI and shepherd also honor that host variable (the CLI permits an explicit `--centaur-author`). Otherwise the repository owner is the trusted publishing account.
 

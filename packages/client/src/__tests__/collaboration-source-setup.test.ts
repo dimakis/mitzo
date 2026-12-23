@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { ZodError } from 'zod';
+import { ResponseValidationError } from '../response-validation.js';
 import { CollaborationApiClient } from '../collaboration-api.js';
 
 it('reads actual source setup with cancellation and transport correlation only', async () => {
@@ -49,5 +49,5 @@ it.each([
   const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body)));
   await expect(
     new CollaborationApiClient(fetch).sourceSetup('ordinary-source', 'live-client'),
-  ).rejects.toBeInstanceOf(ZodError);
+  ).rejects.toBeInstanceOf(ResponseValidationError);
 });

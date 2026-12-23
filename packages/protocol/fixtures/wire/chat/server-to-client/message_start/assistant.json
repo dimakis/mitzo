@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "message_start",
+  "source": "synthetic",
+  "description": "Assistant message begins.",
+  "message": {
+    "type": "message_start",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 10,
+    "messageId": "msg-fixture-1"
+  }
+}

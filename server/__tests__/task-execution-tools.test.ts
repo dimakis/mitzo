@@ -1,9 +1,14 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { SessionRegistry, resolvePending } from '@mitzo/harness';
+import {
+  SessionRegistry,
+  onPermissionAudit,
+  resolvePending,
+  type PermissionAuditEvent,
+} from '@mitzo/harness';
 import {
   bindAgentLibraryTransport,
   OperatorAuthorizationError,
@@ -159,8 +164,8 @@ function fixture(auth = { id: 'operator', expiresAt: Date.now() + 600_000 }) {
     network: 'loopback',
     durationMinutes: 5,
   };
-  async function authorize() {
-    const pending = tools('parent').execute(request, signal, call);
+  async function authorize(overrides: Record<string, unknown> = {}) {
+    const pending = tools('parent').execute({ ...request, ...overrides }, signal, call);
     await vi.waitFor(() => expect(sent.some((x) => x.type === 'permission_request')).toBe(true));
     const card = sent.find((x) => x.type === 'permission_request')!;
     resolvePending(card.permId as string, 'once', undefined, 'parent');
@@ -207,7 +212,89 @@ it('reuses one task grant for different CI job logs and literal filters', async 
     f.call,
   );
   expect(outside.isError).toBe(true);
+  const refusal = JSON.parse(outside.content);
+  expect(refusal).toMatchObject({
+    code: 'repository_out_of_scope',
+    effectStatus: 'not_started',
+    failure: {
+      code: 'scope_insufficient',
+      phase: 'admission',
+      effectStatus: 'not_started',
+      recovery: 'renew_approval',
+    },
+  });
+  expect(refusal.error).toContain('other/repo');
+  expect(refusal.error).toContain('covers: owner/repo');
+  expect(refusal.error).toContain("repositories: ['other/repo']");
+  expect(refusal.error).toMatch(/fresh requestId/);
+  expect(refusal.recovery).not.toMatch(/timed out|Do not retry/i);
   expect(execution.calls).toHaveLength(2);
+});
+
+it('names an empty repository scope and refuses an out-of-root command directory precisely', async () => {
+  const f = fixture();
+  const grant = await f.authorize({ repositories: [] });
+  const read = JSON.parse(
+    (
+      await f.tools('worker').execute(
+        {
+          operation: 'github_read',
+          grantId: grant.id,
+          requestId: randomUUID(),
+          endpoint: '/repos/owner/repo/pulls',
+        },
+        f.signal,
+        f.call,
+      )
+    ).content,
+  );
+  expect(read).toMatchObject({
+    code: 'repository_out_of_scope',
+    failure: { code: 'scope_insufficient', recovery: 'renew_approval' },
+  });
+  expect(read.error).toMatch(/covers no GitHub repositories/);
+  expect(read.error).toContain("repositories: ['owner/repo']");
+  const run = JSON.parse(
+    (
+      await f.tools('worker').execute(
+        {
+          operation: 'run',
+          grantId: grant.id,
+          requestId: randomUUID(),
+          command: 'ls',
+          cwd: '..',
+        },
+        f.signal,
+        f.call,
+      )
+    ).content,
+  );
+  expect(run).toMatchObject({
+    code: 'cwd_out_of_scope',
+    effectStatus: 'not_started',
+    failure: { code: 'invalid_input', phase: 'admission', recovery: 'correct_input' },
+  });
+  expect(run.error).toContain(join(f.root, 'worker'));
+  const missing = JSON.parse(
+    (
+      await f.tools('worker').execute(
+        {
+          operation: 'run',
+          grantId: grant.id,
+          requestId: randomUUID(),
+          command: 'ls',
+          cwd: 'missing',
+        },
+        f.signal,
+        f.call,
+      )
+    ).content,
+  );
+  expect(missing).toMatchObject({
+    code: 'cwd_unavailable',
+    failure: { code: 'invalid_input', recovery: 'correct_input' },
+  });
+  expect(execution.calls).toHaveLength(0);
 });
 
 it.each(['', 'mcp__mitzo-connections__'])(
@@ -645,6 +732,14 @@ it('binds repository reads to the approved repositories and never grants account
         f.call,
       );
     expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content)).toMatchObject(
+      endpoint === '/user'
+        ? {
+            code: 'invalid_github_endpoint',
+            failure: { code: 'invalid_input', recovery: 'correct_input' },
+          }
+        : { code: 'repository_out_of_scope', failure: { code: 'scope_insufficient' } },
+    );
   }
   expect(
     (
@@ -695,3 +790,154 @@ it.each(['anthropic-vertex', 'openai', 'openai-codex'])(
     expect(worker.account.provider).toBe(provider);
   },
 );
+
+describe('authorize by session mode', () => {
+  const audits: PermissionAuditEvent[] = [];
+  let stop: () => void = () => {};
+  beforeEach(() => {
+    stop = onPermissionAudit((event) => audits.push(event));
+  });
+  afterEach(() => {
+    stop();
+    audits.splice(0);
+  });
+  type Fixture = ReturnType<typeof fixture>;
+  const selfOnly = (f: Fixture, network: string) => ({
+    ...f.request,
+    requestId: randomUUID(),
+    memberSessionIds: [],
+    repositories: [],
+    network,
+  });
+  const cards = (f: Fixture) => f.sent.filter((event) => event.type === 'permission_request');
+  /** The parent chat as a live runtime at `location` (Local Mac by default). */
+  const parentIn = (
+    f: Fixture,
+    mode: 'ask' | 'agent' | 'auto',
+    location?: 'local' | 'openshell',
+  ) => {
+    const session = f.registry.findBySessionId('parent')!.session;
+    session.mode = mode;
+    if (location)
+      session.ordinaryRuntimeOwner = {
+        location,
+        authSessionId: f.auth.id,
+        identity: {},
+        initialCommandId: 'initial',
+        admit: vi.fn(async () => ({ dispatched: true })),
+        retryInitial: vi.fn(async () => ({ dispatched: false })),
+        close() {},
+      };
+    return session;
+  };
+  const expectCard = async (f: Fixture, input: Record<string, unknown>) => {
+    const pending = f.tools('parent').execute(input, f.signal, f.call);
+    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
+    resolvePending(cards(f)[0].permId as string, 'deny', undefined, 'parent');
+    expect((await pending).isError).toBe(true);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+  };
+
+  it.each(['none', 'loopback'])(
+    'Auto admits a Local Mac self-only %s grant without a card and records a policy audit',
+    async (network) => {
+      const f = fixture();
+      parentIn(f, 'auto', 'local');
+      const result = await f.tools('parent').execute(selfOnly(f, network), f.signal, f.call);
+      expect(result.isError, result.content).toBe(false);
+      expect(cards(f)).toHaveLength(0);
+      expect(audits.filter((event) => event.phase === 'policy')).toEqual([
+        expect.objectContaining({
+          sessionId: 'parent',
+          toolName: 'TaskExecution',
+          approvalScope: 'task-execution-mode:auto:self-offline',
+          outcome: 'allowed',
+        }),
+      ]);
+      expect(JSON.parse(result.content).grant.members).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['internet access', (f: Fixture) => selfOnly(f, 'internet')],
+    ['another worker', (f: Fixture) => ({ ...selfOnly(f, 'none'), memberSessionIds: ['worker'] })],
+    // Repository reads beyond the chat's own attached checkouts keep review.
+    [
+      'a repository not attached to the chat',
+      (f: Fixture) => ({ ...selfOnly(f, 'none'), repositories: ['owner/remote-only'] }),
+    ],
+    [
+      'an attached repository plus an unattached one',
+      (f: Fixture) => ({
+        ...selfOnly(f, 'none'),
+        repositories: ['owner/local', 'owner/remote-only'],
+      }),
+    ],
+  ])('Auto keeps the card for %s', async (_label, input) => {
+    const f = fixture();
+    parentIn(f, 'auto', 'local').worktreePaths.set('Local', {
+      path: f.root + '/parent',
+      wtId: 'parent',
+    });
+    await expectCard(f, input(f));
+  });
+
+  it('Auto admits read-only GitHub reads of a repository attached to the chat without a card', async () => {
+    const f = fixture();
+    parentIn(f, 'auto', 'local').worktreePaths.set('Local', {
+      path: f.root + '/parent',
+      wtId: 'parent',
+    });
+    const result = await f
+      .tools('parent')
+      .execute({ ...selfOnly(f, 'loopback'), repositories: ['owner/local'] }, f.signal, f.call);
+    expect(result.isError, result.content).toBe(false);
+    expect(cards(f)).toHaveLength(0);
+    const grant = JSON.parse(result.content).grant;
+    expect(grant.repositories).toEqual(['owner/local']);
+    expect(grant.repositoriesWithoutLocalRoot).toEqual([]);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([
+      expect.objectContaining({ approvalScope: 'task-execution-mode:auto:self-offline' }),
+    ]);
+  });
+
+  it('Auto keeps the card for a sandboxed OpenShell chat, whose commands would move to the host', async () => {
+    const f = fixture();
+    const session = parentIn(f, 'auto', 'openshell');
+    session.worktreePaths.set('Local', { path: f.root + '/parent', wtId: 'parent' });
+    await expectCard(f, selfOnly(f, 'none'));
+  });
+
+  it('Auto keeps the card for an OpenShell chat naming its attached repository', async () => {
+    const f = fixture();
+    parentIn(f, 'auto', 'openshell').worktreePaths.set('Local', {
+      path: f.root + '/parent',
+      wtId: 'parent',
+    });
+    await expectCard(f, { ...selfOnly(f, 'none'), repositories: ['owner/local'] });
+  });
+
+  it('Auto keeps the card for a chat without a verified runtime owner', async () => {
+    const f = fixture();
+    parentIn(f, 'auto');
+    await expectCard(f, selfOnly(f, 'none'));
+  });
+
+  it('Agent mode still cards a self-only offline grant', async () => {
+    const f = fixture();
+    parentIn(f, 'agent', 'local');
+    const pending = f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
+    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
+    resolvePending(cards(f)[0].permId as string, 'once', undefined, 'parent');
+    expect((await pending).isError).toBe(false);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+  });
+
+  it('Ask mode still refuses authorization without a card', async () => {
+    const f = fixture();
+    parentIn(f, 'ask', 'local');
+    const result = await f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
+    expect(result.isError).toBe(true);
+    expect(cards(f)).toHaveLength(0);
+  });
+});

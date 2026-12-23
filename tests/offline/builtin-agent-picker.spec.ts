@@ -12,6 +12,7 @@ import {
 import { sha256Hex } from '../../frontend/src/lib/browser-crypto';
 import { multiRuntimeInventoryFixture } from '../../frontend/src/test-utils/multi-runtime-inventory-fixture';
 import { chooseSetting, openChatSetting, settingsHome } from '../support/chat-settings';
+import { installOfflineEventSource } from '../support/offline-event-source';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 for (const appearance of ['dark', 'light'] as const)
@@ -44,28 +45,8 @@ for (const appearance of ['dark', 'light'] as const)
       localStorage.setItem('mitzo-theme', theme);
       localStorage.setItem('mitzo-accent', theme === 'dark' ? 'mint' : 'teal');
       localStorage.setItem('mitzo-font', theme === 'dark' ? 'georgia' : 'system');
-      class OfflineEventSource extends EventTarget {
-        readyState = 1;
-        onmessage: null | ((event: MessageEvent) => void) = null;
-        constructor(url: string) {
-          super();
-          if (url.includes('/api/chat/events'))
-            setTimeout(
-              () =>
-                this.dispatchEvent(
-                  new MessageEvent('welcome', {
-                    data: JSON.stringify({ connectionId: 'builtin-agent-offline' }),
-                  }),
-                ),
-              0,
-            );
-        }
-        close() {
-          this.readyState = 2;
-        }
-      }
-      window.EventSource = OfflineEventSource as unknown as typeof EventSource;
     }, appearance);
+    await installOfflineEventSource(page, { connectionId: 'builtin-agent-offline' });
     await page.routeWebSocket('**/*', (socket) => socket.close());
     await page.route('**/*', async (route) => {
       const url = new URL(route.request().url());

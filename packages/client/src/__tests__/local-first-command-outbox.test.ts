@@ -1522,6 +1522,126 @@ it.each(['retained_command', 'unknown_code'])(
   },
 );
 
+it('retires a server-settled Claude command when its chat is opened, without resending it', async () => {
+  // The bricked-chat state: a continuation whose startup failed is retained on
+  // the device as unconfirmed, and the server later settled it not_delivered.
+  const saved = disk();
+  const settledCommand = {
+    ...command,
+    sessionId: 'failed-start-chat',
+    runtime: {
+      ...command.runtime,
+      harness: 'claude-sdk',
+      account: { ...command.runtime.account, provider: 'anthropic-claude' },
+    },
+  };
+  saved.setItem(
+    '',
+    JSON.stringify([
+      {
+        body: settledCommand,
+        scope: 1,
+        uncertain: true,
+        localReceipt: { sessionId: 'failed-start-chat', state: 'uncertain' },
+      },
+    ]),
+  );
+  const storage = { ...saved, archiveWithdrawn: vi.fn(), flush: vi.fn(async () => {}) };
+  const notify = vi.fn();
+  const fetch = vi.fn(async () =>
+    Response.json(
+      {
+        ok: false,
+        code: 'command_settled',
+        settlement: 'not_delivered',
+        error:
+          'Mitzo restarted before this message reached the agent. Nothing was sent; send it again if you still need it.',
+        clientMsgId: settledCommand.clientMsgId,
+        sessionId: 'failed-start-chat',
+      },
+      { status: 409 },
+    ),
+  );
+  const outbox = new SendOutbox({
+    url: '/api/chat/local-codex/send',
+    storage,
+    fetch,
+    notify,
+    localFirstCommand: true,
+  });
+  outbox.start();
+  try {
+    outbox.selectLocalSession('failed-start-chat');
+    await vi.waitFor(() =>
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: '_local_command_settled',
+          clientMsgId: settledCommand.clientMsgId,
+          sessionId: 'failed-start-chat',
+          settlement: 'not_delivered',
+          error: expect.stringMatching(/Nothing was sent/),
+        }),
+      ),
+    );
+    // Observed through the read-only receipt; the original was never resent.
+    expect(fetch).toHaveBeenCalledOnce();
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toMatch(/\/continue\/receipt$/);
+    expect(JSON.parse(saved.getItem()!)).toEqual([]);
+    expect(storage.archiveWithdrawn).toHaveBeenCalledOnce();
+    // The chat accepts the next explicit message.
+    expect(outbox.enqueue({ ...settledCommand, clientMsgId: 'next-message' }, 2)).toBe(true);
+  } finally {
+    outbox.stop();
+  }
+});
+
+it('ignores a settled outcome for a different command or chat', async () => {
+  const saved = disk();
+  const retained = { ...command, sessionId: 'chat-a' };
+  saved.setItem(
+    '',
+    JSON.stringify([
+      {
+        body: retained,
+        scope: 1,
+        uncertain: true,
+        localReceipt: { sessionId: 'chat-a', state: 'uncertain' },
+      },
+    ]),
+  );
+  const notify = vi.fn();
+  const fetch = vi.fn(async () =>
+    Response.json(
+      {
+        ok: false,
+        code: 'command_settled',
+        settlement: 'not_delivered',
+        error: 'Nothing was sent.',
+        clientMsgId: retained.clientMsgId,
+        sessionId: 'chat-b',
+      },
+      { status: 409 },
+    ),
+  );
+  const outbox = new SendOutbox({
+    url: '/api/chat/local-codex/send',
+    storage: saved,
+    fetch,
+    notify,
+    localFirstCommand: true,
+  });
+  outbox.start();
+  try {
+    await outbox.reconcileLocalCommand(retained.clientMsgId);
+    expect(notify).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: '_local_command_settled' }),
+    );
+    expect(JSON.parse(saved.getItem()!)[0].body).toEqual(retained);
+  } finally {
+    outbox.stop();
+  }
+});
+
 it('freezes continuation settings and refuses an acknowledgement for a different session', async () => {
   const notify = vi.fn();
   const fetch = vi.fn().mockResolvedValue(receipt());

@@ -1,0 +1,42 @@
+.disk-page .disk-section {
+  margin-top: var(--space-5);
+}
+
+.disk-page .disk-section h2 {
+  font-size: var(--text-section-title);
+  margin: 0 0 var(--space-2);
+}
+
+.disk-page .disk-floor {
+  margin: 0;
+}
+
+.disk-page .disk-floor--below,
+.disk-page .disk-error {
+  color: var(--color-danger);
+}
+
+.disk-page .disk-list {
+  list-style: none;
+  margin: var(--space-2) 0;
+  padding: 0;
+}
+
+.disk-page .disk-list li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) 0;
+  /* A hairline separator: component geometry, not part of the spacing rhythm. */
+  border-bottom: 1px solid var(--border);
+}
+
+.disk-page .disk-list-main {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.disk-page .disk-kept {
+  font-size: var(--text-sm);
+}

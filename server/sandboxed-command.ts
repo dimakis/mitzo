@@ -15,8 +15,14 @@ import { createRequire } from 'node:module';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AuthoritySnapshot, identity, validatePath } from './sandbox-authority.js';
+import {
+  AuthoritySnapshot,
+  identity,
+  MAX_NATIVE_POLICY_ROOTS,
+  validatePath,
+} from './sandbox-authority.js';
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
+import { agentProcessCommand } from './agent-process-tier.js';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -216,7 +222,7 @@ export async function executePrivateNativeFileHelper(options: PrivateNativeFileH
   );
   const maxOutputBytes = privateData(options, 'maxOutputBytes');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     !privateLiteral(cwd) ||
@@ -408,7 +414,7 @@ export async function executePrivateRepositoryStagingCheckout(
   const baseOid = privateData(options, 'baseOid'),
     objectFormat = privateData(options, 'objectFormat');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     typeof sync !== 'function' ||
@@ -620,6 +626,24 @@ function gitMetadataRoots(
       ]),
     ],
   };
+}
+
+/** Caller variables a sandboxed command receives. Everything else, including
+ * credentials, is dropped. Workspace build-cache locations
+ * (server/workspace-build-caches.ts) are task paths, not secrets. */
+const FORWARDED_VARIABLES = new Set([
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'CARGO_HOME',
+  'npm_config_cache',
+  'RUSTUP_TOOLCHAIN',
+]);
+export function forwardedCommandEnvironment(source: Record<string, string>) {
+  const env: Record<string, string> = { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' };
+  for (const [name, value] of Object.entries(source))
+    if (FORWARDED_VARIABLES.has(name) || /^MITZO_REPO_[A-Z0-9_]+$/.test(name)) env[name] = value;
+  return env;
 }
 
 /** One SRT process owns one immutable policy; no singleton policy is shared between chats.
@@ -835,15 +859,11 @@ async function runSandboxedCommand(
       payload.privateNativeFileProgram = { programPath, requestPath };
     }
     await writeFile(settings, JSON.stringify(payload), { mode: 0o600 });
-    const env: Record<string, string> = { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' };
-    for (const [name, value] of Object.entries(options.env)) {
-      if (
-        ['PATH', 'LANG', 'LC_ALL'].includes(name) ||
-        /^MITZO_REPO_[A-Z0-9_]+$/.test(name) ||
-        (options.unixSockets?.length && GWS_SHELL_ENV_NAMES.includes(name))
-      )
-        env[name] = value;
-    }
+    const env = forwardedCommandEnvironment(options.env);
+    // The gws broker variables reach only a command that may reach its socket.
+    if (options.unixSockets?.length)
+      for (const name of GWS_SHELL_ENV_NAMES)
+        if (options.env[name] !== undefined) env[name] = options.env[name];
     Object.assign(env, {
       HOME: home,
       TMPDIR: scratch,
@@ -890,9 +910,13 @@ async function runSandboxedCommand(
       // No await between revalidating authority and handing policy to the child.
       authority.verify();
       if (privateHelper) options.beforeSpawn?.();
+      const target = repositoryCommand ? '/bin/sh' : process.execPath;
+      const targetArgs = repositoryCommand ? ['-c', repositoryCommand] : [...workerArgs, settings];
+      // Private helpers are the server's own short reads and keep its tier.
       const child = spawn(
-        repositoryCommand ? '/bin/sh' : process.execPath,
-        repositoryCommand ? ['-c', repositoryCommand] : [...workerArgs, settings],
+        ...(privateHelper
+          ? ([target, targetArgs] as const)
+          : agentProcessCommand(target, targetArgs)),
         {
           cwd: options.cwd,
           env,

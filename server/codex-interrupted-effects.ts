@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { CodexNativeTurnTarget } from './codex-conversation-store.js';
 import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import { CodexNativeFileChange } from './codex-native-file-change.js';
 
 type HostCall = Readonly<{
@@ -96,7 +97,10 @@ export async function observeNativeRecoveryTurn(
   )
     throw new SessionRuntimeError('provider_active');
   if (page.data.length !== 1 || page.data[0].id !== target.turnId)
-    throw new SessionRuntimeError('provider_identity');
+    throw annotateAuthorityFailure(
+      new SessionRuntimeError('provider_identity'),
+      'recovery.provider_identity.root_turn',
+    );
   const turn = page.data[0];
   const status = z.enum(['completed', 'failed', 'interrupted']).parse(turn.status);
   if (

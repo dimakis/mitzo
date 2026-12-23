@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "permission_response",
+  "source": "synthetic",
+  "description": "Approve one tool call.",
+  "message": {
+    "type": "permission_response",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "permId": "perm-fixture-1",
+    "decision": "once"
+  }
+}

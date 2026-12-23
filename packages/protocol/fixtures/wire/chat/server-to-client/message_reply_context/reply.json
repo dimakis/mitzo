@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "message_reply_context",
+  "source": "synthetic",
+  "description": "Reply context for a message.",
+  "message": {
+    "type": "message_reply_context",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 17,
+    "messageId": "user-msg-fixture-1",
+    "context": {
+      "messageId": "msg-fixture-1",
+      "role": "assistant",
+      "text": "Here are the files:"
+    }
+  }
+}

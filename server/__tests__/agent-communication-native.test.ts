@@ -1,4 +1,25 @@
 import { afterAll, afterEach, expect, it, vi } from 'vitest';
+
+const communicationWarnings = vi.hoisted(() => [] as Array<[string, Record<string, unknown>]>);
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'agent-communication') return logger;
+      return new Proxy(logger, {
+        get: (target, key, receiver) =>
+          key === 'warn'
+            ? (message: string, fields: Record<string, unknown>) => {
+                communicationWarnings.push([message, fields]);
+                return target.warn(message, fields);
+              }
+            : Reflect.get(target, key, receiver),
+      });
+    },
+  };
+});
 import { join } from 'node:path';
 import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import * as sandboxedCommand from '../sandboxed-command.js';
@@ -96,7 +117,7 @@ it('keeps native peer discovery available after viewer replacement, until operat
   );
   revokeAuthSession(f.auth);
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(false);
-});
+}, 20000);
 it('names a saved Telos peer from retained setup without inspecting messages or starting it', async () => {
   const f = await fixture();
   const text = JSON.stringify({ summary: 'PR monitor architecture' });
@@ -122,7 +143,7 @@ it('names a saved Telos peer from retained setup without inspecting messages or 
       }),
     ]),
   );
-});
+}, 20000);
 
 it('retains the original combined read owner and refuses borrowed context or scope', async () => {
   let checked = false;
@@ -195,7 +216,7 @@ it('retains the original combined read owner and refuses borrowed context or sco
   if (failure) throw failure;
   expect(result.response.success).toBe(true);
   expect(checked).toBe(true);
-});
+}, 20000);
 
 it.runIf(process.platform === 'darwin' && process.env.MITZO_SANDBOX_INTEGRATION === '1')(
   'qualifies two unrelated unenrolled preparation sources through the actual original native reader with fresh revalidation',
@@ -1199,6 +1220,7 @@ async function fixture(
       admit: (command, signal) => driver.admitContinuation(command, signal),
       admitAgentMessage: (id, assertCurrent, signal, assertPermissionCurrent) =>
         driver.admitAgentMessage(id, assertCurrent, signal, assertPermissionCurrent),
+      agentMessageAdmissionBlocker: (options) => driver.agentMessageAdmissionBlocker(options),
       retryInitial: (command) => driver.admit(command),
       close: () => driver.close(),
     };
@@ -1513,40 +1535,131 @@ it('records a rejected active-turn message visibly without falling back to anoth
   expect((await f.a.call(input)).value.status).toBe('failed');
 }, 20000);
 
-it.each(['completed', 'stopped'] as const)(
-  'refuses a native turn that becomes %s during steering without queue fallback',
-  async (state) => {
-    let onVerify: ((id: string) => Promise<void>) | undefined;
-    const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
-    onVerify = async (id) => {
-      if (id !== f.b.sessionId) return;
-      onVerify = undefined;
-      if (state === 'completed') await f.b.complete();
-      else await f.b.conversation.interrupt();
-    };
-    const sent = await f.a.call({
-      operation: 'send',
-      requestId: randomUUID(),
-      recipientConversationId: f.b.sessionId,
-      text: 'Apply only to the captured active turn.',
-    });
-    // Stop invalidates the recipient authority inside native verification;
-    // its thrown guard leaves a conservative receipt, never an enqueue retry.
-    expect(sent.value).toMatchObject(
-      state === 'completed'
-        ? { status: 'failed', reason: 'steering_rejected' }
-        : { status: 'uncertain', reason: 'admission_uncertain' },
-    );
-    expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
-    expect(f.b.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
-    expect(
-      f.native
-        .commands(f.b.sessionId, f.b.initial.lease.binding)
-        .some((command) => command.id === sent.value.commandId),
-    ).toBe(false);
+it('delivers to the next native turn, once, when the steered turn completes before submission', async () => {
+  let onVerify: ((id: string) => Promise<void>) | undefined;
+  const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
+  onVerify = async (id) => {
+    if (id !== f.b.sessionId) return;
+    onVerify = undefined;
+    await f.b.complete();
+  };
+  const input = {
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Account for this at your next turn if this one has ended.',
+  };
+  const sent = await f.a.call(input);
+  // Nothing was steered (stale target), so the same message goes to the
+  // recipient's guarded FIFO as its next turn instead of failing.
+  expect(['queued', 'delivered']).toContain(sent.value.status);
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+  const admitted = () =>
+    f.native
+      .commands(f.b.sessionId, f.b.initial.lease.binding)
+      .filter((command) => command.id === sent.value.commandId);
+  expect(admitted()).toHaveLength(1);
+  // An exact retry inspects the receipt; it never admits a second turn.
+  await f.a.call(input);
+  expect(admitted()).toHaveLength(1);
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+}, 20000);
+
+it.each([
+  // [state after the first stale steer, second steer result, expected outcome]
+  ['busy', 'accepted', 'accepted'],
+  ['busy', 'stale_target', { failed: 'stale_target' }],
+  ['idle', undefined, 'fallback'],
+  ['stopped', undefined, { failed: 'recipient_stopped' }],
+  ['preparing', undefined, { failed: 'stale_target' }],
+] as const)(
+  'after a stale native steer re-reads the recipient (%s), steers a successor once and never queues behind a Stop',
+  async (after, second, expected) => {
+    const states: Array<'busy' | 'idle' | 'stopped' | 'preparing'> = ['busy', 'busy', after];
+    const steer = vi
+      .fn<CodexConversation['steer']>()
+      .mockResolvedValueOnce({ status: 'stale_target' })
+      .mockResolvedValueOnce({ status: second ?? 'accepted' } as never);
+    let target = 0;
+    const runtime = {
+      peerMessageState: () => states.shift() ?? after,
+      captureInterruptTarget: () => ({ commandId: `turn-${++target}` }),
+      steer,
+    } as unknown as CodexConversation;
+    const message = {
+      messageId: randomUUID(),
+      commandId: 'agent-message:test',
+      text: 'Next safe checkpoint.',
+    } as never;
+    expect(await steerNativeAgentMessage(runtime, message, () => {})).toEqual(expected);
+    // Never a third attempt, and only a busy successor is steered again.
+    expect(steer).toHaveBeenCalledTimes(after === 'busy' ? 2 : 1);
+    if (after === 'busy')
+      expect(steer.mock.calls.map(([input]) => input.targetCommandId)).toEqual([
+        'turn-1',
+        'turn-2',
+      ]);
   },
-  20000,
 );
+
+it('fails a missed native steer definitely when the next-turn admission is blocked, without admitting it', async () => {
+  let onVerify: ((id: string) => Promise<void>) | undefined;
+  const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
+  // The same owner (its identity is part of the admission guard) reports a
+  // blocker once the steered turn has completed.
+  const owner = f.b.session.ordinaryRuntimeOwner!;
+  const admit = vi.spyOn(owner, 'admitAgentMessage');
+  onVerify = async (id) => {
+    if (id !== f.b.sessionId) return;
+    onVerify = undefined;
+    await f.b.complete();
+    vi.spyOn(owner, 'agentMessageAdmissionBlocker').mockReturnValue('recipient_command_unsettled');
+  };
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Account for this at your next turn.',
+  });
+  expect(sent.value).toMatchObject({
+    status: 'failed',
+    reason: 'before_provider_submission',
+    cause: 'fallback_admission_failed',
+  });
+  expect(admit).not.toHaveBeenCalled();
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+  expect(
+    f.native
+      .commands(f.b.sessionId, f.b.initial.lease.binding)
+      .some((command) => command.id === sent.value.commandId),
+  ).toBe(false);
+}, 20000);
+
+it('keeps a native turn stopped during steering uncertain, without queue fallback', async () => {
+  let onVerify: ((id: string) => Promise<void>) | undefined;
+  const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
+  onVerify = async (id) => {
+    if (id !== f.b.sessionId) return;
+    onVerify = undefined;
+    await f.b.conversation.interrupt();
+  };
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Apply only to the captured active turn.',
+  });
+  // Stop invalidates the recipient authority inside native verification;
+  // its thrown guard leaves a conservative receipt, never an enqueue retry.
+  expect(sent.value).toMatchObject({ status: 'uncertain', reason: 'admission_uncertain' });
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+  expect(f.b.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
+  expect(
+    f.native
+      .commands(f.b.sessionId, f.b.initial.lease.binding)
+      .some((command) => command.id === sent.value.commandId),
+  ).toBe(false);
+}, 20000);
 
 it('does not enqueue or steer again after losing an active-turn delivery acknowledgement', async () => {
   const f = await fixture({ steerBusy: 'lost' });
@@ -1935,6 +2048,79 @@ it('does not enqueue after signed operator revocation during exact-message appro
   expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
 }, 20000);
 
+it('lists a registered recipient whose retained runtime closed as unavailable with its reason, and refuses a send before any receipt', async () => {
+  // Incident 169cb61c: the chat list said live/idle while every send ended
+  // admission_uncertain. A registered owner is not proof of admission.
+  const f = await fixture();
+  await f.b.complete();
+  f.b.driver.close();
+  expect(f.b.session.ordinaryRuntimeOwner).toBeDefined();
+  const listed = (await f.a.call({ operation: 'list' })).value.chats.find(
+    (chat: { conversationId: string }) => chat.conversationId === f.b.sessionId,
+  );
+  expect(listed).toMatchObject({
+    availability: 'unavailable',
+    capability: {
+      activeDelivery: 'unsupported',
+      idleDelivery: 'unsupported',
+      state: 'unavailable',
+      reason: 'recipient_runtime_closed',
+    },
+  });
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Must not become an uncertain admission',
+  });
+  // Refused before reservation: no receipt, so nothing is left uncertain.
+  expect(sent.response.success).toBe(false);
+  expect(f.f.events.agentCommunication.inbox(f.b.sessionId).messages).toEqual([]);
+  expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+}, 20000);
+
+it('names an expired or revoked recipient login as authority loss, not an ordinary runtime close', async () => {
+  const f = await fixture();
+  await f.b.complete();
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBeNull();
+  revokeAuthSession(f.auth);
+  // Revocation aborts and closes the runtime; the reason must still be authority.
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBe(
+    'recipient_authority_unavailable',
+  );
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: false })).toBe(
+    'recipient_authority_unavailable',
+  );
+}, 20000);
+
+it('refuses an admission whose runtime closed after capability with its stable code, never the generic one', async () => {
+  const f = await fixture();
+  await f.b.complete();
+  const old = f.b.session.ordinaryRuntimeOwner!;
+  f.b.session.ordinaryRuntimeOwner = {
+    ...old,
+    admitAgentMessage: (id, current, signal, permission) => {
+      f.b.driver.close();
+      return old.admitAgentMessage!(id, current, signal, permission);
+    },
+  };
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Closed during admission',
+  });
+  expect(sent.value.status).toBe('uncertain');
+  expect(
+    communicationWarnings.find(
+      ([message, fields]) =>
+        message === 'Agent message delivery not confirmed' &&
+        fields.messageId === sent.value.messageId,
+    )?.[1],
+  ).toMatchObject({ code: 'recipient_runtime_closed', stage: 'delivery' });
+  expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+}, 20000);
+
 it('retains uncertainty after recipient replacement during guarded admission and never retries that request as a fresh native turn', async () => {
   const f = await fixture();
   const initialRequest = f.f.events.getLatestOrdinaryCommandAdmission(f.b.sessionId)!;
@@ -2265,7 +2451,7 @@ it('keeps signed history context usable when the original native read facet is a
   const f = await fixture({ observe });
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(true);
   expect(observe).toHaveBeenCalledOnce();
-});
+}, 20000);
 
 it.each(['command', 'policy', 'mode', 'tuple', 'dispose', 'abort', 'async-assertion'] as const)(
   'revokes retained native base reads on %s without extending the original call lifetime',

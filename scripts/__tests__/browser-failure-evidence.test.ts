@@ -137,7 +137,9 @@ describe('browser failure evidence', () => {
     expect(offline.workers).toBe(1);
     for (const job of ['browser', 'offline']) {
       expect(workflow.jobs[job]['runs-on']).toBe('ubuntu-24.04');
-      expect(workflow.jobs[job]['timeout-minutes']).toBe(20);
+      // 20 minutes of tests plus the browser image step's extra 7 (8 -> 15 min)
+      // for a slow MCR pull; see scripts/ci-browser-container.sh.
+      expect(workflow.jobs[job]['timeout-minutes']).toBe(27);
     }
     for (const job of ['browser', 'offline', 'browser-validation']) {
       expect(workflow.jobs[job].permissions).toEqual({ contents: 'read' });

@@ -1,5 +1,6 @@
 import { TerminalOperationError, TerminalSessionMissing } from './terminal-errors.js';
 import { TerminalOwnerStore } from './terminal-owner-store.js';
+import { normalizeTerminalCapture } from './terminal-output-text.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { validateOpenShellCliEnvironment } from './openshell-cli-environment.js';
 import { randomUUID } from 'node:crypto';
@@ -30,6 +31,8 @@ export interface TerminalRecord extends TerminalInfo {
 }
 interface TerminalProcess {
   scroll?(lines: number | null, authorize: () => void, signal?: AbortSignal): Promise<void>;
+  /** Plain pane text including retained history; absent for backends without history. */
+  capture?(authorize: () => void, signal?: AbortSignal): Promise<string>;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   detach(): void;
@@ -515,6 +518,20 @@ export class TerminalService {
       authorize();
       if (!live.process?.scroll) throw Error('Terminal history unavailable');
       await live.process.scroll(lines, authorize, authority.signal);
+    });
+  }
+  async capture(owner: string, id: string, authority: { signal: AbortSignal; expiresAt: number }) {
+    return this.runOperation(async () => {
+      const authorize = () => {
+        authority.signal.throwIfAborted();
+        if (authority.expiresAt <= Date.now()) throw Error('Operator session expired');
+        this.assertOwner(owner);
+      };
+      authorize();
+      const live = await this.ensure(this.store.read(owner, id));
+      authorize();
+      if (!live.process?.capture) throw Error('Terminal output unavailable');
+      return normalizeTerminalCapture(await live.process.capture(authorize, authority.signal));
     });
   }
   async resize(owner: string, id: string, cols: number, rows: number) {

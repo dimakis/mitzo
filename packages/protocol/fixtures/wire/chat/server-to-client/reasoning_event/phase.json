@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "reasoning_event",
+  "source": "synthetic",
+  "description": "Reasoning progress during /deliberate.",
+  "message": {
+    "type": "reasoning_event",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "event": {
+      "type": "phase_start",
+      "phase": "draft"
+    }
+  }
+}

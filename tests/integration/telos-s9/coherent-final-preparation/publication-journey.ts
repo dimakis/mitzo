@@ -53,7 +53,7 @@ export async function publicationJourney(
   external.state.base = app.sourceOid!;
   external.state.sourceTree = sourceTree;
   external.state.mergeTree = sourceTree;
-  external.state.reportBody = `<!-- centaur:sha:${sourceHead} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+  external.state.reportBody = `<!-- centaur:sha:${sourceHead} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
   const call = async (
     input: unknown,
     approval: 'once' | 'publication-receipt',

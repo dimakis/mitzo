@@ -129,7 +129,11 @@ it.each(['fresh', 'upgraded'] as const)(
     expect(work.attempts).toEqual([]);
     expect(work.sources).toEqual([]);
     expect(f.approve).toHaveBeenCalledOnce();
-    expect(f.approve).toHaveBeenCalledWith('TelosCreateChild', input, expect.any(AbortSignal));
+    // The canonical owner supplies the linked-parent mode-policy fact; the
+    // operator created the parent here, not this conversation.
+    expect(f.approve).toHaveBeenCalledWith('TelosCreateChild', input, expect.any(AbortSignal), {
+      linkedParent: false,
+    });
   },
 );
 

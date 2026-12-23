@@ -364,6 +364,8 @@ async function offline(
         '/api/terminals/subscriptions': { enabled: false, accounts: [] },
         '/api/config': { quickActions: [], contextBlocks: {} },
         '/api/sessions': { sessions: [], hasMore: false },
+        // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+        '/api/seats': { seats: [] },
         '/api/service-health': { services: [], checkedAt: 0 },
         '/api/tasks/loop': { state: 'idle' },
         '/api/home/preferences': { revision: 1, names: {}, pins: [] },

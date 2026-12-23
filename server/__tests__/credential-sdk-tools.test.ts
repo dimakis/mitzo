@@ -348,6 +348,7 @@ it('exposes the same discovery, session approval and request tools to SDK sessio
     'SchedulePrompt',
     'SessionTimers',
     'SendSessionMessage',
+    'PrStatus',
     'ReadToolOutput',
   ]);
   const result = await mocked.tools[0].handler({});

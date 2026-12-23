@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "_probe",
+  "source": "synthetic",
+  "description": "Liveness probe echo on the SSE stream.",
+  "message": {
+    "type": "_probe",
+    "nonce": "probe-fixture-1"
+  }
+}

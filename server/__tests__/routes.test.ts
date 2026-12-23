@@ -215,6 +215,9 @@ vi.mock('../worktree.js', () => ({
 vi.mock('../git-version.js', () => ({
   getLocalCommit: vi.fn().mockReturnValue('abc1234'),
   isUpdateAvailable: vi.fn().mockReturnValue(false),
+  clientBuildStatus: vi.fn(async (client: string, server: string | null) =>
+    client === '6c34e38e' && server === 'abc1234' ? 'behind' : 'unknown',
+  ),
 }));
 
 import { hideSession, hideAllSessions, renameSessionById, eventStore } from '../chat.js';
@@ -1153,6 +1156,21 @@ describe('config routes', () => {
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('commit');
     expect(res.body).toHaveProperty('updateAvailable');
+  });
+
+  it('GET /api/version/client — signed in only; the build against the release commit', async () => {
+    await request(app).get('/api/version/client?sha=6c34e38e').expect(401);
+    const behind = await request(app)
+      .get('/api/version/client?sha=6c34e38e')
+      .set('Cookie', authCookie)
+      .expect(200);
+    // The exact shape MitzoApiClient.getClientBuildStatus validates.
+    expect(behind.body).toEqual({ status: 'behind', server: 'abc1234' });
+    // A missing or repeated (array) query is not a commit.
+    for (const query of ['', '?sha=a&sha=b'])
+      expect(
+        (await request(app).get(`/api/version/client${query}`).set('Cookie', authCookie)).body,
+      ).toEqual({ status: 'unknown', server: 'abc1234' });
   });
 
   it('GET /api/models — returns model list', async () => {
@@ -2119,7 +2137,9 @@ describe('account catalog routes', () => {
       expect(res.body.modelSelection).toEqual({
         model: 'sonnet',
         reasoningEffort: 'high',
-        models: [{ id: 'sonnet', label: 'Sonnet' }],
+        // The catalog publishes the resolved image-input capability beside
+        // the id; the sonnet alias is image-capable through the allowlist.
+        models: [{ id: 'sonnet', label: 'Sonnet', inputImages: true }],
       });
     } finally {
       vi.unstubAllEnvs();
@@ -2872,7 +2892,8 @@ it.each(['responses', 'claude-sdk', 'gemini', 'codex'])(
         .post('/api/sessions/s1/codex-queue/waiting/cancel')
         .set('Cookie', authCookie)
         .expect(200);
-      if (harness === 'codex')
+      // Codex and Claude SDK rows can show "queued", so a cancelled one must say so.
+      if (harness === 'codex' || harness === 'claude-sdk')
         expect(eventStore.append).toHaveBeenCalledWith('s1', 'ordinary_command_state', {
           messageId: 'waiting',
           commandState: 'cancelled',

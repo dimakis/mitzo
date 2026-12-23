@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "task_state",
+  "source": "synthetic",
+  "description": "Full task tree.",
+  "message": {
+    "type": "task_state",
+    "tasks": [
+      {
+        "id": "task-fixture-1",
+        "title": "Fixture task",
+        "status": "pending",
+        "children": []
+      }
+    ]
+  }
+}

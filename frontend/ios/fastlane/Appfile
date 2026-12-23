@@ -1,3 +1,5 @@
 app_identifier("com.mitzo.app")
-apple_id(ENV["APPLE_ID"])
-team_id(ENV["DEVELOPMENT_TEAM"])
+# Authentication is the App Store Connect API key loaded in the Fastfile.
+# No Apple ID or app-specific password is used; DEVELOPMENT_TEAM comes from
+# the project (or local.xcconfig) and is only needed for signing.
+team_id(ENV["DEVELOPMENT_TEAM"]) if ENV["DEVELOPMENT_TEAM"].to_s != ""

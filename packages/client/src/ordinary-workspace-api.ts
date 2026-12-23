@@ -1,3 +1,4 @@
+import { parseServerResponse } from './response-validation.js';
 import {
   OrdinaryWorkspacePreparationRequestSchema,
   OrdinaryWorkspacePreparationReceiptSchema,
@@ -79,7 +80,11 @@ export class OrdinaryWorkspaceApiClient {
         observation,
       );
     }
-    const result = schema.parse(await response.json());
+    const result = parseServerResponse(
+      schema,
+      await response.json(),
+      '/api/ordinary/workspaces/' + path,
+    );
     const submitted = OrdinaryWorkspaceFirstCommandSchema.safeParse(body);
     if (submitted.success) {
       const receipt = LocalCodexFirstCommandReceiptSchema.parse(result);

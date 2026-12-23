@@ -45,6 +45,10 @@ vi.mock('../../hooks/useAttentionFeed', () => ({
   useAttentionFeed: () => ({ items: [], loading: false }),
 }));
 vi.mock('../../lib/event-bus-singleton', () => ({ eventBus: { on: () => () => {} } }));
+// The seat card owns its reads and has its own suite (CosSeatCard.test.tsx).
+vi.mock('../../components/CosSeatCard', () => ({
+  CosSeatsSection: () => <section aria-label="Seats" />,
+}));
 vi.mock('../../lib/api-fetch', () => ({
   invalidateTodoReads: vi.fn(),
   AUTH_LOST_EVENT: 'mitzo:auth-lost',
@@ -101,6 +105,20 @@ describe('Today', () => {
     expect(screen.queryByRole('heading', { name: 'Your focus' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Add pin' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Manage pins' })).toBeTruthy();
+    // The seat card sits above Pinned to Today (mockup v002, location A).
+    const seat = screen.getByRole('region', { name: 'Seats' });
+    expect(
+      seat.compareDocumentPosition(screen.getByRole('button', { name: 'Add pin' })) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+  it('treats a malformed briefing reply as no briefing instead of an invalid date', async () => {
+    data.fetchBriefing = async () => ({});
+    show();
+    await act(async () => {});
+    expect(screen.queryByText(/Invalid Date/)).toBeNull();
+    expect(screen.getByText('No saved briefing for today yet.')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Read briefing' })).toBeNull();
   });
   it('opens the saved dated reader and named minion without regenerating', async () => {
     data.briefing = {

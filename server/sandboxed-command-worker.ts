@@ -2,6 +2,7 @@ import { privateRepositoryCheckoutCommand } from './private-repository-checkout.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { Writable } from 'node:stream';
+import { Socket } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -46,6 +47,39 @@ export interface SandboxWorkerPayload {
  * host-github-credential.ts mirrors it and a test pins the two together. */
 export const HOST_GITHUB_TOKEN_TRANSFER = 'MITZO_SDK_HOST_GITHUB_TOKEN_TRANSFER';
 
+/** The SDK launch passes its payload, which holds the target environment, on
+ * this inherited descriptor instead of a file path. credential-sdk-boundary.ts
+ * mirrors it and a test pins the two together. */
+export const SDK_LAUNCH_PAYLOAD_DESCRIPTOR = '--launch-payload-fd=3';
+const LAUNCH_PAYLOAD_LIMIT = 8 * 1024 * 1024;
+
+/** Read the launch payload to its end, then close the descriptor so it never
+ * reaches the sandboxed command. */
+export function readLaunchPayload(fd = 3): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const transfer = new Socket({ fd, readable: true, writable: false });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    transfer.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > LAUNCH_PAYLOAD_LIMIT) {
+        transfer.destroy();
+        reject(Error('SDK launch payload exceeds its limit'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    transfer.once('error', (cause) => {
+      transfer.destroy();
+      reject(cause);
+    });
+    transfer.once('end', () => {
+      transfer.destroy();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
+}
+
 /** Remove the host GitHub transfer from the worker's own environment before
  * anything else runs, so neither the bootstrap shell nor SRT ever sees it. */
 export function takeHostGithubTransfer(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -65,7 +99,20 @@ export function admitHostGithubToken(
   payload.env = { ...payload.env, GH_TOKEN: token };
 }
 
-/** Add deny-only rules to the pinned SRT Seatbelt policy. Its allowGitConfig is global; the
+/** Every SDK session runs as the same user. SRT allows process information only
+ * for its own sandbox, yet one session could still read another process's
+ * arguments and starting environment, which can hold a provider key. Only an
+ * unconditional, last-matching process-info* deny refuses that on macOS (a
+ * target-others deny does not). Seatbelt still answers a process's queries about
+ * itself, so Claude Code starts; denying the individual pidinfo/listpids/pidfdinfo
+ * operations instead crashed it at startup. Sessions can no longer list or inspect
+ * other processes (pgrep, pkill, lsof, top). Signals to processes in the same
+ * sandbox stay allowed, so Claude Code can stop its timed-out commands. */
+export const SDK_PROCESS_INFORMATION_DENY = '(deny process-info*)';
+export const SDK_SAME_SANDBOX_SIGNALS = '(allow signal (target same-sandbox))';
+
+/** Add deny-only rules to the pinned SRT Seatbelt policy: Git metadata, workspace
+ * pinning and process information. Its allowGitConfig is global; the
  * SDK must only gain config writes for repositories created below its workspace.
  * macOS cannot apply a second sandbox_init after entering the first sandbox.
  * Decode only SRT's literal single-quote encoding, never execute a shell parser,
@@ -139,6 +186,8 @@ export function wrapSdkGitMetadata(command: string, root: string): string {
         (path) => `(deny file-write-unlink file-write-create (literal ${string(path)}))`,
       );
     })(),
+    SDK_PROCESS_INFORMATION_DENY,
+    SDK_SAME_SANDBOX_SIGNALS,
   ].join('\n');
   argv[sandbox + 2] = argv[sandbox + 2]! + '\n' + restrictions;
   const quote = (part: string) => "'" + part.replaceAll("'", "'\\''") + "'";
@@ -411,7 +460,12 @@ export async function runSandboxedWorker(
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const hostGithubToken = takeHostGithubTransfer();
   try {
-    const payload = JSON.parse(readFileSync(process.argv[2], 'utf8')) as SandboxWorkerPayload;
+    const source = process.argv[2];
+    const payload = JSON.parse(
+      source === SDK_LAUNCH_PAYLOAD_DESCRIPTOR
+        ? await readLaunchPayload()
+        : readFileSync(source, 'utf8'),
+    ) as SandboxWorkerPayload;
     admitHostGithubToken(payload, hostGithubToken);
     process.exitCode = await runSandboxedWorker(payload);
   } catch (error) {

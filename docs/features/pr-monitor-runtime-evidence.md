@@ -45,10 +45,18 @@ A blocking report becomes one bounded report-level finding with a digest and exa
 source reference. Prose is not retained as a command; a clean report is not merge
 authorization or the independent final landing review.
 
+The `Centaur final LGTM` commit status counts only when its creator is the
+dedicated status App named by the host variable `CENTAUR_STATUS_APP_LOGIN`
+(the exact `slug[bot]` login, the same value as the repository's Actions
+variable). Statuses from any other identity are ignored. Without the host
+variable the gate is reported `unverified` and nothing is gate-ready.
+
 Each refresh allows at most `PR_MONITOR_MAX_REQUESTS` = 32 actual authenticated
 HTTP calls in 20 seconds. The principal is re-attested only on the opening and
-closing PR reads. A refresh uses 7 calls plus one jobs call per workflow run
-(7 + N); one that would exceed the cap stays partial with no actionable outbox.
+closing PR reads. A refresh uses 9 calls (two attestations, two PR reads, one
+check-runs page per 100 checks, one commit-status page per 100 statuses and three
+review pages), however many workflows run; one that would exceed the cap stays
+partial with no actionable outbox.
 Quota discovery, pacing, headroom, concurrency limits and backoff remain enforced.
 Each reset epoch's background pacing starts with a burst of one whole collection
 (`GITHUB_READ_BACKGROUND_BURST` = 32), still bounded by the principal's allocated

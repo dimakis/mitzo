@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
     clear: vi.fn(),
   },
 }));
+// These cases assert that row taps fetch nothing; the pinned seat row reads its own store.
+vi.mock('../../components/CosSeatPinnedRow', () => ({ CosSeatPinnedRow: () => null }));
 vi.mock('../../hooks/useSessionList', () => ({
   useSessionList: () => ({
     sessions: [{ id: 'one', summary: 'Review UI', lastModified: 30 }],

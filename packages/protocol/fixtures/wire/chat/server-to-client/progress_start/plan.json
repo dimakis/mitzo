@@ -1,0 +1,22 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "progress_start",
+  "source": "synthetic",
+  "description": "Progress list started.",
+  "message": {
+    "type": "progress_start",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 26,
+    "progressId": "progress-fixture-1",
+    "messageId": "msg-fixture-1",
+    "items": [
+      {
+        "id": "item-1",
+        "label": "Read files",
+        "status": "pending"
+      }
+    ]
+  }
+}

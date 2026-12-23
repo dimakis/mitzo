@@ -28,6 +28,16 @@ settled or change permanent quarantines. Preserve all retained ledger, maintenan
 startup-marker and ownership evidence. Resolve any existing hold through its
 original owner before choosing a direct restart.
 
+`deploy.sh` sets `MITZO_DISK_RETENTION=apply` in the deployed `.env` unless the
+operator set a value (`report` and `off` are kept). In apply mode, the first
+sweep after each start is a dry run recorded in the log and in `GET /api/disk`
+`retentionPreview`; deletions start with the next sweep (see
+[disk retention](disk-retention.md#deploy-defaults-and-the-dry-run-before-the-first-apply)).
+After restart, `deploy.sh` also checks the dependency store job and reports pass
+or fail without rolling back.
+`create-release.sh` keeps the live release and one rollback and prunes older
+releases; `MITZO_RELEASE_RETENTION=off` disables that.
+
 ## Retained pause/continuation protocol
 
 The following protocol remains available for explicitly selected session-control

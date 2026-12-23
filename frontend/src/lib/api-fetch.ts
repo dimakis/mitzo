@@ -11,7 +11,64 @@ import { SharedReadRequests } from './shared-read-requests';
 
 import { traceAuthenticationCheck } from './auth-check-tracing';
 import { getApiBaseUrl } from './api-base-url';
+import { CLIENT_BUILD_HEADER, observeServerBuild } from './build-identity';
+import {
+  CLIENT_ATTRIBUTION_ACCEPTED_HEADER,
+  CLIENT_ATTRIBUTION_HEADER,
+  clientAttribution,
+} from './client-identity';
 export { getApiBaseUrl } from './api-base-url';
+
+// Request attribution: which client (platform, build, boot id) made each API
+// request, for server request spans. Same-origin requests always carry it. A
+// native app calls the server cross-origin, where a header the server's CORS
+// policy does not allow fails the preflight and so the whole request: it is
+// sent only while the server's latest response says it accepts it, and a
+// request that fails with it stops sending it (a read is retried once without).
+let crossOriginAttributionAccepted = false;
+
+function isCrossOrigin(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return new URL(url).origin !== globalThis.location?.origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Fetch `url`, adding the attribution header when the server can accept it. */
+export async function attributedFetch(url: string, init: RequestInit): Promise<Response> {
+  const crossOrigin = isCrossOrigin(url);
+  const attributed = !crossOrigin || crossOriginAttributionAccepted;
+  const headers = new Headers(init.headers);
+  if (attributed) headers.set(CLIENT_ATTRIBUTION_HEADER, clientAttribution());
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, headers });
+  } catch (error) {
+    if (!crossOrigin || !attributed || init.signal?.aborted) throw error;
+    // Possibly a server (an older release) whose preflight refuses the header.
+    crossOriginAttributionAccepted = false;
+    console.warn('[mitzo] Request attribution disabled after a failed request', {
+      code: 'client_attribution_disabled',
+    });
+    const method = (init.method ?? 'GET').toUpperCase();
+    // A refused preflight sends nothing, but a failed write may have: never resend it.
+    if (method !== 'GET' && method !== 'HEAD') throw error;
+    const unattributed = new Headers(headers);
+    unattributed.delete(CLIENT_ATTRIBUTION_HEADER);
+    response = await fetch(url, { ...init, headers: unattributed });
+  }
+  if (crossOrigin)
+    crossOriginAttributionAccepted =
+      response.headers?.get?.(CLIENT_ATTRIBUTION_ACCEPTED_HEADER) === '1';
+  return response;
+}
+
+/** @internal test-only */
+export function resetRequestAttributionForTest(): void {
+  crossOriginAttributionAccepted = false;
+}
 
 const AUTH_TOKEN_KEY = 'mitzo_auth_token';
 const LOGOUT_PENDING_KEY = 'mitzo_logout_pending';
@@ -220,7 +277,7 @@ export async function apiFetch(
       const pending = pendingSessionMetadataReads.read(
         key,
         async (signal) => {
-          const result = await fetch(url, { ...request, signal });
+          const result = await attributedFetch(url, { ...request, signal });
           // Keep each hook's body deadline attached to the shared transport.
           // The original body remains unread for the independent consumers.
           if (result.ok) await result.clone().arrayBuffer();
@@ -241,7 +298,7 @@ export async function apiFetch(
       const key = JSON.stringify([requestAuthGeneration, token, url]);
       response = await pendingTelosReads.read(
         key,
-        (signal) => fetch(url, { ...request, signal }),
+        (signal) => attributedFetch(url, { ...request, signal }),
         init?.signal,
       );
     } else if (shareRead) {
@@ -250,20 +307,22 @@ export async function apiFetch(
       const key = JSON.stringify([requestAuthGeneration, token, url]);
       let pending = pendingTodoReads.get(key);
       if (!pending) {
-        pending = fetch(url, request).finally(() => {
+        pending = attributedFetch(url, request).finally(() => {
           if (pendingTodoReads.get(key) === pending) pendingTodoReads.delete(key);
         });
         pendingTodoReads.set(key, pending);
       }
       response = (await pending).clone();
     } else {
-      response = await fetch(url, request);
+      response = await attributedFetch(url, request);
     }
   } finally {
     // Also retire reads started while a write was in flight, including an
     // uncertain/failed response. This is request sharing, never authority caching.
     if (metadataBoundary) retireSessionMetadataReads();
   }
+  // Test doubles may omit headers; real responses always carry them.
+  observeServerBuild(response.headers?.get(CLIENT_BUILD_HEADER) ?? null);
   if (
     response.ok &&
     (path === '/api/todos' || path.startsWith('/api/todos/')) &&

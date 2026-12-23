@@ -187,17 +187,22 @@ export class ConnectionRegistry {
       if (seq !== undefined && this.snapshotOffers.get(connectionId)?.has(sessionId)) continue;
       const previous = outgoing.prevSessionSeq;
       const forwarded = this.forwarded.get(connectionId)?.get(sessionId) ?? 0;
-      if (
-        this.appliedSessions.get(connectionId)?.has(sessionId) &&
-        typeof previous === 'number' &&
-        previous > forwarded
-      ) {
-        if (this.retryBoundaries.get(connectionId)?.has(sessionId)) continue;
-        // Internal durable events need not have their own live broadcast.
-        // Forward their redacted prefix now, rather than making the client
-        // buffer the first response until the five-second retry interval.
+      const applied = this.appliedSessions.get(connectionId)?.has(sessionId) ?? false;
+      // Internal durable events (e.g. session_state_changed from
+      // setSessionState) have no live broadcast of their own. Forward the
+      // unsent prefix in order before this event, rather than sending this
+      // event ahead of it. That covers applied connections and any connection
+      // whose delivery position is known (resumed, or already sent to), such
+      // as one selecting a chat before it switches to applied acknowledgements.
+      const positioned = applied || (this.forwarded.get(connectionId)?.has(sessionId) ?? false);
+      if (positioned && typeof previous === 'number' && previous > forwarded) {
+        if (applied && this.retryBoundaries.get(connectionId)?.has(sessionId)) continue;
         this.retryDelivery(connectionId, sessionId, forwarded);
-        continue;
+        // Applied connections receive this event within the forwarded prefix
+        // (or after the bounded batch is acknowledged). Elsewhere, fall back to
+        // a direct send if the prefix could not be forwarded up to this event.
+        if (applied || seq === undefined) continue;
+        if ((this.forwarded.get(connectionId)?.get(sessionId) ?? 0) >= seq) continue;
       }
       try {
         transport.send(outgoing);

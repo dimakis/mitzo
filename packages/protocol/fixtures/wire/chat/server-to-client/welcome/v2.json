@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "welcome",
+  "source": "synthetic",
+  "description": "First event on a new connection.",
+  "message": {
+    "type": "welcome",
+    "connectionId": "conn-fixture-1",
+    "eventAckBatchSize": 50
+  }
+}

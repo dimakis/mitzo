@@ -145,6 +145,11 @@ const Model = z
     label,
     reasoningEfforts: z.array(effort).max(16).optional(),
     defaultReasoningEffort: effort.optional(),
+    // The resolved image-input capability, derived once on the server. The
+    // composer gates image attachments on this value, so it is part of the
+    // capability inventory contract; operator-declared inputModalities stay
+    // internal and only their derived effect crosses this boundary.
+    inputImages: z.boolean().optional(),
   })
   .superRefine((model, ctx) => {
     const efforts = model.reasoningEfforts ?? [];

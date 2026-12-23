@@ -230,11 +230,15 @@ export async function prepareHostKnowledge(
   preserveProfile: boolean,
   signal: AbortSignal,
   additionalContext: () => string = () => '',
+  request?: { freshnessBudgetMs?: number },
 ) {
   views.delete(session);
   const selected = store;
   if (!selected) return undefined;
-  const publication = await selected.reconcile(signal);
+  const publication = await selected.reconcile(
+    signal,
+    request?.freshnessBudgetMs === undefined ? undefined : { budgetMs: request.freshnessBudgetMs },
+  );
   signal.throwIfAborted();
   if (
     store !== selected ||

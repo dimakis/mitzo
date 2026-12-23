@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "ordinary_command_completed",
+  "source": "synthetic",
+  "description": "Command finished.",
+  "message": {
+    "type": "ordinary_command_completed",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 23,
+    "messageId": "user-msg-fixture-1",
+    "status": "completed"
+  }
+}

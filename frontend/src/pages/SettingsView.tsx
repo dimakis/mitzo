@@ -141,6 +141,13 @@ export function SettingsView() {
         <p className="workspace-muted">
           Manage encrypted backups, check coverage and review recent runs.
         </p>
+        <Link className="workspace-record" to="/disk">
+          <span>Disk</span>
+          <span aria-hidden="true">
+            <UiIcon name="forward" size={16} />
+          </span>
+        </Link>
+        <p className="workspace-muted">Free space, what is using it and what Mitzo can reclaim.</p>
       </section>
     </main>
   );

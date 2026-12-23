@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMitzoStore } from '@mitzo/client/hooks';
@@ -63,7 +64,7 @@ export function LegacyNativeContinuation(props: Props) {
   useEffect(() => {
     if (props.binding) return;
     const controller = new AbortController();
-    void apiFetch(`/api/sessions/${encodeURIComponent(props.sourceSessionId)}/meta`, {
+    void apiFetch(sessionRoutes.meta(props.sourceSessionId), {
       signal: controller.signal,
     })
       .then(async (response) => {

@@ -83,6 +83,16 @@ describe('CORS middleware', () => {
     const res = await request(server).get('/api/version').set('Origin', 'capacitor://localhost');
     expect(res.headers['access-control-allow-origin']).toBe('capacitor://localhost');
     expect(res.headers['access-control-allow-credentials']).toBe('true');
+    // The iOS webview is cross-origin: it can only compare bundles if this is exposed.
+    expect(res.headers['access-control-expose-headers']).toContain('X-Mitzo-Build');
+  });
+
+  it('accepts client diagnostics only from an authenticated client', async () => {
+    const res = await request(server)
+      .post('/api/telemetry/client/events')
+      .set('Origin', 'capacitor://localhost')
+      .send({ kind: 'boot' });
+    expect(res.status).toBe(401);
   });
 
   it('exposes the original download filename to the authenticated iOS webview', async () => {
@@ -111,6 +121,7 @@ describe('CORS middleware', () => {
     const res = await request(server).get('/api/version').set('Origin', 'https://evil.example.com');
     expect(res.headers['access-control-allow-origin']).toBeUndefined();
     expect(res.headers['access-control-expose-headers']).toBeUndefined();
+    expect(res.headers['x-mitzo-client-accepted']).toBeUndefined();
   });
 
   it('allows the capability route transport identity header in OPTIONS preflight', async () => {
@@ -121,6 +132,10 @@ describe('CORS middleware', () => {
     expect(res.headers['access-control-allow-origin']).toBe('capacitor://localhost');
     expect(res.headers['access-control-allow-headers']).toContain('Authorization');
     expect(res.headers['access-control-allow-headers']).toContain('X-Connection-ID');
+    // The native client's request attribution, and the signal that it is allowed.
+    expect(res.headers['access-control-allow-headers']).toContain('X-Mitzo-Client');
+    expect(res.headers['x-mitzo-client-accepted']).toBe('1');
+    expect(res.headers['access-control-expose-headers']).toContain('X-Mitzo-Client-Accepted');
     expect(res.headers['access-control-allow-methods']).toContain('POST');
     expect(res.headers['access-control-max-age']).toBe('600');
     expect(res.headers.vary).toContain('Origin');

@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { CodexConversation, type CodexConversationOptions } from '../codex-conversation.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
@@ -10,12 +10,40 @@ const binding = {
   accountId: 'seat',
   accountLabel: 'Seat',
   provider: 'openai-codex' as const,
-  model: 'offline',
+  model: 'codex-mini-latest',
   profileRevision: '1',
 };
 const stores: CodexConversationStore[] = [];
 const directories: string[] = [];
 const conversations: CodexConversation[] = [];
+let accountsRoot = '';
+afterAll(() => {
+  if (accountsRoot) rmSync(accountsRoot, { recursive: true, force: true });
+});
+beforeAll(() => {
+  // The image replay below goes through the model modality gate, which reads
+  // the account catalog. Register the synthetic seat account so its selected
+  // model resolves through the reviewed allowlist instead of an unknown
+  // account that is conservatively text-only. The registration lives for the
+  // whole file, not one test: afterEach must not delete it out from under the
+  // later attempts.
+  accountsRoot = mkdtempSync(join(tmpdir(), 'mitzo-attempt-accounts-'));
+  writeFileSync(
+    join(accountsRoot, 'accounts.json'),
+    JSON.stringify([
+      {
+        id: 'seat',
+        label: 'Seat',
+        provider: 'openai-codex',
+        credentialRef: '/login',
+        email: 'offline@example.test',
+        planType: 'test',
+        models: [{ id: 'codex-mini-latest', label: 'Codex mini' }],
+      },
+    ]),
+  );
+  vi.stubEnv('MITZO_ACCOUNT_PROFILES_FILE', join(accountsRoot, 'accounts.json'));
+});
 afterEach(() => {
   conversations.splice(0).forEach((c) => c.close());
   stores.splice(0).forEach((s) => s.close());
@@ -46,7 +74,7 @@ function attempt(
     profile: {
       accountId: 'seat',
       accountLabel: 'Seat',
-      model: 'offline',
+      model: 'codex-mini-latest',
       email: 'offline@example.test',
       planType: 'test',
     },
@@ -72,7 +100,7 @@ function attempt(
           if (method === 'config/read') return { config: {} };
           if (method === 'thread/start') {
             beforeThreadStart?.();
-            return { thread: { id }, model: 'offline', modelProvider: 'openai' };
+            return { thread: { id }, model: 'codex-mini-latest', modelProvider: 'openai' };
           }
           if (method === 'thread/resume')
             throw Error('Thread absent from this isolated attempt home');

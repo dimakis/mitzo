@@ -168,6 +168,8 @@ it('can explicitly steer with a queued screenshot without stopping or sending an
     mediaType: 'image/png' as const,
     preview: 'data:image/png;base64,aGk=',
   };
+  // A paused queue keeps prompts in this browser, where they can still steer.
+  localStorage.setItem('mitzo-queue-paused:new', 'true');
   render(
     <ChatInput
       savedChatDraft={{ ...createChatDraft(), text: 'Queued screenshot', images: [image] }}

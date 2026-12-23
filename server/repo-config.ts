@@ -152,7 +152,11 @@ export function loadRepoConfig(
       if (typeof path !== 'string') continue;
       if (invalidCeiling) continue;
       if (!existsSync(path)) {
-        warn(`repos.${name}: path does not exist: ${path}`);
+        // Tolerated: the repository is skipped and this is reported once per
+        // configuration transition, not on every load.
+        warn(
+          `repos.${name}: path does not exist: ${path}; repository skipped until the path exists or the entry is removed from the repository config`,
+        );
         continue;
       }
       if (!existsSync(join(path, '.git'))) {

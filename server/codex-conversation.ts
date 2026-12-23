@@ -1,5 +1,10 @@
 import { qualifyToolResult } from './tool-failure-reporting.js';
-import { ToolFailureSchema, toolFailure, type ToolFailure } from '@mitzo/protocol';
+import {
+  MODEL_IMAGE_PLACEHOLDER,
+  ToolFailureSchema,
+  toolFailure,
+  type ToolFailure,
+} from '@mitzo/protocol';
 import {
   assertToolGuardCurrent,
   runGuardedTool,
@@ -63,8 +68,15 @@ import { SearchSkillsInput, searchNativeSkills } from './local-agent-efficiency.
 import { applicationVersion } from './application-version.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { codexToolFailureResult, CodexDiagnosticIdentitySchema } from './codex-tool-failure.js';
+import {
+  recordTurnUsage,
+  type CodexResponseUsage,
+  type TurnTriggerKind,
+  type TurnUsageCounts,
+} from './turn-usage-telemetry.js';
 import { CodexUserInput } from './codex-user-input.js';
 import type { AccountBinding, MitzoMode } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import type { ToolDefinition } from '@mitzo/harness';
 import {
   CodexHostToolRequestError,
@@ -202,6 +214,11 @@ export interface CodexStartupConfigObservation {
  * Base roots exclude retained upstream grants. Its fence expires with that call. */
 export type { NativeBaseReadScope } from './native-base-read-scope.js';
 import type { NativeBaseReadScope } from './native-base-read-scope.js';
+import {
+  buildCacheRoot,
+  provisionWorkspaceBuildCaches,
+  workspaceBuildCacheEnvironment,
+} from './workspace-build-caches.js';
 
 export interface CodexConversationOptions {
   /** Installed only by the qualified Local Mac composition. */
@@ -221,6 +238,9 @@ export interface CodexConversationOptions {
   adviserScope?: AdviserTaskScope;
   /** Read-only idle health deadline; never changes model RPC timeouts. */
   idleProbeTimeoutMs?: number;
+  /** Classifies what woke each turn from its command id, for the usage log
+   * line. Absent keeps the line without a trigger kind. */
+  turnTriggerKind?: (commandId: string) => TurnTriggerKind;
   route?: 'openai-api' | 'chatgpt-subscription';
   /** An enrolled route's existing command owner rejects unadmitted sends before
    * private queue mutation. No default gate is imposed on legacy conversations. */
@@ -559,6 +579,8 @@ type ActiveCommand = {
   nativeExecution?: CodexNativeExecutionPolicy;
   nativeFileChanges?: Map<string, readonly string[] | null>;
   nativeFileChangeRevisions?: Map<string, string | null>;
+  /** Observed response usage summed over the turn; accounting evidence only. */
+  usageObserved?: TurnUsageCounts;
 };
 const interruptTargetBrand = Symbol('native-interrupt-target');
 /** Identity only: host auth/admission remains required; serialized copies grant nothing. */
@@ -591,6 +613,12 @@ export class CodexConversation {
     reason?: 'provider_transport_failure';
   };
   private mapper?: CodexSessionEvents;
+  /** Thread scope and last cumulative total for response-usage replay dedupe. */
+  private usageDedupeThread?: string;
+  /** Cumulative totals per provider thread; native subagent threads interleave. */
+  private lastResponseTotalTokensByThread = new Map<string, number>();
+  /** Scopes the once-per-conversation absent-usage warning. */
+  private readonly turnUsageSessionKey = {};
   private commandContexts = new Map<string, Context>();
   private queueTimingSpans = new Map<string, Span>();
   private active?: ActiveCommand;
@@ -1225,6 +1253,7 @@ export class CodexConversation {
     const state = this.opts.store.read(this.opts.conversationId, this.binding);
     this.opts.store.assertNoPendingThreadDispatch(this.opts.conversationId, this.binding);
     this.paused = !!state.recovery;
+    await this.prepareBuildCaches();
     const configResponse = z.object({ config: z.unknown() }).parse(
       await this.client.request('config/read', {
         cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2282,6 +2311,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2369,31 +2399,39 @@ export class CodexConversation {
           ? codexNativePermissionProfiles(this.opts.nativeExecution)
           : {}),
       };
-      const hostGithub = this.opts.nativeExecution ? this.opts.hostGithubCredential?.() : undefined;
-      // Applied after Codex's inherited-variable filtering, which otherwise
-      // drops *TOKEN* names; the sandbox profile and network fence still apply.
-      // The gws broker and host GitHub variables use disjoint names.
-      const shellEnvironment: Record<string, string> = {
-        ...(this.opts.nativeExecution ? this.opts.nativeShellEnvironment : undefined),
+      const policy = this.opts.nativeExecution;
+      const hostGithub = policy ? this.opts.hostGithubCredential?.() : undefined;
+      // The gws broker, host GitHub and build-cache variables use disjoint names.
+      const environment: Record<string, string> = {
+        ...(policy ? this.opts.nativeShellEnvironment : undefined),
       };
       if (hostGithub) {
-        Object.assign(shellEnvironment, hostGithubCommandEnvironment(hostGithub));
+        // Applied after Codex's inherited-variable filtering, which otherwise
+        // drops *TOKEN* names; the sandbox profile and network fence still apply.
+        Object.assign(environment, hostGithubCommandEnvironment(hostGithub));
         // The shared read front only when this profile can read but not write it.
-        const policy = this.opts.nativeExecution!;
         const reads = githubReadAgentLaunch();
         if (
           reads &&
           githubReadShimAdmissible(reads.binDirectory, {
-            readableRoots: policy.readableRoots,
-            deniedRoots: policy.deniedRoots,
-            workspaceRoots: policy.workspaceRoots,
-            temporaryRoots: policy.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
+            readableRoots: policy!.readableRoots,
+            deniedRoots: policy!.deniedRoots,
+            workspaceRoots: policy!.workspaceRoots,
+            temporaryRoots: policy!.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
           })
         )
-          Object.assign(shellEnvironment, reads.environment(process.env.PATH));
+          Object.assign(environment, reads.environment(process.env.PATH));
       }
-      if (Object.keys(shellEnvironment).length)
-        config['shell_environment_policy.set'] = shellEnvironment;
+      // Native commands share the workspace build caches (workspace-build-caches.ts).
+      if (policy)
+        Object.assign(
+          environment,
+          workspaceBuildCacheEnvironment(
+            buildCacheRoot(policy.cwd, policy.workspaceRoots),
+            environment.PATH ?? process.env.PATH ?? '',
+          ),
+        );
+      if (Object.keys(environment).length) config['shell_environment_policy.set'] = environment;
       return {
         ...config,
         ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
@@ -2411,6 +2449,13 @@ export class CodexConversation {
       ...this.opts.runtimeConfig,
       ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
     };
+  }
+
+  /** Provision before the thread starts, so its first native command sees the caches. */
+  private async prepareBuildCaches() {
+    const policy = this.opts.nativeExecution;
+    if (policy && !this.opts.runtimeConfig)
+      await provisionWorkspaceBuildCaches(buildCacheRoot(policy.cwd, policy.workspaceRoots));
   }
 
   private assertNativeExecutionOwner() {
@@ -2495,6 +2540,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2893,6 +2939,10 @@ export class CodexConversation {
 
   private resetMapper(threadId: string, freshThread = false) {
     this.invalidateContextSnapshot('scope_changed');
+    if (this.usageDedupeThread !== threadId) {
+      this.usageDedupeThread = threadId;
+      this.lastResponseTotalTokensByThread.delete(threadId);
+    }
     this.mapper = new CodexSessionEvents(
       this.opts.conversationId,
       threadId,
@@ -2900,6 +2950,7 @@ export class CodexConversation {
       this.opts.emit,
       {
         freshThread,
+        onResponseUsage: (usage) => this.handleResponseUsage(usage),
         onContextUsage: (params) => {
           const scope = this.getContextSnapshotScope();
           if (
@@ -2981,6 +3032,80 @@ export class CodexConversation {
   private recordQueueReason(reason: QueueReason) {
     for (const span of this.queueTimingSpans.values()) recordCommandQueueReason(span, reason);
   }
+  /** Classify a command's trigger without letting telemetry throw (S6). */
+  private safeTriggerKind(commandId: string): TurnTriggerKind | undefined {
+    if (!this.opts.turnTriggerKind) return undefined;
+    try {
+      return this.opts.turnTriggerKind(commandId);
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /**
+   * One provider response usage snapshot. Codex deltas are accounting
+   * evidence: the span carries the running turn sum, the log line stays per
+   * response, and updates after the turn span ended are recorded as late
+   * instead of silently dropped. Late updates cannot be attributed to a
+   * command: the active command may already be the next one, so they log
+   * without command or trigger and never touch the ended span. Usage from
+   * native subagent threads (a different provider thread) is always late and
+   * is marked `nativeChildThread` so child turns leave an accounting trace.
+   */
+  private handleResponseUsage(usage: CodexResponseUsage): void {
+    // Reconnects replay the cumulative thread total; drop non-advancing
+    // snapshots so a replayed response is never counted twice. Totals are
+    // tracked per provider thread: native subagent threads interleave with
+    // this conversation's thread and must not reset its high-water mark.
+    if (usage.totalTokens !== undefined) {
+      const dedupeKey = usage.threadId ?? this.usageDedupeThread ?? '';
+      const last = this.lastResponseTotalTokensByThread.get(dedupeKey);
+      if (last !== undefined && usage.totalTokens <= last) return;
+      this.lastResponseTotalTokensByThread.set(dedupeKey, usage.totalTokens);
+    }
+    const active = this.active;
+    const onActiveTurn = active?.span !== undefined && active.turnId === usage.turnId;
+    let spanCounts: TurnUsageCounts | undefined;
+    if (onActiveTurn && active?.span) {
+      const acc: TurnUsageCounts = { ...(active.usageObserved ?? {}) };
+      acc.inputTokens = (acc.inputTokens ?? 0) + usage.inputTokens;
+      if (usage.outputTokens !== undefined)
+        acc.outputTokens = (acc.outputTokens ?? 0) + usage.outputTokens;
+      if (usage.cacheReadTokens !== undefined)
+        acc.cacheReadTokens = (acc.cacheReadTokens ?? 0) + usage.cacheReadTokens;
+      if (usage.cacheCreationTokens !== undefined)
+        acc.cacheCreationTokens = (acc.cacheCreationTokens ?? 0) + usage.cacheCreationTokens;
+      active.usageObserved = acc;
+      spanCounts = acc;
+    }
+    recordTurnUsage(
+      onActiveTurn ? active?.span : undefined,
+      { status: 'observed', counts: usage },
+      {
+        runtime: 'codex',
+        sessionId: this.opts.conversationId,
+        ...(onActiveTurn && active ? { commandId: active.command.id } : {}),
+        ...(this.binding ? { accountId: this.binding.accountId } : {}),
+        route: this.opts.route ?? 'chatgpt-subscription',
+        // A command may override the binding's model; the usage line names the
+        // model the turn actually ran with, like the span does.
+        ...(onActiveTurn && active
+          ? { model: active.command.model ?? this.binding?.model }
+          : this.binding
+            ? { model: this.binding.model }
+            : {}),
+        ...(onActiveTurn && active ? { triggerKind: this.safeTriggerKind(active.command.id) } : {}),
+        turnId: usage.turnId,
+        ...(!onActiveTurn ? { late: true } : {}),
+        ...(usage.threadId && this.threadId && usage.threadId !== this.threadId
+          ? { nativeChildThread: true }
+          : {}),
+      },
+      this.turnUsageSessionKey,
+      spanCounts ? { spanCounts } : undefined,
+    );
+  }
+
   private finishTurnSpan(
     status: 'completed' | 'interrupted' | 'failed',
     failureCategory: 'none' | 'provider' | 'dispatch' | 'transport' | 'close' | 'acknowledgment',
@@ -3003,6 +3128,31 @@ export class CodexConversation {
     this.active!.span = undefined;
     span.setAttribute('mitzo.turn.status', status);
     span.setAttribute('mitzo.failure.category', failureCategory);
+    // The provider sends no final usage watermark: a turn with no observed
+    // response usage is absent (never zero), and a late update may still
+    // arrive after the span ended. The per-response log lines are the
+    // authoritative record; the span carries only the responses observed
+    // before the turn ended. A dispatch failure never reached the provider,
+    // so it records no usage line at all rather than a false absent.
+    if (!this.active!.usageObserved && failureCategory !== 'dispatch') {
+      // The finished command's model, honoring any per-command override.
+      const model = this.active!.command.model ?? this.binding?.model;
+      recordTurnUsage(
+        span,
+        { status: 'absent' },
+        {
+          runtime: 'codex',
+          sessionId: this.opts.conversationId,
+          commandId: this.active!.command.id,
+          ...(this.binding ? { accountId: this.binding.accountId } : {}),
+          route: this.opts.route ?? 'chatgpt-subscription',
+          ...(model ? { model } : {}),
+          triggerKind: this.safeTriggerKind(this.active!.command.id),
+          ...(this.active!.turnId ? { turnId: this.active!.turnId } : {}),
+        },
+        this.turnUsageSessionKey,
+      );
+    }
     span.setStatus({ code: status === 'failed' ? SpanStatusCode.ERROR : SpanStatusCode.OK });
     span.end();
   }
@@ -3227,6 +3377,7 @@ export class CodexConversation {
           command,
         );
       active.span = tracer.startSpan('codex.turn', {}, active.traceContext);
+      active.span.setAttribute('session.id', this.opts.conversationId);
       active.span.setAttribute('mitzo.route', this.opts.route ?? 'chatgpt-subscription');
       active.span.setAttribute('gen_ai.request.model', model);
       active.span.setAttribute('mitzo.command.id', command.id);
@@ -3261,6 +3412,8 @@ export class CodexConversation {
           savedSourceContext,
           prompt: preparedPrompt,
           images: command.images,
+          // Consulted only for a command that carries images.
+          modelImages: !command.images?.length || modelAcceptsImagesForBinding(this.binding, model),
           sandboxPolicy: this.opts.turnSandboxPolicy,
           nativeExecution: active.nativeExecution,
           reasoningEffort: command.reasoningEffort,
@@ -3787,8 +3940,18 @@ export class CodexConversation {
   }
   private notification(method: string, params: ObjectValue) {
     const children = this.getSubagents();
-    if (children?.notification(method, params) && params.threadId !== this.threadId) return;
-    if (this.closed || params.threadId !== this.threadId) return;
+    // Native subagent threads keep their own usage accounting; the usage
+    // notification is also accounting evidence for this conversation's
+    // recorder, so it passes both thread guards like the mapper's own.
+    const usageFromOtherThread =
+      method === 'thread/tokenUsage/updated' && params.threadId !== this.threadId;
+    if (
+      children?.notification(method, params) &&
+      params.threadId !== this.threadId &&
+      !usageFromOtherThread
+    )
+      return;
+    if (this.closed || (params.threadId !== this.threadId && !usageFromOtherThread)) return;
     if (method === 'item/started' && this.active && params.turnId === this.active.turnId) {
       const identity = z
         .object({ type: z.literal('fileChange'), id: z.string().min(1) })
@@ -4081,6 +4244,7 @@ export class CodexConversation {
           ? classifyProviderFailure(turn.data.error, {
               correlationId: turn.data.id,
               attempt: this.active.command.attempt,
+              accountLabel: this.binding?.accountLabel,
             })
           : undefined;
       const failedToolSource =
@@ -4249,7 +4413,23 @@ export class CodexConversation {
       // Completion can arrive before turn/start resolves. Wait for that request to settle.
       Promise.resolve(this.pumping)
         .then(() => (recoverQueuedFollowUp ? this.acknowledgeRecovery() : this.pump()))
-        .catch((e) => this.opts.onError?.(e instanceof Error ? e : new Error('Codex turn failed')));
+        .catch((e) => {
+          // The follow-up check verifies the binding first (slow on macOS: the
+          // native workspace check). A close during it retires the owner, so the
+          // check fails as a consequence of that close, not a new failure.
+          // Whatever closed the runtime reports its own cause; a second
+          // "Codex turn failed" for the completed turn would be false.
+          if (this.closed) {
+            log.info('Post-turn queue check ended by runtime close', {
+              code: 'codex_post_turn_check_closed',
+              stage: 'post_turn_queue',
+              conversationId: this.opts.conversationId,
+              errorName: e instanceof Error ? e.name : typeof e,
+            });
+            return;
+          }
+          this.opts.onError?.(e instanceof Error ? e : new Error('Codex turn failed'));
+        });
       return;
     }
     this.mapper?.notification(method, params);
@@ -5275,12 +5455,16 @@ export class CodexConversation {
               throw Error('Reply context unavailable');
             })()
           : input.text);
+      // The catalog is consulted only when the steer actually carries images.
+      const steerOmitImages =
+        !!input.images?.length &&
+        !modelAcceptsImagesForBinding(this.binding, active.command.model ?? this.binding!.model);
       const params = {
         threadId: target.threadId,
         expectedTurnId: target.turnId,
         input: [
-          { type: 'text', text },
-          ...(input.images ?? []).map((image) => ({
+          { type: 'text', text: text + (steerOmitImages ? `\n\n${MODEL_IMAGE_PLACEHOLDER}` : '') },
+          ...((steerOmitImages ? [] : input.images) ?? []).map((image) => ({
             type: 'image',
             url: `data:${image.mediaType};base64,${image.data}`,
           })),

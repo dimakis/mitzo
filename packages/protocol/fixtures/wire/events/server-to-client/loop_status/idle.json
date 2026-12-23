@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "loop_status",
+  "source": "synthetic",
+  "description": "Task loop status.",
+  "message": {
+    "event": "loop_status",
+    "data": {
+      "state": "idle",
+      "goalId": null
+    }
+  }
+}

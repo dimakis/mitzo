@@ -977,6 +977,58 @@ it('does not replace a native query until its exact spawned process closes and f
   processes[1].emit('close', 0, null);
 });
 
+it('repairs the resumed history before the replacement query replays it', async () => {
+  const { EventEmitter } = await import('node:events');
+  const processes: InstanceType<typeof EventEmitter>[] = [];
+  const requests: Array<{ options: Options }> = [];
+  const controller = new AbortController();
+  const order: string[] = [];
+  const repair = vi.fn(async () => {
+    order.push('repair');
+  });
+  vi.mocked(query).mockImplementation((request) => {
+    order.push('query');
+    requests.push({ options: request.options! });
+    request.options!.spawnClaudeCodeProcess!({ signal: controller.signal } as never);
+    return { close: vi.fn(), async *[Symbol.asyncIterator]() {} } as never;
+  });
+  const spawn = vi.fn(() => {
+    const process = new EventEmitter();
+    processes.push(process);
+    return process as never;
+  });
+  const owner = createOrdinaryLocalVertexSdkQuery<AsyncIterable<Record<string, unknown>>>({
+    options: { resume: 'original', spawnClaudeCodeProcess: spawn },
+    input: new AsyncQueue(),
+    lifetime: new SdkHookLifetime(),
+    sdkSessionId: 'original',
+    cwd: '/task',
+    controller,
+    authorize: async () => {},
+    authorizeSync: () => {},
+    adapt: (q) => q as never,
+    settings: (selection) => ({ model: selection.model }),
+    inputChanged: () => {},
+    onUnsent: vi.fn(),
+    repairHistoryBeforeResume: repair,
+  });
+  // The first apply creates the session; there is no earlier history to repair.
+  await owner.apply({ model: 'first' } as never);
+  expect(repair).not.toHaveBeenCalled();
+  const replacement = owner.apply({ model: 'second' } as never);
+  processes[0].emit('exit', 0, null);
+  await Promise.resolve();
+  processes[0].emit('close', 0, null);
+  await replacement;
+  // One repair for the replacement turn, with the incoming selection, before
+  // the successor query exists.
+  expect(repair).toHaveBeenCalledExactlyOnceWith({ model: 'second' });
+  expect(order).toEqual(['query', 'repair', 'query']);
+  expect(requests[1].options).toMatchObject({ resume: 'original', model: 'second' });
+  controller.abort();
+  processes[1].emit('close', 0, null);
+});
+
 it('preserves segmented SDK system prompts when appending local CLI guidance', () => {
   const requests: Array<{ options: Options }> = [];
   vi.mocked(query).mockImplementation((request) => {

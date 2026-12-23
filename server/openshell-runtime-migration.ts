@@ -29,6 +29,10 @@ export interface RuntimeMigration {
   retryable?: boolean;
   bootstrappedSource?: boolean;
   capacity?: RuntimeMigrationCapacity;
+  /** Committed predecessors, oldest first, when an image rebuild retargeted a
+   * conversation whose sandbox had already migrated. Immutable history: each
+   * entry keeps its own source, candidate and checkpoint evidence. */
+  previous?: RuntimeMigration[];
 }
 export interface RuntimeMigrationAdapters {
   /** Must verify actual image, policy, physical ownership and source resource version. */
@@ -71,11 +75,41 @@ export async function migrateRetainedRuntime(input: {
   const { conversationId: id, binding, store, adapters } = input;
   const conversation = store.read(id, binding);
   let record = store.readRuntimeMigration(id, binding);
+  // Migration is terminal history. The ordinary lifecycle may later recreate
+  // the same candidate under a strictly verified newer checkpoint identity.
+  const assertCommittedRouting = (committed: RuntimeMigration) => {
+    const current = store.readArtifactRuntime(id, binding);
+    if (
+      !committed.candidate ||
+      !current ||
+      current.runtime.sandboxName !== committed.candidateName ||
+      input.source.runtime.sandboxName !== committed.candidateName ||
+      !sameOpenShellRouteAuthority(current.route, committed.candidate.route) ||
+      !sameOpenShellRouteAuthority(input.source.route, committed.candidate.route) ||
+      input.source.runtime.workspace !== committed.candidate.runtime.workspace ||
+      input.source.runtime.gateway !== committed.candidate.runtime.gateway ||
+      input.source.runtime.gatewayEndpoint !== committed.candidate.runtime.gatewayEndpoint ||
+      input.source.runtime.workdir !== committed.candidate.runtime.workdir
+    )
+      throw new Error('Retained migration committed routing changed');
+  };
+  // A later image rebuild retargets a conversation whose sandbox already
+  // migrated. Only a committed migration may chain: its candidate becomes the
+  // new source and the committed record is retained as immutable history. An
+  // in-flight migration keeps its original target.
+  let chainFrom: RuntimeMigration | undefined;
   if (
     record &&
     (record.targetImage !== input.targetImage || record.targetPolicy !== input.targetPolicy)
-  )
-    throw new Error('Retained migration target changed; original sandbox and checkpoint retained');
+  ) {
+    if (record.phase !== 'committed')
+      throw new Error(
+        'Retained migration target changed; original sandbox and checkpoint retained',
+      );
+    assertCommittedRouting(record);
+    chainFrom = record;
+    record = null;
+  }
   if (
     record &&
     record.phase !== 'committed' &&
@@ -84,22 +118,7 @@ export async function migrateRetainedRuntime(input: {
   )
     throw new Error('Retained migration authoritative provider thread changed');
   if (record?.phase === 'committed') {
-    const current = store.readArtifactRuntime(id, binding);
-    // Migration is terminal history. The ordinary lifecycle may later recreate
-    // the same candidate under a strictly verified newer checkpoint identity.
-    if (
-      !record.candidate ||
-      !current ||
-      current.runtime.sandboxName !== record.candidateName ||
-      input.source.runtime.sandboxName !== record.candidateName ||
-      !sameOpenShellRouteAuthority(current.route, record.candidate.route) ||
-      !sameOpenShellRouteAuthority(input.source.route, record.candidate.route) ||
-      input.source.runtime.workspace !== record.candidate.runtime.workspace ||
-      input.source.runtime.gateway !== record.candidate.runtime.gateway ||
-      input.source.runtime.gatewayEndpoint !== record.candidate.runtime.gatewayEndpoint ||
-      input.source.runtime.workdir !== record.candidate.runtime.workdir
-    )
-      throw new Error('Retained migration committed routing changed');
+    assertCommittedRouting(record);
     // Terminal migration is historical. Fresh policy is checked against current
     // trusted approvals, allowing later legitimate grants without rewriting origin.
     const observed = await adapters.observe(input.source);
@@ -184,8 +203,8 @@ export async function migrateRetainedRuntime(input: {
           }
         : {}),
     };
-    record = store.beginRuntimeMigration(id, binding, {
-      generation: 1,
+    const next: RuntimeMigration = {
+      generation: chainFrom ? chainFrom.generation + 1 : 1,
       phase: 'observed',
       threadGeneration: conversation.threadGeneration,
       source,
@@ -196,7 +215,10 @@ export async function migrateRetainedRuntime(input: {
         ? { sourcePolicyAttestation: observed.policyAttestation }
         : {}),
       candidateName: `mitzo-${randomUUID().replaceAll('-', '').slice(0, 12)}`,
-    });
+    };
+    record = chainFrom
+      ? store.chainRuntimeMigration(id, binding, chainFrom.generation, next)
+      : store.beginRuntimeMigration(id, binding, next);
   }
   if (!sameRuntimePolicyAuthority(record.sourcePolicyAttestation, observed.policyAttestation))
     throw new Error('Retained migration source effective policy authority changed');

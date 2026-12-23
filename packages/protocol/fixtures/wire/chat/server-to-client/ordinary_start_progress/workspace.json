@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "ordinary_start_progress",
+  "source": "synthetic",
+  "description": "Startup progress behind an early receipt.",
+  "message": {
+    "type": "ordinary_start_progress",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "clientMsgId": "client-msg-fixture-1",
+    "phase": "workspace"
+  }
+}

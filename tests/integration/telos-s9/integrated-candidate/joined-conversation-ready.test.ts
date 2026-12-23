@@ -68,7 +68,7 @@ it('requires fresh complete responses after an observed body read is cancelled',
   await waiting;
   expect(completed).toBe(true);
   expect(dom.poll).toHaveBeenCalledOnce();
-  expect(dom.count).toHaveBeenCalledWith(0);
+  expect(dom.count).toHaveBeenCalledWith(0, { timeout: 10_000 });
 });
 
 it.each(['cancelled-only', 'malformed-json'] as const)(
@@ -96,7 +96,7 @@ it('requires complete JSON after the retained legacy cancelled-read marker', asy
   await f.messages();
   await f.wait();
   expect(dom.poll).toHaveBeenCalledOnce();
-  expect(dom.count).toHaveBeenCalledWith(0);
+  expect(dom.count).toHaveBeenCalledWith(0, { timeout: 10_000 });
 }, 15000);
 
 it('allows a caller-selected finite App budget while requiring the same completed reads', async () => {

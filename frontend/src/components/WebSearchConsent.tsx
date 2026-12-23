@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { MitzoMode } from '@mitzo/protocol';
@@ -99,7 +100,7 @@ export function WebSearchConsent({
       if (transientFailure) throw transientFailure;
       if (controller.signal.aborted) throw controller.signal.reason;
       // A 404 can mean either another provider or a Codex runtime still starting.
-      const metaResponse = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/meta`, {
+      const metaResponse = await apiFetch(sessionRoutes.meta(sessionId), {
         signal: controller.signal,
       });
       if (!metaResponse.ok)

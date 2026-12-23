@@ -3,7 +3,13 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NotificationStore } from '../notification-store.js';
+import {
+  NotificationStore,
+  UNANSWERED_TTL_MS,
+  stoppedChatNotificationId,
+  type ChatProgress,
+} from '../notification-store.js';
+import { InboxQuery } from '@mitzo/protocol';
 
 const approval = {
   id: 'permission:p1',
@@ -183,6 +189,289 @@ describe('notification archive', () => {
     } finally {
       store.close();
       rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe('unanswered questions', () => {
+  const question = {
+    ...approval,
+    id: 'permission:q1',
+    kind: 'question' as const,
+    title: 'A session has a question',
+    permId: 'q1',
+  };
+  const needsQuery = InboxQuery.parse({ view: 'needs', limit: 50 });
+
+  it('keeps an expired question in Needs you until it is dismissed', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.record(question, 1000);
+      store.record(approval, 1000);
+      store.expire(2001);
+      // The live card is gone and grants nothing, but the question still waits.
+      expect(store.get(question.id)).toMatchObject({ resolution: 'expired', unanswered: true });
+      expect(store.get(approval.id)?.unanswered).toBeUndefined();
+      expect(store.feed('needs', 2001).items.map((i) => i.id)).toEqual([question.id]);
+      expect(store.needsAttentionCount(2001)).toBe(1);
+      expect(store.inboxFeed(needsQuery, 2001).items.map((i) => i.id)).toEqual([question.id]);
+      // Bulk clean-up keeps it; an explicit dismissal (archive) removes it.
+      expect(store.archiveResolved(2100)).toBe(1);
+      expect(store.needsAttentionCount(2100)).toBe(1);
+      expect(store.archive(question.id, 2200)).toBe(true);
+      expect(store.needsAttentionCount(2200)).toBe(0);
+      expect(store.restore(question.id)).toBe(true);
+      expect(store.needsAttentionCount(2300)).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps a question lost at restart, but not a cancelled or answered one', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const id of ['q1', 'q2', 'q3'])
+        store.record({ ...question, id: `permission:${id}`, permId: id, expiresAt: 9000 }, 1000);
+      // The harness reports cancellation (stop, takeover) as expired + cancelled.
+      store.resolvePermission('q2', 'expired', 1100, { cancelled: true });
+      store.resolvePermission('q3', 'allowed', 1100);
+      store.reconcilePermissions(() => false, 1200);
+      expect(store.feed('needs', 1200).items.map((i) => i.id)).toEqual(['permission:q1']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('retires a question once its chat is gone, a later prompt arrived, or after 72 hours', () => {
+    // 22 Dec: Symposium authorize cards from 18 Dec and a timed-out
+    // AskUserQuestion in a seat term that kept working stayed in Needs you.
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const s of ['s1', 's2', 's3', 's4'])
+        store.record({ ...question, id: `permission:${s}`, permId: s, sessionId: s }, 1000);
+      store.expire(2001);
+      const chats: Record<string, ReturnType<ChatProgress>> = {
+        s1: { gone: true },
+        s2: { gone: false, lastMessageAt: 2500 },
+        s3: { gone: false, lastMessageAt: 1500 },
+        s4: { gone: false, lastMessageAt: null },
+      };
+      const chat: ChatProgress = (id) => chats[id]!;
+      expect(store.retireStale(chat, 3000)).toEqual({
+        chatGone: 1,
+        superseded: 1,
+        ttl: 0,
+        unavailable: [],
+      });
+      expect(
+        store
+          .feed('needs', 3000)
+          .items.map((i) => i.id)
+          .sort(),
+      ).toEqual(['permission:s3', 'permission:s4']);
+      // A prompt before the card expired is the turn that asked: still waiting.
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS - 1)).toMatchObject({ ttl: 0 });
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS)).toMatchObject({ ttl: 2 });
+      expect(store.needsAttentionCount(2001 + UNANSWERED_TTL_MS)).toBe(0);
+      expect(store.get('permission:s2')).toMatchObject({ resolution: 'expired' });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps the rows of a chat whose state cannot be read, and retires the rest', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const s of ['s1', 's2', 's3'])
+        store.record({ ...question, id: `permission:${s}`, permId: s, sessionId: s }, 1000);
+      store.expire(2001);
+      const chat: ChatProgress = (id) => {
+        if (id === 's1') throw new Error('metadata unreadable');
+        return { gone: true };
+      };
+      expect(store.retireStale(chat, 3000)).toEqual({
+        chatGone: 2,
+        superseded: 0,
+        ttl: 0,
+        unavailable: ['s1'],
+      });
+      expect(store.feed('needs', 3000).items.map((i) => i.id)).toEqual(['permission:s1']);
+      // Only the time limit applies to an unreadable chat.
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS).ttl).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('resolves a stopped-chat notice once the chat resumed or is gone, never a live request', () => {
+    const store = new NotificationStore(':memory:');
+    const stopped = (sessionId: string) => ({
+      id: stoppedChatNotificationId(sessionId, 'cmd-1'),
+      kind: 'session' as const,
+      title: 'A chat stopped mid-turn',
+      body: 'Open it to continue.',
+      sessionId,
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert' as const,
+        severity: 'warning' as const,
+        needsAttention: true,
+        status: 'open' as const,
+      },
+    });
+    try {
+      for (const s of ['s1', 's2', 's3']) store.record(stopped(s), 1000);
+      store.record({ ...approval, sessionId: 's1', expiresAt: 9000 }, 1000);
+      const chats: Record<string, ReturnType<ChatProgress>> = {
+        s1: { gone: true },
+        s2: { gone: false, lastMessageAt: 1200 },
+        s3: { gone: false, lastMessageAt: 900 },
+      };
+      expect(store.retireStale((id) => chats[id]!, 2000)).toEqual({
+        chatGone: 1,
+        superseded: 1,
+        ttl: 0,
+        unavailable: [],
+      });
+      expect(
+        store
+          .feed('needs', 2000)
+          .items.map((i) => i.id)
+          .sort(),
+      ).toEqual([approval.id, stoppedChatNotificationId('s3', 'cmd-1')]);
+      // Superseded, not handled; a stop never ages out on its own.
+      expect(store.get(stoppedChatNotificationId('s2', 'cmd-1'))?.resolution).toBe('expired');
+      expect(store.retireStale((id) => chats[id]!, 2000 + UNANSWERED_TTL_MS).ttl).toBe(0);
+      // A gone chat's pending approval is untouched: the harness owns it.
+      expect(store.get(approval.id)?.resolvedAt).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('clears unanswered questions when their chat is archived or deleted', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.record(question, 1000);
+      store.record({ ...question, id: 'permission:q2', permId: 'q2', sessionId: 's2' }, 1000);
+      store.record({ ...question, id: 'permission:q3', permId: 'q3', sessionId: 's3' }, 1000);
+      store.expire(2001);
+      expect(store.needsAttentionCount(2001)).toBe(3);
+      expect(store.clearUnanswered('s1')).toBe(1);
+      expect(store.feed('needs', 2001).items.map((i) => i.id)).toEqual([
+        'permission:q2',
+        'permission:q3',
+      ]);
+      // The record stays in history as an expired request.
+      expect(store.get(question.id)).toMatchObject({ resolution: 'expired' });
+      expect(store.get(question.id)?.unanswered).toBeUndefined();
+      // Archiving every chat clears the rest.
+      expect(store.clearUnanswered()).toBe(2);
+      expect(store.needsAttentionCount(2001)).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('does not resurrect questions that expired before the upgrade', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'notification-unanswered-'));
+    const path = join(dir, 'state.db');
+    const legacy = new Database(path);
+    legacy.exec(`CREATE TABLE notifications (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, perm_id TEXT, created_at INTEGER NOT NULL,
+      expires_at INTEGER, data TEXT NOT NULL, read_at INTEGER, resolved_at INTEGER, resolution TEXT,
+      delivery_at INTEGER, delivery_status TEXT, delivery_attempts INTEGER NOT NULL DEFAULT 0
+    )`);
+    legacy
+      .prepare(
+        "INSERT INTO notifications (id, kind, perm_id, created_at, expires_at, data, resolved_at, resolution) VALUES (?, 'question', 'old', 1000, 2000, ?, 2000, 'expired')",
+      )
+      .run('permission:old', JSON.stringify({ ...question, id: 'permission:old', permId: 'old' }));
+    legacy.close();
+    const store = new NotificationStore(path);
+    try {
+      expect(store.needsAttentionCount(3000)).toBe(0);
+      expect(store.get('permission:old')?.unanswered).toBeUndefined();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe('derived feed columns', () => {
+  const query = (patch: Partial<InboxQuery>) =>
+    InboxQuery.parse({ view: 'all', limit: 50, ...patch });
+  const inbox = (agent: string, needsAttention: boolean) => ({
+    agent,
+    tags: [],
+    category: 'alert' as const,
+    severity: 'warning' as const,
+    needsAttention,
+    status: 'pending',
+  });
+  it('backfills existing records once and keeps every later write consistent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'notification-derived-'));
+    const path = join(dir, 'state.db');
+    try {
+      const old = new Database(path);
+      old.exec(`CREATE TABLE notifications (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, perm_id TEXT, created_at INTEGER NOT NULL,
+        expires_at INTEGER, data TEXT NOT NULL, read_at INTEGER, resolved_at INTEGER, resolution TEXT,
+        delivery_at INTEGER, delivery_status TEXT, delivery_attempts INTEGER NOT NULL DEFAULT 0
+      )`);
+      const insert = old.prepare(
+        'INSERT INTO notifications(id,kind,created_at,data) VALUES(?,?,?,?)',
+      );
+      const record = (id: string, inboxFilename: unknown, agent: string) =>
+        JSON.stringify({
+          id,
+          kind: 'update',
+          title: id,
+          body: '',
+          inboxFilename,
+          inbox: inbox(agent, true),
+          createdAt: 1,
+        });
+      insert.run('inbox:legacy.md', 'update', 1, record('inbox:legacy.md', 'legacy.md', 'legacy'));
+      insert.run('malformed', 'update', 2, '{not json');
+      insert.run('inbox:bad-name', 'update', 3, record('inbox:bad-name', 7, 'bad_name'));
+      insert.run(
+        'session:s1',
+        'question',
+        4,
+        JSON.stringify({ id: 'session:s1', kind: 'question', title: 'Q', body: '', createdAt: 4 }),
+      );
+      old.close();
+      const store = new NotificationStore(path);
+      try {
+        const needs = store.inboxFeed(query({ view: 'needs' }));
+        // Malformed records and non-text source names stay hidden, as before.
+        expect(needs.items.map((item) => item.id)).toEqual(['session:s1', 'inbox:legacy.md']);
+        expect(needs.sources).toEqual(['legacy']);
+        expect(needs.needsYou).toBe(2);
+        // A later content update re-derives the columns through the trigger.
+        store.syncInbox(
+          {
+            id: 'inbox:legacy.md',
+            kind: 'update',
+            title: 'Legacy',
+            body: '',
+            inboxFilename: 'legacy.md',
+            inbox: inbox('renamed', false),
+          },
+          1,
+        );
+        const renamed = store.inboxFeed(query({ source: 'renamed' }));
+        expect(renamed.items.map((item) => item.id)).toEqual(['inbox:legacy.md']);
+        expect(renamed.needsYou).toBe(1);
+        expect(renamed.sources).toEqual(['renamed']);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

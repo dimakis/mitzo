@@ -38,8 +38,7 @@ function requireNativeEvidence(value, account) {
 }
 /** Surface the failing assertion as a check annotation. The job log and evidence
  * artifacts are not always readable by reviewers, while annotations are. */
-function annotateNativeFailure(selected, report, error) {
-  if (!process.env.GITHUB_ACTIONS) return;
+export function nativeFailureAnnotations(selected, report, error) {
   const escape = (text) => text.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   let messages;
   try {
@@ -54,12 +53,25 @@ function annotateNativeFailure(selected, report, error) {
     messages = ['Vitest report unavailable: ' + String(cause)];
   }
   if (messages.length === 0) messages = [String(error)];
-  for (const message of messages.slice(0, 6))
-    process.stderr.write(
-      `::error file=${selected.file},line=1::${selected.account}: ${escape(message.slice(0, 4096))}\n`,
+  return messages
+    .slice(0, 6)
+    .map(
+      (message) =>
+        `::error file=${selected.file},line=1::${selected.account}: ${escape(message.slice(0, 4096))}`,
     );
 }
-export async function runNativeRepositoryWorkflows({ root, runner = runBrowserCommand }) {
+/** Workflow commands belong to the qualification job alone. Callers that drive
+ * deliberate failure paths (the unit tests) inject their own sink, so those
+ * failures never become real check annotations on the enclosing job, where they
+ * would also exhaust GitHub's per-step error annotation cap and hide real ones. */
+function writeWorkflowAnnotation(line) {
+  if (process.env.GITHUB_ACTIONS) process.stderr.write(line + '\n');
+}
+export async function runNativeRepositoryWorkflows({
+  root,
+  runner = runBrowserCommand,
+  annotate = writeWorkflowAnnotation,
+}) {
   const require = createRequire(import.meta.url);
   const vitest = join(dirname(require.resolve('vitest/package.json')), 'vitest.mjs');
   const base = join(root, 'test-results/native-repository-workflows-processes');
@@ -122,7 +134,7 @@ export async function runNativeRepositoryWorkflows({ root, runner = runBrowserCo
       summary.push({ ...selected, status: 'passed', report, evidence: proof });
     } catch (error) {
       summary.push({ ...selected, status: 'failed', code, error: String(error) });
-      annotateNativeFailure(selected, report, error);
+      for (const line of nativeFailureAnnotations(selected, report, error)) annotate(line);
     }
     // Native helpers retain their existing own cleanup. A fresh process isolates
     // test JavaScript; cancellation must never admit the next account.

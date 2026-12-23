@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { AgentProfileSelection } from '@mitzo/protocol';
@@ -19,7 +20,7 @@ export function AgentReviewerLauncher({
     setBusy(true);
     setError('');
     try {
-      const response = await apiFetch('/api/sessions?limit=30');
+      const response = await apiFetch(sessionRoutes.list({ limit: 30 }));
       const body = await response.json();
       if (!response.ok || !Array.isArray(body.sessions))
         throw Error(body?.error || 'Conversations unavailable');

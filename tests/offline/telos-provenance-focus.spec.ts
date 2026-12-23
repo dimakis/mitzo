@@ -5,11 +5,13 @@ import { resolve, basename } from 'node:path';
 const entry = resolve('tests/fixtures/telos-provenance-focus.tsx');
 const routePages = [
   'SandboxesView',
+  'PullRequestsView',
   'TerminalView',
   'SettingsView',
   'DraftsView',
   'UpdatesView',
   'BackupsView',
+  'DiskView',
   'NotificationsView',
   'SymposiumSavedReviewRecordPage',
   'Login',

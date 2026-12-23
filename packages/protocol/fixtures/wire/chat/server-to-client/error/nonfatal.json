@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "error",
+  "source": "synthetic",
+  "description": "Non-fatal error retained in the transcript.",
+  "message": {
+    "type": "error",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 8,
+    "error": "Provider unavailable",
+    "nonfatal": true
+  }
+}

@@ -30,6 +30,9 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatRow } from '../components/SeatChatRow';
+import { useChatSeats, useSeatLedgerParam } from '../hooks/useSeatChat';
+import { SeatLedgersPanelHost } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -41,6 +44,7 @@ import {
 } from '../lib/chat-runtime-route';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
 import { chatComposerCapabilities } from '../lib/chat-composer-capabilities';
+import { modelAcceptsImageAttachments } from '../lib/model-image-input';
 import { isChatExecutionLocked } from '../lib/chat-runtime-selection';
 import { AgentSettingsFields } from '../components/AgentSettingsPicker';
 import { ChatExecutionPicker } from '../components/ChatExecutionPicker';
@@ -94,6 +98,8 @@ import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
+import { StartupContextStatus } from '../components/StartupContextStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
@@ -146,6 +152,9 @@ function DesktopChatViewContent() {
   const connection = useConnection();
   const tokens = useTokens();
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  // The seat chat shows its ledgers in the right panel (mockup v002).
+  const { summaries: chatSeats, seat: chatSeat } = useChatSeats(activeSessionId);
+  const seatLedgerParam = useSeatLedgerParam();
   const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
@@ -1163,7 +1172,10 @@ function DesktopChatViewContent() {
       );
       return;
     }
-    if (repositoryHandoff.present) return;
+    if (repositoryHandoff.present) {
+      onDelivery?.('failed');
+      return;
+    }
     voice.stopSpeaking();
     storeInterruptMessage(text, {
       images,
@@ -1441,6 +1453,16 @@ function DesktopChatViewContent() {
       .find((account) => account.id === localRuntime.intent.account?.accountId)
       ?.models.find((model) => model.id === localRuntime.intent.account?.model)?.label ??
     localRuntime.intent.account?.model;
+  const runtimeModelAccount = runtimeModelAccounts(
+    localRuntime.intent,
+    localRuntime.inventory,
+  ).find((account) => account.id === localRuntime.intent.account?.accountId);
+  const modelImageInput = modelAcceptsImageAttachments({
+    provider:
+      localRuntime.intent.accountReference?.provider ?? runtimeModelAccount?.account.provider,
+    modelId: localRuntime.intent.account?.model,
+    models: runtimeModelAccount?.models,
+  });
   const agentHarness = localRuntime.bound
     ? localRuntime.binding?.harness.implementation
     : selectedRuntimeRoute(localRuntime.intent, localRuntime.inventory)?.harness;
@@ -1866,6 +1888,13 @@ function DesktopChatViewContent() {
               conversationId={activeSessionId ?? undefined}
               hideItemLink={!!telosRoute.data}
             />
+            {!isSymposium && (
+              <SeatChatRow
+                chatId={activeSessionId}
+                summaries={chatSeats}
+                onOpenLedgers={() => seatLedgerParam.open(seatLedgerParam.ledger ?? 'needs_you')}
+              />
+            )}
             <AgentLibraryChatLink sources={builderSources} />
             {builderLinkError && <p role="alert">{builderLinkError}</p>}
             {isSymposium && (
@@ -2052,6 +2081,14 @@ function DesktopChatViewContent() {
                         : undefined
                     }
                   />
+                  <ToolLibraryStatus
+                    sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.toolLibrary}
+                  />
+                  <StartupContextStatus
+                    sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.startupContext}
+                  />
                   <CodexQueueStatus
                     sessionId={conversationScopeBlocked ? null : activeSessionId}
                     deliveryStatus={
@@ -2120,6 +2157,7 @@ function DesktopChatViewContent() {
                           draftId: newChatDraft.draft.id,
                           blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
                         })}
+                        imageInput={modelImageInput}
                         steeringTargetCommandId={steerTarget}
                         replyTarget={
                           replySelection?.session === activeSessionId
@@ -2230,6 +2268,7 @@ function DesktopChatViewContent() {
                           extraToolsReason ??
                           defaultContextReason ??
                           builderSourceReason ??
+                          briefingLaunchReason ??
                           localRuntime.reason ??
                           defaultWorkspaceReason ??
                           (controlsBlocked ? 'Loading conversation settings…' : undefined) ??
@@ -2348,7 +2387,10 @@ function DesktopChatViewContent() {
           </TelosChatRouteLayout>
         </div>
       }
-      right={<CommandCenter />}
+      right={
+        chatSeat && !isSymposium ? <SeatLedgersPanelHost summary={chatSeat} /> : <CommandCenter />
+      }
+      rightOpenRequest={chatSeat ? seatLedgerParam.ledger : null}
       statusBar={
         <StatusBar
           connected={connected}

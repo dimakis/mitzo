@@ -2,6 +2,20 @@ import { lstatSync, readFileSync, realpathSync, type BigIntStats } from 'node:fs
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
+/**
+ * Upper bound on any native policy root list (denied, readable, writable,
+ * workspace, write-protected) in persisted snapshots, native helper plans and
+ * composition. Denied roots include the fixed home credential-store catalog
+ * (always present, so the profile is stable within a turn), configured
+ * relocations and the process-lifetime registry of retained private roots,
+ * which only grows until restart. Production policies hold under 100 roots;
+ * 512 leaves headroom while each consumer's existing byte budget (64 KiB) still
+ * bounds the payload. Composition refuses an oversized policy explicitly;
+ * nothing is trimmed. Defined here because this module is part of the exact
+ * compiled native worker closure; keep it dependency-free.
+ */
+export const MAX_NATIVE_POLICY_ROOTS = 512;
+
 export type SerializedAuthority = Array<{
   path: string;
   stat?: { dev: string; ino: string; mode: string };

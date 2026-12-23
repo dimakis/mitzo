@@ -16,6 +16,7 @@ export function MoreView() {
             title: 'Workspace',
             items: [
               ['Terminal', '/terminal', 'terminal'],
+              ['Pull requests', '/pull-requests', 'pullRequest'],
               ['Sandboxes', '/sandboxes', 'layers'],
               ['Connections', '/connections-access', 'connections'],
               ['Calendar', '/calendar', 'calendar'],

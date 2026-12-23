@@ -40,6 +40,8 @@ function fixture(
   wrappedRevision = false,
   currentSource = false,
   acceptedCodexVersion = SUPPORTED_CODEX_CLI_VERSION,
+  /** Extra prior-release stack-lock fields, e.g. a pinned supervisor. */
+  stackExtra: Record<string, unknown> = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'release-shell-')));
   roots.push(root);
@@ -105,6 +107,7 @@ function fixture(
   writeFileSync(cli, bytes, { mode: 0o700 });
   writeFileSync(policy, 'version: 1\n', { mode: 0o600 });
   const seedStackManifest = {
+    ...stackExtra,
     policy: { sha256: createHash('sha256').update(readFileSync(policy)).digest('hex') },
   };
   writeFileSync(stack, JSON.stringify(seedStackManifest));
@@ -155,6 +158,7 @@ function fixture(
     cliSha256,
     policy,
     stack,
+    seedStackManifest,
     commit,
     git,
   };
@@ -331,8 +335,6 @@ function adoptImage(
     runtimeExtra?: Record<string, unknown>;
   } = {},
 ) {
-  const lockPath = join(f.candidate, 'infra/openshell/production-stack.lock.json');
-  mkdirSync(join(f.candidate, 'infra/openshell'), { recursive: true });
   const lock = {
     ...options.lockExtra,
     policy: { sha256: createHash('sha256').update(readFileSync(f.policy)).digest('hex') },
@@ -346,6 +348,22 @@ function adoptImage(
         : { codexVersion: SUPPORTED_CODEX_CLI_VERSION }),
     },
   };
+  return selectAcceptedLock(f, lock, { ...options, image: options.image ?? 'rebuilt-image' });
+}
+/** Commits the candidate's stack lock as accepted main and selects it (and an
+ * optional image) in the candidate's .env, as create-release.sh does. */
+function selectAcceptedLock(
+  f: ReturnType<typeof fixture>,
+  lock: Record<string, unknown>,
+  options: {
+    image?: string;
+    commit?: boolean;
+    dirtyAfterCommit?: boolean;
+    outsideCandidate?: boolean;
+  } = {},
+) {
+  const lockPath = join(f.candidate, 'infra/openshell/production-stack.lock.json');
+  mkdirSync(join(f.candidate, 'infra/openshell'), { recursive: true });
   writeFileSync(lockPath, JSON.stringify(lock));
   if (options.commit !== false) {
     f.git('add', '.');
@@ -357,12 +375,15 @@ function adoptImage(
       'commit',
       '--quiet',
       '-m',
-      'accepted rebuilt runtime lock',
+      'accepted stack lock',
     );
     f.git('update-ref', 'refs/remotes/origin/main', f.git('rev-parse', 'HEAD'));
   }
   if (options.dirtyAfterCommit)
-    writeFileSync(lockPath, JSON.stringify({ ...lock, runtime: { ...lock.runtime, extra: 1 } }));
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ ...lock, runtime: { ...(lock.runtime as object), extra: 1 } }),
+    );
   let manifest = lockPath;
   if (options.outsideCandidate) {
     manifest = join(f.previous, 'copied-lock.json');
@@ -370,7 +391,9 @@ function adoptImage(
   }
   const source =
     f.source +
-    `MITZO_OPENSHELL_IMAGE=${JSON.stringify(options.image ?? 'rebuilt-image')}\n` +
+    (options.image === undefined
+      ? ''
+      : `MITZO_OPENSHELL_IMAGE=${JSON.stringify(options.image)}\n`) +
     `MITZO_OPENSHELL_STACK_MANIFEST=${JSON.stringify(manifest)}\n`;
   writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
   return source;
@@ -425,6 +448,109 @@ it('does not let a still-current contract bypass namespace preservation on a new
   expect(openshell.loadOrdinaryOpenShellCodexTarget(f.env)?.target.targetId).toBe('original-shell');
   const source = f.source + 'OPENSHELL_WORKSPACE=another-namespace\n';
   writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
+
+/** A prior release whose lock pins a supervisor built from one commit; its
+ * runtime entry predates image Codex attestation, as production's does. */
+const priorSupervisor = {
+  image: 'supervisor:6ed9a64-old',
+  digest: `sha256:${'1'.repeat(64)}`,
+  sourceCommit: '6'.repeat(40),
+};
+const priorRuntime = { image: 'fixture-image', digest: `sha256:${'2'.repeat(64)}` };
+function supervisorFixture() {
+  return fixture(false, false, SUPPORTED_CODEX_CLI_VERSION, {
+    runtime: priorRuntime,
+    supervisor: priorSupervisor,
+  });
+}
+const rebuiltSupervisor = {
+  ...priorSupervisor,
+  image: 'supervisor:6ed9a64-rebuilt',
+  digest: `sha256:${'3'.repeat(64)}`,
+};
+it('adopts a supervisor rebuilt from the same source commit and keeps the target identity', () => {
+  const f = supervisorFixture();
+  const original = ordinaryOpenShellCodexTarget({
+    ...f.declaration,
+    config: shell.openShellRuntimeConfig(f.env)!,
+  });
+  // The runtime image is unchanged, so its prior acceptance still covers it.
+  const source = selectAcceptedLock(f, { ...f.seedStackManifest, supervisor: rebuiltSupervisor });
+  const result = prepareRuntimeDeclarations(f.candidate, source, runtime);
+  expect(result).toEqual({ changed: true, targets: [original] });
+  const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
+  const config = shell.openShellRuntimeConfig(renewed)!;
+  expect(config.seedStackManifest?.supervisor).toEqual(rebuiltSupervisor);
+  expect(
+    JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual({
+    ...f.declaration,
+    runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(config, f.cliSha256),
+  });
+  expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([original]);
+  expect(
+    JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual(f.declaration);
+});
+it.each([
+  [
+    'a different source commit',
+    { supervisor: { ...rebuiltSupervisor, sourceCommit: '7'.repeat(40) } },
+  ],
+  [
+    'a supervisor without a source commit',
+    { supervisor: { image: 'x', digest: `sha256:${'3'.repeat(64)}` } },
+  ],
+  ['another supervisor field', { supervisor: { ...rebuiltSupervisor, platform: 'linux/amd64' } }],
+  [
+    'a runtime change without Codex attestation',
+    {
+      supervisor: rebuiltSupervisor,
+      runtime: { ...priorRuntime, digest: `sha256:${'4'.repeat(64)}` },
+    },
+  ],
+  [
+    'a gateway change alongside the rebuild',
+    { supervisor: rebuiltSupervisor, gateway: { version: 'other' } },
+  ],
+] as const)('refuses a supervisor rebuild with %s', (_, change) => {
+  const f = supervisorFixture();
+  const source = selectAcceptedLock(f, { ...f.seedStackManifest, ...change });
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
+it.each([
+  ['missing', undefined],
+  ['malformed', 'not-a-commit'],
+])('refuses a supervisor rebuild whose shared source commit is %s', (_, sourceCommit) => {
+  // Prior and candidate agree on the source commit, so only the source-commit
+  // check, not the unchanged-fields comparison, can refuse the rebuild.
+  const prior = {
+    image: priorSupervisor.image,
+    digest: priorSupervisor.digest,
+    ...(sourceCommit === undefined ? {} : { sourceCommit }),
+  };
+  const f = fixture(false, false, SUPPORTED_CODEX_CLI_VERSION, {
+    runtime: priorRuntime,
+    supervisor: prior,
+  });
+  const source = selectAcceptedLock(f, {
+    ...f.seedStackManifest,
+    supervisor: { ...prior, image: rebuiltSupervisor.image, digest: rebuiltSupervisor.digest },
+  });
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
+it('refuses an unaccepted supervisor rebuild', () => {
+  const f = supervisorFixture();
+  const source = selectAcceptedLock(
+    f,
+    { ...f.seedStackManifest, supervisor: rebuiltSupervisor },
+    { commit: false },
+  );
   expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
   expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
 });

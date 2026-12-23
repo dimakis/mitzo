@@ -235,6 +235,81 @@ describe('active deferred Gemini provider admission', () => {
     expect(push).toHaveBeenCalledOnce();
   });
 
+  it('carries a reply quote through an interrupt into the sent Gemini prompt', async () => {
+    const push = vi.fn();
+    const interrupt = vi.fn().mockResolvedValue(undefined);
+    const sessionId = 'session-interrupt-reply';
+    const accountBinding = new AccountProfiles([geminiProfile]).resolve('work-api', 'old-model');
+    chat.registry.register(clientId, {
+      transport: { send: vi.fn(), isOpen: () => true },
+      abortController: new AbortController(),
+      mode: 'agent',
+      sessionId,
+      cwd: root,
+      sessionAllowList: new Set(),
+      accountBinding,
+    });
+    const session = chat.registry.get(clientId)!;
+    session.inputQueue = { push, close: vi.fn() };
+    session.queryInstance = { interrupt, close: vi.fn(), stopTask: vi.fn() };
+    chat.eventStore.upsertSession({ sessionId, accountBinding });
+    chat.eventStore.append(sessionId, 'user_message', {
+      v: 2,
+      type: 'user_message',
+      ts: Date.now(),
+      messageId: 'reply-source',
+      text: 'The earlier message being quoted',
+    });
+
+    await expect(
+      chat.interruptChat(
+        clientId,
+        'Change of plan',
+        undefined,
+        undefined,
+        'reply-interrupt',
+        undefined,
+        undefined,
+        undefined,
+        'reply-source',
+      ),
+    ).resolves.toBe(true);
+
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(responses.prepare).toHaveBeenCalledOnce();
+    expect(responses.prepare.mock.calls[0][0]).toBe('reply-interrupt');
+    for (const sent of [
+      JSON.stringify(responses.prepare.mock.calls[0][1]),
+      JSON.stringify(push.mock.calls[0][0]),
+    ]) {
+      expect(sent).toContain('<mitzo_message_reply>');
+      expect(sent).toContain('The earlier message being quoted');
+      expect(sent).toContain('Change of plan');
+    }
+    expect(chat.eventStore.getMessageReplyContext(sessionId, 'reply-interrupt')).toMatchObject({
+      messageId: 'reply-source',
+      text: 'The earlier message being quoted',
+    });
+
+    // An exact retry is recognised as the same admitted command.
+    await expect(
+      chat.interruptChat(
+        clientId,
+        'Change of plan',
+        undefined,
+        undefined,
+        'reply-interrupt',
+        undefined,
+        undefined,
+        undefined,
+        'reply-source',
+      ),
+    ).resolves.toBe(true);
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(responses.prepare).toHaveBeenCalledOnce();
+    expect(push).toHaveBeenCalledOnce();
+  });
+
   it('refuses unsupported Gemini images before durable admission, preparation or queue visibility', async () => {
     const push = vi.fn(),
       send = vi.fn(),

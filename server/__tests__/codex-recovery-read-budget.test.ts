@@ -8,6 +8,12 @@ import {
   settledNativeEffectCalls,
 } from '../codex-interrupted-effects.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
+import { RuntimeFailureSchema } from '@mitzo/protocol';
+import { SessionRuntimeError } from '../session-runtime-error.js';
+import {
+  runtimeFailureAttributes,
+  runtimeFailureDiagnostics,
+} from '../runtime-failure-diagnostics.js';
 
 const stores: CodexConversationStore[] = [];
 const roots: string[] = [];
@@ -403,8 +409,13 @@ it('verifies every terminal child turn and parent link before recovering a tree'
     'settled',
     'interrupted-child',
     'optional-child-error',
+    // Codex 0.171.0 reads an unloaded thread from stored metadata and reports
+    // its own id as sessionId. A transport restart (for example after a host
+    // tool admission timeout) leaves every thread cold; lineage proves the tree.
+    'cold-restart',
     'active',
     'foreign',
+    'loaded-own-session',
     'cycle',
     'cwd',
     'budget',
@@ -421,7 +432,12 @@ it('verifies every terminal child turn and parent link before recovering a tree'
         return {
           thread: {
             ...threads[threadId],
+            ...(variant === 'cold-restart' ? { sessionId: threadId } : {}),
             ...(threadId === 'child' && variant === 'foreign' ? { sessionId: 'foreign' } : {}),
+            // A loaded child must report the tree's session; its own id is not enough.
+            ...(threadId === 'child' && variant === 'loaded-own-session'
+              ? { sessionId: 'child', status: { type: 'idle' } }
+              : {}),
             ...(threadId === 'child' && variant === 'cycle' ? { parentThreadId: 'child' } : {}),
             ...(threadId === 'child' && variant === 'cwd' ? { cwd: '/other' } : {}),
             ...(threadId === 'child' && variant === 'active' ? { status: { type: 'active' } } : {}),
@@ -468,7 +484,9 @@ it('verifies every terminal child turn and parent link before recovering a tree'
       };
     });
     const result = observeNativeRecoveryTurn(request, 'app', target, true, guard, '/task');
-    if (['settled', 'interrupted-child', 'optional-child-error'].includes(variant)) {
+    if (
+      ['settled', 'interrupted-child', 'optional-child-error', 'cold-restart'].includes(variant)
+    ) {
       expect(settledNativeEffectCalls((await result).settledEffects!, 'app', target)).toEqual([
         expect.objectContaining({
           threadId: 'child',
@@ -483,6 +501,34 @@ it('verifies every terminal child turn and parent link before recovering a tree'
         ),
       ).toHaveLength(3);
     } else await expect(result).rejects.toThrow();
+    const identityCheck = {
+      foreign: 'child_session',
+      'loaded-own-session': 'child_session',
+      cwd: 'child_cwd',
+      cycle: 'lineage_cycle',
+    }[variant as string];
+    if (identityCheck) {
+      const error = await result.then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(error).toBeInstanceOf(SessionRuntimeError);
+      const failure = error as SessionRuntimeError;
+      expect(failure.code).toBe('provider_identity');
+      // The failing check reaches logs and spans only; the public runtimeFailure
+      // payload keeps its strict reviewed shape.
+      expect(runtimeFailureDiagnostics(failure)).toMatchObject({
+        failedCheck: `recovery.provider_identity.${identityCheck}`,
+      });
+      expect(runtimeFailureAttributes(failure)).toMatchObject({
+        'runtime.failure_code': 'provider_identity',
+        'runtime.failed_check': `recovery.provider_identity.${identityCheck}`,
+      });
+      expect(RuntimeFailureSchema.parse(failure.telemetry())).toEqual({
+        runtimeFailureCode: 'provider_identity',
+        diagnosticId: failure.diagnosticId,
+      });
+    }
     expect(
       request.mock.calls.every(([method]) =>
         ['thread/read', 'thread/turns/list', 'thread/items/list'].includes(method),

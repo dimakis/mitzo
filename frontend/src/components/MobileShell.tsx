@@ -4,6 +4,7 @@ import { useIsDesktop } from '../hooks/useMediaQuery';
 import { TabBar } from './TabBar';
 import { MitzoBrand } from './MitzoBrand';
 import { UiIcon } from './UiIcon';
+import { NativeAppUpdateNotice } from './NativeAppUpdateNotice';
 import { Link } from 'react-router-dom';
 import '../styles/header-actions.css';
 
@@ -19,12 +20,14 @@ const COLLECTION_ROUTES = new Set([
   '/more',
   '/mockups',
   '/sandboxes',
+  '/pull-requests',
   '/terminal',
   '/connections-access',
   '/connections',
   '/settings',
   '/settings/updates',
   '/settings/backups',
+  '/disk',
   '/settings/notifications',
   '/calendar',
   '/notifications',
@@ -55,6 +58,7 @@ function MobileShellLayout({ children }: { children: React.ReactNode }) {
   const collection =
     COLLECTION_ROUTES.has(location.pathname) ||
     location.pathname.startsWith('/todos/') ||
+    location.pathname.startsWith('/pull-requests/') ||
     location.pathname.startsWith('/briefings/') ||
     location.pathname.startsWith('/quotes/');
   if (!isDesktop && collection) {
@@ -87,6 +91,8 @@ function MobileShellLayout({ children }: { children: React.ReactNode }) {
             </Link>
           )}
         </header>
+        {/* Collection pages only: chats keep their screen for the conversation. */}
+        <NativeAppUpdateNotice />
         <div className="mobile-workspace-body">{children}</div>
         <TabBar />
       </div>

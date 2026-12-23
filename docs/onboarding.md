@@ -296,6 +296,19 @@ Roots appear as tabs in the file browser, letting you switch between repos witho
 
 When worktree isolation is enabled, every session creates a git worktree for each repo listed here (plus your primary `REPO_PATH`). This means Claude can work across multiple repos in a single session, each isolated to its own branch. Paths must be absolute and point to existing git repos.
 
+### Shared Rust caches (optional)
+
+```json
+"dependencyStore": {
+  "cargoRepositories": ["/Users/you/projects/rust-repo"]
+}
+```
+
+The host dependency-store job seeds a shared Rust toolchain and cargo download
+cache for each listed local Rust repository, so tasks clone them instead of
+downloading their own. Unlike `repos`, this creates no worktrees. See
+[the dependency store](operations/dependency-store.md#shared-rust-caches).
+
 ### Allowed paths
 
 ```json
@@ -515,6 +528,18 @@ npm run open:ios
 npm run deploy:ios
 ```
 
+### The app keeps its own web build
+
+The iOS app runs the web assets bundled into its TestFlight build. Deploying
+the server does not update it. (A browser tab reloads to the current release
+on its own.) When the app's build is an ancestor of the server's release
+commit (`GET /api/version/client?sha=…`, using the server's Git checkout), the
+phone's Today and other collection pages show **App update available**. The
+notice names the installed and current builds and points to the iOS TestFlight
+operator action (`scripts/operator-actions/ios-testflight.sh`). A build Git
+can't place (unknown, newer or diverged) shows nothing. Chats never show the
+notice.
+
 ### Xcode setup
 
 1. Open `frontend/ios/App/App.xcodeproj` in Xcode
@@ -535,6 +560,8 @@ The iOS app provides native push notifications, proper home-screen icon, and ful
 Mitzo reads your Cursor MCP config (`~/.cursor/mcp.json` by default, or `MCP_CONFIG_PATH`) and passes those servers to every Claude session. If you have Jira, GitLab, Slack, or other MCP servers configured in Cursor, they work in Mitzo automatically.
 
 The home screen shows which MCP servers are connected. Tool calls to MCP servers show up as tool pills in chat, just like built-in tools.
+
+Sessions (Claude and local Codex) receive only an allowlisted environment, not the Mitzo server's own environment. A stdio MCP server that needs a token or setting must declare it in its `env` block in the MCP config; it no longer inherits server variables such as `MITZO_*` settings or service tokens. Process basics, proxy and CA settings, and model routing variables still pass through (see `server/sdk-child-environment.ts`).
 
 MCP tools default to the `unknown` tier (always prompted). Use `toolTierOverrides` in `.mitzo.json` to promote trusted tools.
 

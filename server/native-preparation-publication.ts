@@ -20,6 +20,7 @@ import {
   type NativeExclusiveTreeRequest,
 } from './native-tree-publication.js';
 import type { QualifiedLocalRepositoryPublication } from './qualified-local-repository-task.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 export interface NativePreparationPublicationPlan {
   readonly version: 'prepared-repository-publication-v1';
@@ -285,7 +286,9 @@ function projectStandalonePlan(input: unknown): Readonly<NativePreparationPublic
   )
     throw unavailable();
   const deniedRoots = Object.freeze(
-    array(item.deniedRoots, 256).map((value) => (value === '/' ? '/' : path(value))),
+    array(item.deniedRoots, MAX_NATIVE_POLICY_ROOTS).map((value) =>
+      value === '/' ? '/' : path(value),
+    ),
   );
   const projectTree = (value: unknown, gitContainers = false) => {
     const tree = data(value, ['payload', 'entries']),
@@ -463,7 +466,9 @@ export function projectNativePreparationPublicationPlan(
   )
     throw unavailable();
   const deniedRoots = Object.freeze(
-    array(item.deniedRoots, 256).map((value) => (value === '/' ? '/' : path(value))),
+    array(item.deniedRoots, MAX_NATIVE_POLICY_ROOTS).map((value) =>
+      value === '/' ? '/' : path(value),
+    ),
   );
   if (Buffer.byteLength(JSON.stringify(deniedRoots)) > 65536) throw unavailable();
   const existingDirectories = Object.freeze(

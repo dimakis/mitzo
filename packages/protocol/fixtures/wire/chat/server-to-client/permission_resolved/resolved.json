@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "permission_resolved",
+  "source": "synthetic",
+  "description": "Approval was answered.",
+  "message": {
+    "type": "permission_resolved",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 25,
+    "permId": "perm-fixture-1"
+  }
+}

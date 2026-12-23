@@ -12,14 +12,21 @@ import {
   type RepositoryWorkspaceRestoration,
 } from './repository-workspace-restoration.js';
 import {
+  retireOwnedGitWorkspace,
   retireOwnedWorkspace,
+  currentRootIdentity,
+  isSameRootAcrossRestart,
+  restoreOwnedGitSnapshot,
   restoreWorkspaceArchive,
+  verifyGitSnapshotRestoration,
   verifyWorkspaceArchiveRestoration,
   removePreservedWorkspace,
   WorkspaceRetirementReceiptSchema,
+  type GitWorkspaceRetirementOwner,
   type WorkspaceRetirementReceipt,
   type WorkspaceRetirementOwner,
 } from './workspace-preservation.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
 import { CodexToolFailure } from './codex-tool-failure.js';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
@@ -108,17 +115,22 @@ import { mkdir, realpath, rm, readdir, lstat, open, statfs } from 'node:fs/promi
 import { join, resolve, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { AccountBindingSchema } from '@mitzo/protocol';
-import { isDeepStrictEqual } from 'node:util';
+import { execFile } from 'node:child_process';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { createLogger } from './logger.js';
 import type { SessionRuntimeBindingV2, AccountBinding } from '@mitzo/protocol';
+import { registerWorkspaceMutationSource } from './workspace-check-scope.js';
 import {
   canonicalRepositorySelection,
   GithubRepositoryPreviewSchema,
   inspectGithubRepositorySource,
   prepareGithubRepositorySource,
+  ResolvedRepositorySourceSchema,
   MAX_REPOSITORY_CHECKOUT_BYTES,
   RepositorySourceLimitError,
   RepositorySpaceError,
   type GithubRepositoryPreview,
+  type ResolvedRepositorySource,
 } from './github-repository-source.js';
 
 /** Fresh operator authority for explicit retirement. Native unused preparations
@@ -128,6 +140,8 @@ export interface RepositoryRetirementAuthorization {
   assertCurrent(record: Readonly<RepositoryWorkspace>): Promise<void>;
   assertUnusedNativePreparation?(record: Readonly<RepositoryWorkspace>): void;
   assertTaskStopped?(record: Readonly<RepositoryWorkspace>): void;
+  /** Why the task is retired (for example `chat-removal`); logged with the deletion. */
+  reason?: string;
 }
 export interface RepositoryWorkspace extends GithubRepositoryPreview {
   id: string;
@@ -135,6 +149,9 @@ export interface RepositoryWorkspace extends GithubRepositoryPreview {
   connectionRevision: number;
   binding: AccountBinding;
   featureBranch: string;
+  /** baseOid is the starting commit: the baseBranch tip unless `comparison`
+   * is present, when it is the reviewed head and comparison names the base
+   * tip, the merge base and the lead's branch for display. */
   state:
     | 'preview'
     | 'preparing'
@@ -403,6 +420,18 @@ function materializedOriginalFields(
   projection.materialized = { bytes, retainedFields };
   return retainedFields;
 }
+/** An expired retirement lease that never started an archive attempt: nothing
+ * was captured or removed, so the workspace is as resumable as before it. */
+function unusedRetirementLease(
+  retirement: NonNullable<RepositoryWorkspace['retirement']>,
+): boolean {
+  return (
+    retirement.disposition === 'retiring' &&
+    retirement.receipt.state === 'archiving' &&
+    !retirement.receipt.archiveAttempts?.length &&
+    retirement.expiresAt <= Date.now()
+  );
+}
 function primaryConversation(record: RepositoryWorkspace): string | null {
   if (!record.primaryDisposition) return record.conversationId ?? null;
   const disposition = primaryDispositionSchema.parse(record.primaryDisposition);
@@ -603,8 +632,24 @@ interface Dependencies {
   verify?: (record: RepositoryWorkspace, directory: string) => Promise<void>;
 }
 /** Durable preparations are bound to the exact selected AI account and GitHub connection revision. */
+const log = createLogger('repository-workspaces');
+
 export class RepositoryWorkspaces {
   private db: Database.Database;
+  /** Fixed SQL programs on the synchronous owner-fence reads, compiled once per
+   * connection. Only the compiled program is retained: every call still reads
+   * the current row and runs its own validation. Cleared on close. */
+  readonly #statements = new Map<string, Database.Statement>();
+  #statement(source: string): Database.Statement {
+    let statement = this.#statements.get(source);
+    if (!statement) {
+      statement = this.db.prepare(source);
+      this.#statements.set(source, statement);
+    }
+    return statement;
+  }
+  /** Every row this connection writes voids request-scoped workspace-check reuse. */
+  private unregisterWorkspaceMutations: () => void = () => {};
   private readonlyLedgerProjection?: { bytes: string; record: RepositoryWorkspace };
   private ordinaryWorkspaceCustody?: OrdinaryWorkspaceCustody;
   private activeOperations = 0;
@@ -663,6 +708,12 @@ export class RepositoryWorkspaces {
       this.db.close();
       throw error;
     }
+    // Only a fully initialized store joins the mutation stamp: a failed
+    // construction must never leave a reader on a closed connection.
+    const db = this.db;
+    this.unregisterWorkspaceMutations = registerWorkspaceMutationSource(
+      () => db.prepare('SELECT total_changes()').pluck().get() as number,
+    );
   }
   private ordinaryWorkspaceProvider() {
     this.assertAvailable();
@@ -1090,6 +1141,8 @@ export class RepositoryWorkspaces {
     return record;
   }
   close() {
+    this.unregisterWorkspaceMutations();
+    this.#statements.clear();
     this.db.close();
     this.readonlyLedgerProjection = undefined;
   }
@@ -1120,17 +1173,17 @@ export class RepositoryWorkspaces {
   }
   private assertNoOrdinaryPrimary(conversationId: string) {
     if (
-      this.db
-        .prepare('SELECT id FROM ordinary_workspaces WHERE conversation_id=?')
-        .get(conversationId)
+      this.#statement('SELECT id FROM ordinary_workspaces WHERE conversation_id=?').get(
+        conversationId,
+      )
     )
       throw Error('Ambiguous local workspace primary custody');
   }
   getForConversation(conversationId: string) {
     this.assertAvailable();
-    const row = this.db
-      .prepare('SELECT id FROM repository_workspaces WHERE conversation_id=?')
-      .get(conversationId) as { id: string } | undefined;
+    const row = this.#statement('SELECT id FROM repository_workspaces WHERE conversation_id=?').get(
+      conversationId,
+    ) as { id: string } | undefined;
     if (!row) return undefined;
     this.assertNoOrdinaryPrimary(conversationId);
     const record = this.getHostRecord(row.id);
@@ -1144,6 +1197,88 @@ export class RepositoryWorkspaces {
       ...record,
       ...(!record.localSource && !record.sourceReleased ? { seed: this.source(record) } : {}),
     };
+  }
+  /** The lead's live host checkout, when this conversation is the primary of a
+   * claimed, non-sandbox repository task workspace for `repository`. Source
+   * release only drops the controller seed, not the checkout: the lead's HEAD
+   * stays the consultation default until the workspace itself is retired.
+   * Returns undefined when the lead has no matching live checkout (a
+   * consultation without an explicit head then keeps the base-branch
+   * behaviour); throws only when a matching checkout exists but its HEAD
+   * cannot be read. */
+  async leadHostCheckout(conversationId: string, repository: string) {
+    this.assertAvailable();
+    const row = this.#statement('SELECT id FROM repository_workspaces WHERE conversation_id=?').get(
+      conversationId,
+    ) as { id: string } | undefined;
+    if (!row) return undefined;
+    const record = this.getHostRecord(row.id);
+    if (
+      primaryConversation(record) !== conversationId ||
+      record.repository !== canonicalRepositorySelection(repository) ||
+      record.sandbox ||
+      record.state !== 'claimed' ||
+      !record.taskIdentity ||
+      !record.directory
+    )
+      return undefined;
+    const read = async (...args: readonly string[]) => {
+      // The lead's checkout is agent-writable: match the host-side hardening
+      // every other git call uses, so no repository-controlled config, hook or
+      // replaced object can execute or rewrite what is read.
+      const { stdout } = await promisify(execFile)(
+        'git',
+        [
+          '-C',
+          record.directory!,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'core.fsmonitor=false',
+          '--no-pager',
+          ...args,
+        ],
+        {
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: process.env.HOME ?? '',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_NO_REPLACE_OBJECTS: '1',
+          },
+        },
+      );
+      return stdout.trim();
+    };
+    const directory = record.directory;
+    const featureBranch = record.taskIdentity.featureBranch;
+    try {
+      const headOid = await read('rev-parse', 'HEAD');
+      const headRef = await read('rev-parse', '--abbrev-ref', 'HEAD');
+      if (!/^[a-f0-9]{40}$/.test(headOid)) throw new Error('HEAD is not a commit');
+      if (headRef !== featureBranch)
+        throw new Error(`Lead branch is ${headRef}, expected ${featureBranch}`);
+      return {
+        repository: record.repository,
+        baseBranch: record.baseBranch,
+        headOid,
+        headRef,
+        directory,
+      };
+    } catch (cause) {
+      log.warn('Lead checkout head could not be read for a consultation default', {
+        code: 'lead_head_unreadable',
+        conversationId,
+        repository: record.repository,
+        err: cause,
+      });
+      throw new Error(
+        "The consultation head could not be read from the lead's live workspace checkout. Push the head to GitHub and pass headOid explicitly, then retry.",
+        { cause },
+      );
+    }
   }
   async validateHostTask(conversationId: string, directory: string) {
     return this.runOperation(async () => {
@@ -1352,7 +1487,9 @@ export class RepositoryWorkspaces {
         const uncertain =
           ['preparing', 'claiming'].includes(record.state) ||
           ['materializing', 'uncertain'].includes(record.pendingHostTask?.state ?? '') ||
-          (!!record.retirement && !['retired', 'restored'].includes(record.retirement.disposition));
+          (!!record.retirement &&
+            !['retired', 'restored'].includes(record.retirement.disposition) &&
+            !unusedRetirementLease(record.retirement));
         return {
           id: record.id,
           directory,
@@ -1403,12 +1540,19 @@ export class RepositoryWorkspaces {
       const record = JSON.parse(row.record) as RepositoryWorkspace;
       const archives = [
         record.retirement?.receipt.archive,
-        ...(record.restorations ?? []).map((restoration) => restoration.retirement.archive),
+        record.retirement?.receipt.snapshot,
+        ...(record.restorations ?? []).flatMap((restoration) => [
+          restoration.retirement.archive,
+          restoration.retirement.snapshot,
+        ]),
       ];
       for (const archive of archives)
         if (archive && !claims.some((claim) => claim.directory === archive.directory))
           claims.push({
-            id: record.id + ':archive:' + archive.sha256,
+            id:
+              record.id +
+              ':archive:' +
+              ('sha256' in archive ? archive.sha256 : archive.manifestSha256),
             directory: archive.directory,
             ownership: 'owned',
             state: 'resumable',
@@ -1420,6 +1564,65 @@ export class RepositoryWorkspaces {
           });
     }
     return claims;
+  }
+  /** Settled archive leftovers the retention policy may prune: interrupted
+   * attempts and restore scratch of finished operations, and archives superseded
+   * by a completed restoration. Never the current archive or snapshot of a
+   * retired workspace, and nothing of an operation that is still in progress. */
+  async archivePruneCandidates(): Promise<Array<{ directory: string; reason: string }>> {
+    this.assertAvailable();
+    const root = join(this.directory, 'archives');
+    const rows = this.db
+      .prepare('SELECT record FROM repository_workspaces LIMIT 10001')
+      .all() as Array<{ record: string }>;
+    if (rows.length > 10000) throw Error('Workspace claim inventory exceeds its bounded limit');
+    const candidates: Array<{ directory: string; reason: string }> = [];
+    const children = (directory: string) =>
+      readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+    const visit = async (receipt: WorkspaceRetirementReceipt, kept: string | undefined) => {
+      const operation = join(root, receipt.operationId);
+      if (receipt.archive?.directory === operation) {
+        // Legacy layout: the operation directory is itself the archive.
+        if (!kept) candidates.push({ directory: operation, reason: 'superseded-by-restoration' });
+        return;
+      }
+      const retained = receipt.snapshot?.directory ?? receipt.archive?.directory;
+      for (const child of await children(operation)) {
+        if (!child.isDirectory()) continue;
+        const directory = join(operation, child.name);
+        if (directory === kept) {
+          for (const inner of await children(directory))
+            if (inner.isDirectory() && inner.name.startsWith('restore-attempt-'))
+              candidates.push({
+                directory: join(directory, inner.name),
+                reason: 'restore-scratch',
+              });
+        } else
+          candidates.push({
+            directory,
+            reason: directory === retained ? 'superseded-by-restoration' : 'interrupted-attempt',
+          });
+      }
+    };
+    for (const row of rows) {
+      const record = JSON.parse(row.record) as RepositoryWorkspace;
+      const retirement = record.retirement;
+      if (!retirement || !['retired', 'restored'].includes(retirement.disposition)) continue;
+      const current = retirement.receipt;
+      await visit(
+        current,
+        retirement.disposition === 'retired'
+          ? (current.snapshot?.directory ?? current.archive?.directory)
+          : undefined,
+      );
+      for (const restoration of record.restorations ?? [])
+        if (restoration.retirement.operationId !== current.operationId)
+          await visit(restoration.retirement, undefined);
+    }
+    return candidates;
   }
   async discard(
     id: string,
@@ -1455,7 +1658,6 @@ export class RepositoryWorkspaces {
             record.state !== 'claimed' ||
             record.sandbox ||
             !record.taskIdentity ||
-            record.taskIdentity.linkedGit ||
             !record.conversationId ||
             primaryConversation(record) !== record.conversationId ||
             this.getForConversation(record.conversationId)?.id !== record.id
@@ -1539,9 +1741,16 @@ export class RepositoryWorkspaces {
         throw Error('Workspace retirement lease is still active');
       const previous =
         record.retirement?.disposition === 'restored' ? undefined : record.retirement?.receipt;
-      const info = previous
+      const recorded = previous
         ? previous.rootIdentity
         : (task?.root ?? (await lstat(path).then((value) => ({ dev: value.dev, ino: value.ino }))));
+      if (!recorded) throw Error('Workspace retirement root identity unavailable');
+      // Nothing was captured under a receipt still archiving without attempts, so
+      // its identity may follow a restart's device renumbering like a fresh one.
+      const info =
+        !previous || (previous.state === 'archiving' && !previous.archiveAttempts?.length)
+          ? await currentRootIdentity(path, recorded)
+          : recorded;
       if (
         kind === 'unused' &&
         !record.localSource &&
@@ -1552,17 +1761,18 @@ export class RepositoryWorkspaces {
         throw Error('Unused source custody changed before retirement');
       await externalCurrent();
       const leaseId = randomUUID();
-      const initial: WorkspaceRetirementReceipt =
-        previous ??
-        WorkspaceRetirementReceiptSchema.parse({
-          version: 1,
-          operationId: randomUUID(),
-          workspaceId: id,
-          directory: path,
-          rootIdentity: info,
-          state: 'archiving',
-        });
+      const initial: WorkspaceRetirementReceipt = previous
+        ? { ...previous, rootIdentity: info }
+        : WorkspaceRetirementReceiptSchema.parse({
+            version: 1,
+            operationId: randomUUID(),
+            workspaceId: id,
+            directory: path,
+            rootIdentity: info,
+            state: 'archiving',
+          });
       const original = JSON.stringify(record);
+      const beforeLease = record;
       record = {
         ...record,
         retirement: {
@@ -1575,6 +1785,25 @@ export class RepositoryWorkspaces {
         },
       };
       this.save(record, original);
+      // A refusal before the first archive attempt captured and changed nothing:
+      // put the record back rather than leave a lease that reads as uncertain.
+      const releaseUnusedLease = async (error: unknown): Promise<never> => {
+        const receipt = record.retirement?.receipt;
+        if (receipt?.state === 'archiving' && !receipt.archiveAttempts?.length)
+          try {
+            this.save(beforeLease, JSON.stringify(record));
+          } catch (cleanup: unknown) {
+            // The original refusal stays the error; an unreleased lease expires
+            // and is resumable, so record the cleanup failure and go on.
+            log.warn('retirement lease not released', {
+              workspaceId: id,
+              code: 'retirement_lease_release_failed',
+              error:
+                cleanup instanceof Error ? cleanup.message.split('\n')[0].slice(0, 200) : 'unknown',
+            });
+          }
+        throw error;
+      };
       const assertCurrent = async () => {
         await externalCurrent();
         if (
@@ -1588,6 +1817,44 @@ export class RepositoryWorkspaces {
       await assertCurrent();
       await mkdir(archiveRoot, { recursive: true, mode: 0o700 });
       await assertCurrent();
+      const recordReceipt = async (receipt: WorkspaceRetirementReceipt) => {
+        await assertCurrent();
+        const original = JSON.stringify(record);
+        const checked = WorkspaceRetirementReceiptSchema.parse(receipt);
+        record = {
+          ...record,
+          ...(checked.state === 'retired' && kind === 'unused'
+            ? { state: 'discarded' as const }
+            : {}),
+          retirement: {
+            version: 1,
+            leaseId,
+            expiresAt: Date.now() + 300000,
+            receipt: checked,
+            kind,
+            disposition: checked.state === 'retired' ? 'retired' : 'retiring',
+          },
+        };
+        this.save(record, original);
+      };
+      // Used tasks (independent or linked) keep only a Git bundle/patch snapshot
+      // and are deleted. A retirement begun as a byte archive finishes that way.
+      if (kind === 'task' && !previous?.archive) {
+        await retireOwnedGitWorkspace(
+          Object.freeze<GitWorkspaceRetirementOwner>({
+            operationId: initial.operationId,
+            workspaceId: id,
+            directory: path,
+            rootIdentity: initial.rootIdentity,
+            archiveRoot,
+            previousReceipt: previous && initial,
+            assertCurrent,
+            record: recordReceipt,
+            reason: authority?.reason ?? 'task-retirement',
+          }),
+        ).catch(releaseUnusedLease);
+        return;
+      }
       await retireOwnedWorkspace(
         Object.freeze<WorkspaceRetirementOwner>({
           operationId: initial.operationId,
@@ -1595,35 +1862,16 @@ export class RepositoryWorkspaces {
           directory: path,
           rootIdentity: initial.rootIdentity,
           archiveRoot,
-          previousReceipt: previous,
+          previousReceipt: previous && initial,
           assertCurrent,
-          record: async (receipt: WorkspaceRetirementReceipt) => {
-            await assertCurrent();
-            const original = JSON.stringify(record);
-            const checked = WorkspaceRetirementReceiptSchema.parse(receipt);
-            record = {
-              ...record,
-              ...(checked.state === 'retired' && kind === 'unused'
-                ? { state: 'discarded' as const }
-                : {}),
-              retirement: {
-                version: 1,
-                leaseId,
-                expiresAt: Date.now() + 300000,
-                receipt: checked,
-                kind,
-                disposition: checked.state === 'retired' ? 'retired' : 'retiring',
-              },
-            };
-            this.save(record, original);
-          },
+          record: recordReceipt,
           remove: async (expected, archive) => {
             await assertCurrent();
             await removePreservedWorkspace(path, expected, archive);
             await assertCurrent();
           },
         }),
-      );
+      ).catch(releaseUnusedLease);
     });
   }
   /** Explicit restoration reuses the same conversation/cwd and appends current
@@ -1655,9 +1903,9 @@ export class RepositoryWorkspaces {
       const previousTaskIdentity = structuredClone(record.taskIdentity);
       const receipt = WorkspaceRetirementReceiptSchema.parse(record.retirement.receipt);
       if (
-        !receipt.archive ||
+        (!receipt.archive && !receipt.snapshot) ||
         receipt.directory !== record.directory ||
-        !isDeepStrictEqual(receipt.rootIdentity, previousTaskIdentity.root)
+        !isSameRootAcrossRestart(receipt.rootIdentity, previousTaskIdentity.root)
       )
         throw Error('Archived task receipt identity changed');
       if ((record.restorations?.length ?? 0) >= 32)
@@ -1675,6 +1923,24 @@ export class RepositoryWorkspaces {
       };
       await externalCurrent();
       const reconciling = record.retirement.disposition === 'restoring';
+      // Git snapshots (bundle/patch) and legacy byte archives restore the same way:
+      // private scratch, journalled identity, exclusive publication.
+      const verifyRestoration = () =>
+        receipt.snapshot
+          ? verifyGitSnapshotRestoration(receipt.snapshot, receipt.directory)
+          : verifyWorkspaceArchiveRestoration(receipt.archive!, receipt.directory);
+      // Restore from the retained prepared source when it is still present, so
+      // restoration stays local unless the bundle's base is newer than it.
+      const localSource = this.source(record);
+      const restoreInto = (attempt: Parameters<typeof restoreOwnedGitSnapshot>[2]) =>
+        receipt.snapshot
+          ? restoreOwnedGitSnapshot(
+              receipt.snapshot,
+              receipt.directory,
+              attempt,
+              existsSync(join(localSource, '.git')) ? { source: localSource } : {},
+            )
+          : restoreWorkspaceArchive(receipt.archive!, receipt.directory, attempt);
       if (!reconciling && existsSync(receipt.directory))
         throw Error('An existing directory requires its original restoration journal');
       if ((record.retirement.restorationAttempts?.length ?? 0) >= 100)
@@ -1715,9 +1981,9 @@ export class RepositoryWorkspaces {
         if (!publication)
           throw Error('Existing restoration requires its journalled publication identity');
         publicationRoot = publication.rootIdentity;
-        await verifyWorkspaceArchiveRestoration(receipt.archive, receipt.directory);
+        await verifyRestoration();
       } else
-        await restoreWorkspaceArchive(receipt.archive, receipt.directory, {
+        await restoreInto({
           id: leaseId,
           assertCurrent: current,
           recordPrepared: async (rootIdentity) => {
@@ -1746,7 +2012,7 @@ export class RepositoryWorkspaces {
       await current();
       if (!publicationRoot || !isDeepStrictEqual(restored.root, publicationRoot))
         throw Error('Journalled restoration publication identity changed');
-      await verifyWorkspaceArchiveRestoration(receipt.archive, receipt.directory);
+      await verifyRestoration();
       await current();
       const taskIdentity = {
         ...restored,
@@ -1788,6 +2054,25 @@ export class RepositoryWorkspaces {
   get(id: string): RepositoryWorkspace {
     this.assertAvailable();
     return this.getHostRecord(id);
+  }
+  /** A claimed, used task that retireTask can retire; undefined for any other
+   * allocation (ordinary workspaces, previews, sandboxes or unknown IDs). */
+  retirableTask(id: string): RepositoryWorkspace | undefined {
+    this.assertAvailable();
+    const exists = this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id);
+    if (!exists) return undefined;
+    const record = this.getHostRecord(id);
+    const retiring =
+      !!record.retirement &&
+      record.retirement.disposition !== 'restored' &&
+      !unusedRetirementLease(record.retirement);
+    return record.state === 'claimed' &&
+      !record.sandbox &&
+      !!record.taskIdentity &&
+      !!record.conversationId &&
+      !retiring
+      ? record
+      : undefined;
   }
   /** Private live completed-turn composition; no native registration/admission. */
   async capturePreparedRepositoryTransition(
@@ -2779,6 +3064,7 @@ export class RepositoryWorkspaces {
     signal: AbortSignal,
     ordinaryRuntime?: OrdinaryRepositoryRuntimeSelection,
     requestId?: string,
+    resolvedSource?: ResolvedRepositorySource,
   ) {
     return this.runOperation(async () => {
       // Persist the caller-known identity in this existing owner row. Snapshot
@@ -2791,11 +3077,34 @@ export class RepositoryWorkspaces {
           ? undefined
           : OrdinaryRepositoryRuntimeSelectionSchema.parse(ordinaryRuntime);
       const repository = canonicalRepositorySelection(selected);
+      // A resolved head pins the reviewer's checkout to the lead's commit and
+      // skips the default-branch REST inspect; the head and comparison join
+      // the preview intent so a retried preview cannot silently swap heads.
+      const resolved =
+        resolvedSource === undefined
+          ? undefined
+          : ResolvedRepositorySourceSchema.parse(resolvedSource);
+      if (resolved) {
+        if (canonicalRepositorySelection(resolved.repository) !== repository)
+          throw new Error('Repository preview selection changed');
+        // A head ref equal to the base branch carries no display value.
+        if (resolved.headRef === resolved.baseBranch) resolved.headRef = undefined;
+      }
       const fingerprint = ordinaryPreparationFingerprint({
         binding,
         connectionId,
         repository,
         ordinaryRuntime: ordinaryRuntime ?? null,
+        ...(resolved
+          ? {
+              head: {
+                headOid: resolved.headOid,
+                baseTipOid: resolved.baseTipOid,
+                mergeBaseOid: resolved.mergeBaseOid,
+                headRef: resolved.headRef ?? null,
+              },
+            }
+          : {}),
       });
       const assertIntent = (record: RepositoryWorkspace) => {
         if (
@@ -2805,6 +3114,15 @@ export class RepositoryWorkspaces {
           record.connectionId !== connectionId ||
           record.repository !== repository ||
           !isDeepStrictEqual(record.binding, binding) ||
+          (resolved
+            ? record.baseOid !== resolved.headOid ||
+              record.baseBranch !== resolved.baseBranch ||
+              !isDeepStrictEqual(record.comparison, {
+                baseTipOid: resolved.baseTipOid,
+                mergeBaseOid: resolved.mergeBaseOid,
+                ...(resolved.headRef ? { headRef: resolved.headRef } : {}),
+              })
+            : record.comparison !== undefined) ||
           (ordinaryRuntime === undefined
             ? record.ordinaryPreparation !== undefined
             : !record.ordinaryPreparation ||
@@ -2833,9 +3151,22 @@ export class RepositoryWorkspaces {
         if (retained) return recover(this.getHostRecord(id));
       }
       const authorized = await this.deps.authorize(binding, connectionId, repository, signal);
-      const preview = GithubRepositoryPreviewSchema.parse(
-        await (this.deps.inspect ?? inspectGithubRepositorySource)(repository, signal),
-      );
+      // A resolved head already knows the base branch and its tip: no REST
+      // inspect runs, so the reviewer's preview never silently lands on main.
+      const preview: GithubRepositoryPreview = resolved
+        ? {
+            repository,
+            baseBranch: resolved.baseBranch,
+            baseOid: resolved.headOid,
+            comparison: {
+              baseTipOid: resolved.baseTipOid,
+              mergeBaseOid: resolved.mergeBaseOid,
+              ...(resolved.headRef ? { headRef: resolved.headRef } : {}),
+            },
+          }
+        : GithubRepositoryPreviewSchema.parse(
+            await (this.deps.inspect ?? inspectGithubRepositorySource)(repository, signal),
+          );
       if (preview.repository !== repository)
         throw new Error('Repository preview selection changed');
       const record: RepositoryWorkspace = {
@@ -2876,6 +3207,9 @@ export class RepositoryWorkspaces {
   async prepare(id: string, binding: AccountBinding, signal: AbortSignal) {
     return this.runOperation(async () => {
       const record = this.get(id);
+      // Refuse before the preparation journal moves: a clone that fills the disk
+      // midway leaves an uncertain allocation behind.
+      assertDiskSpaceForAllocation('workspace', this.directory);
       if (record.retirement && record.retirement.disposition !== 'restored')
         throw Error('Repository preparation is retiring');
       const originalRecord = JSON.stringify(record);
@@ -2901,7 +3235,12 @@ export class RepositoryWorkspaces {
       try {
         await mkdir(join(this.directory, id), { mode: 0o700 });
         await (this.deps.prepare ?? prepareGithubRepositorySource)(
-          { repository: record.repository, baseBranch: record.baseBranch, baseOid: record.baseOid },
+          {
+            repository: record.repository,
+            baseBranch: record.baseBranch,
+            baseOid: record.baseOid,
+            ...(record.comparison ? { comparison: record.comparison } : {}),
+          },
           this.source(record),
           record.featureBranch,
           signal,
@@ -3008,9 +3347,9 @@ export class RepositoryWorkspaces {
     return descriptor;
   }
   private getHostRecord(id: string): RepositoryWorkspace {
-    const row = this.db
-      .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
-      .get(id) as { record: string; conversation_id: string | null } | undefined;
+    const row = this.#statement(
+      'SELECT record, conversation_id FROM repository_workspaces WHERE id=?',
+    ).get(id) as { record: string; conversation_id: string | null } | undefined;
     if (!row) throw new Error('Host repository reservation unavailable');
     const parsed: unknown = JSON.parse(row.record);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -3024,9 +3363,9 @@ export class RepositoryWorkspaces {
    * Every call still reads SQL and checks its current identity/pointer. Public
    * mutable row reads keep the original fresh JSON.parse path above. */
   private getReadonlyHostRecord(id: string): RepositoryWorkspace {
-    const row = this.db
-      .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
-      .get(id) as { record: string; conversation_id: string | null } | undefined;
+    const row = this.#statement(
+      'SELECT record, conversation_id FROM repository_workspaces WHERE id=?',
+    ).get(id) as { record: string; conversation_id: string | null } | undefined;
     if (!row) throw new Error('Host repository reservation unavailable');
     const retained =
       typeof row.record === 'string' && this.readonlyLedgerProjection?.bytes === row.record
@@ -4134,6 +4473,9 @@ export class RepositoryWorkspaces {
       await this.assertHostSource(record, signal);
       await this.assertHostRoot(descriptor.hostReservation);
       signal.throwIfAborted();
+      // Only a new checkout allocates disk: resuming a claimed task stays possible
+      // below the floor. Refuse before the claim journal moves.
+      assertDiskSpaceForAllocation('workspace', expected.taskRoot);
       const claiming: RepositoryWorkspace = { ...record, state: 'claiming' };
       this.db
         .transaction(() => {
@@ -4262,6 +4604,8 @@ export class RepositoryWorkspaces {
       // Reserve ownership before any task copy. A failed copy retains this conversation's identity.
       if (this.get(id).state !== 'ready')
         throw new Error('Repository preparation already reserved');
+      // A host copy is refused below the free-space floor before the claim journal moves.
+      if (!sandbox) assertDiskSpaceForAllocation('workspace', taskRoot);
       const originalRecord = JSON.stringify(record);
       record.state = 'claiming';
       record.conversationId = conversationId;

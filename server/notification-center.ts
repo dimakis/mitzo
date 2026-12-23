@@ -6,15 +6,34 @@ import type {
   PermissionRequest,
 } from '@mitzo/protocol';
 import { hasPending, onPermissionLifecycle } from './permissions.js';
-import { NotificationStore } from './notification-store.js';
+import {
+  NotificationStore,
+  isStoppedChatNotificationId,
+  stoppedChatNotificationId,
+  type ChatProgress,
+} from './notification-store.js';
 import { createLogger } from './logger.js';
 import { registerPermissionNotificationOwner } from '@mitzo/harness';
 import * as ntfy from './notify.js';
 import * as pushover from './pushover.js';
 const log = createLogger('notifications');
+/** The delivery sweep runs Needs-you hygiene at most this often. */
+const STALE_SWEEP_MS = 60_000;
 // Allow an overnight quiet-hours delay, but never replay old completion banners.
 const COMPLETION_PUSH_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const TEST_PUSH_MAX_AGE_MS = 5 * 60 * 1000;
+const INBOX_SWEEP_MS = 30 * 1000;
+/** Every 20th sweep (10 minutes) rescans all sources regardless of stamps. */
+const INBOX_FULL_SWEEP_EVERY = 20;
+/** Filesystem messages embed absolute (possibly private) paths: log only the
+ * error class and errno code. */
+export function errorDiagnostic(error: unknown): { errorName: string; errorCode: string } {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    errorName: error instanceof Error ? error.name : typeof error,
+    errorCode: typeof code === 'string' ? code : 'unknown',
+  };
+}
 export interface NotificationPush {
   title: string;
   body: string;
@@ -35,6 +54,9 @@ interface Dependencies {
   devices: () => number;
   badge?: (count: number) => Promise<'accepted' | 'failed' | 'unavailable'>;
   sessionTitle: (id: string) => string | undefined;
+  /** Retires stale Needs-you rows at reconcile (NotificationStore.retireStale);
+   * without it nothing is retired by chat state. */
+  chatProgress?: ChatProgress;
 }
 /** Find the next local minute outside quiet hours, including DST transitions. */
 export function nextDeliveryAt(prefs: NotificationPreferences, now: number): number | null {
@@ -63,6 +85,10 @@ export class NotificationCenter {
   private timer?: ReturnType<typeof setInterval>;
   private resolutionRefresh?: ReturnType<typeof setImmediate>;
   private flushing = false;
+  /** Last Needs-you hygiene pass (retireStale); every read runs one. */
+  private retiredAt = 0;
+  private retireFailing = false;
+  private unavailableChats = '';
   private pendingBadges = 0;
   private released = false;
   private sourceScans = 0;
@@ -82,15 +108,34 @@ export class NotificationCenter {
   private badgeRetryAt?: number;
   private inboxReconciler?: () => boolean;
   private asyncInboxReconciler?: () => Promise<boolean>;
-  setAsyncInboxReconciler(reconcile: () => Promise<boolean>): void {
+  private inboxRefresher?: () => Promise<boolean>;
+  private inboxSweep?: ReturnType<typeof setInterval>;
+  private inboxSweeps = 0;
+  /** `reconcile` always rescans sources (mutations); `refresh` rescans only
+   * when they changed since the last reconciliation (reads). */
+  setAsyncInboxReconciler(
+    reconcile: () => Promise<boolean>,
+    refresh: () => Promise<boolean> = reconcile,
+  ): void {
     this.assertAvailable();
     this.asyncInboxReconciler = reconcile;
+    this.inboxRefresher = refresh;
+    // Registered after start(): build the projection now rather than at the
+    // next full sweep.
+    if (this.inboxSweep) this.sweepInbox(true);
+  }
+  /** Read path: bring the Inbox projection current without a full rescan. */
+  refreshInbox(): Promise<void> {
+    return this.runInboxReconciler(this.inboxRefresher);
   }
   async reconcileAsync(): Promise<void> {
+    return this.runInboxReconciler(this.asyncInboxReconciler);
+  }
+  private async runInboxReconciler(run?: () => Promise<boolean>): Promise<void> {
     this.assertAvailable();
     this.sourceScans++;
     try {
-      const changed = await this.asyncInboxReconciler?.();
+      const changed = await run?.();
       this.assertAvailable();
       if (changed) this.changed();
     } finally {
@@ -113,13 +158,16 @@ export class NotificationCenter {
       if (this.released) return;
       if (event.type === 'requested') this.permission(event.request);
       else {
-        store.resolvePermission(event.permId, event.resolution);
+        store.resolvePermission(event.permId, event.resolution, Date.now(), {
+          cancelled: event.cancelled === true,
+        });
         log.info('Approval notification resolved', {
           stage: 'notification_resolution',
           code: 'approval_notification_resolved',
           notificationId: `permission:${event.permId}`,
           permId: event.permId,
           resolution: event.resolution,
+          ...(event.cancelled ? { cancelled: true } : {}),
         });
         // Persist authority immediately, but keep feed scans and notification
         // delivery off the approval response stack. Concurrent resolutions need
@@ -184,10 +232,45 @@ export class NotificationCenter {
       );
     }, 1000);
     this.timer.unref();
+    // Keep the Inbox projection warm off the request path: build it at startup,
+    // pick up changed sources between reads, and periodically rescan everything
+    // (archived in-place edits, privacy relaxations). Reads never wait on it
+    // while their sources are unchanged.
+    if (!this.inboxSweep) {
+      this.sweepInbox(true);
+      this.inboxSweep = setInterval(
+        () => this.sweepInbox(++this.inboxSweeps % INBOX_FULL_SWEEP_EVERY === 0),
+        INBOX_SWEEP_MS,
+      );
+      this.inboxSweep.unref();
+    }
     this.changed();
+  }
+  private sweepInbox(full: boolean): void {
+    if (!this.asyncInboxReconciler || this.released) return;
+    void (full ? this.reconcileAsync() : this.refreshInbox()).catch((error: unknown) =>
+      log.warn('Inbox background reconciliation failed', {
+        stage: 'inbox_background_reconcile',
+        code: 'inbox_background_reconcile_failed',
+        full,
+        ...errorDiagnostic(error),
+      }),
+    );
+  }
+  /**
+   * Graceful shutdown: stop observing approval lifecycle before sessions are
+   * aborted. Shutdown aborts are reported as cancellations, which would read as
+   * the operator stopping each pending question. Left unresolved here, they are
+   * reconciled as expired at the next startup, so a question stays unanswered
+   * in Needs you. Idempotent; close() still releases everything.
+   */
+  releasePermissionLifecycle(): void {
+    this.unsubscribe();
+    this.unsubscribe = () => {};
   }
   close(): void {
     clearInterval(this.timer);
+    clearInterval(this.inboxSweep);
     clearImmediate(this.resolutionRefresh);
     this.resolutionRefresh = undefined;
     this.unsubscribe();
@@ -240,6 +323,124 @@ export class NotificationCenter {
       sessionId,
       expiresAt,
     });
+  }
+  /** A chat stopped mid-turn: it needs the operator to continue (Needs you,
+   * pushed regardless of the completion preference). */
+  stoppedChat({
+    commandId,
+    ...input
+  }: {
+    sessionId: string;
+    commandId: string;
+    relatedSessionId?: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      id: stoppedChatNotificationId(input.sessionId, commandId),
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert',
+        severity: 'warning',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveStoppedChat(sessionId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveStoppedChat(sessionId)) this.changed();
+  }
+  /** FYI: a seat worker's read-only reviewer started without a card. It stays
+   * in Needs you (linked to the proposer, so the seat lists it) until the
+   * reviewer ends; the operator can open it to stop it. */
+  reviewerAutoStarted({
+    proposalId,
+    ...input
+  }: {
+    proposalId: string;
+    sessionId: string;
+    relatedSessionId: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      id: reviewerAutoStartNotificationId(proposalId),
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['reviewer-auto-start'],
+        category: 'report',
+        severity: 'info',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveReviewerAutoStart(proposalId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveInbox(reviewerAutoStartNotificationId(proposalId))) this.changed();
+  }
+  /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
+  seatBindingRequest(input: {
+    requestId: string;
+    sessionId: string;
+    seatTitle: string;
+    role: 'term' | 'worker';
+  }): void {
+    this.publish({
+      id: `seat-binding:${input.requestId}`,
+      kind: 'approval',
+      title:
+        input.role === 'term'
+          ? `Make this chat the ${input.seatTitle} term?`
+          : `Register this chat as a ${input.seatTitle} worker?`,
+      body: 'Open the chat to approve or decline. Nothing changes until you decide.',
+      sessionId: input.sessionId,
+    });
+  }
+  /** PR Watch asks to add a pushed repository to the read-only GitHub connection. */
+  prWatchCoverageRequest(input: {
+    requestId: string;
+    sessionId: string;
+    repository: string;
+    expiresAt: number;
+  }): void {
+    this.publish({
+      id: `pr-watch-coverage:${input.requestId}`,
+      kind: 'approval',
+      title: `Add ${input.repository} to the read-only GitHub connection?`,
+      body: 'PR Watch could then read its pull requests, and chats on that connection could check it out. Decide in All pull requests or this chat’s Links & access; nothing changes until you do.',
+      sessionId: input.sessionId,
+      expiresAt: input.expiresAt,
+    });
+  }
+  resolvePrWatchCoverageRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied' | 'expired',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`pr-watch-coverage:${requestId}`, sessionId, resolution))
+      this.changed();
+  }
+  resolveSeatBindingRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
+      this.changed();
+  }
+  /** An archived or deleted chat's unanswered questions leave Needs you. */
+  clearUnanswered(sessionId?: string): void {
+    this.assertAvailable();
+    if (this.store.clearUnanswered(sessionId)) this.changed();
   }
   resolveSeatAccessRequest(
     sessionId: string,
@@ -310,6 +511,46 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.inboxReconciler?.()) this.changed();
     if (this.store.reconcilePermissions(hasPending)) this.changed();
+    this.retireStale();
+  }
+  /** A chat-state read failure never fails the feed: the rows stay listed
+   * and the failure is reported. */
+  private retireStale(): void {
+    const chatProgress = this.deps.chatProgress;
+    if (!chatProgress) return;
+    this.retiredAt = Date.now();
+    try {
+      const { unavailable, ...retired } = this.store.retireStale(chatProgress);
+      if (retired.chatGone + retired.superseded + retired.ttl) {
+        log.info('Stale Needs you rows retired', {
+          stage: 'needs_you_hygiene',
+          code: 'needs_you_stale_retired',
+          ...retired,
+        });
+        this.changed();
+      }
+      this.retireFailing = false;
+      // A chat whose state cannot be read keeps its rows; report each new set once.
+      const key = [...unavailable].sort().join(',');
+      if (key && key !== this.unavailableChats)
+        log.warn('Needs you chat state unavailable; its rows were kept', {
+          stage: 'needs_you_hygiene',
+          code: 'needs_you_chat_state_unavailable',
+          sessionIds: unavailable.slice(0, 20),
+          count: unavailable.length,
+        });
+      this.unavailableChats = key;
+    } catch (error) {
+      // Every read retries; report the first failure, not each read.
+      if (this.retireFailing) return;
+      this.retireFailing = true;
+      log.warn('Stale Needs you rows not retired', {
+        stage: 'needs_you_hygiene',
+        code: 'needs_you_retire_failed',
+        errorType: error instanceof Error ? error.name : 'non-Error',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   feed(filter: Parameters<NotificationStore['feed']>[0], limit?: number, offset?: number) {
     this.reconcile();
@@ -319,8 +560,12 @@ export class NotificationCenter {
       delivery: { configured: this.deps.configured(), registeredDevices: this.deps.devices() },
     };
   }
+  /** Per-kind push preference. Quiet hours apply to every push at delivery. */
   private enabled(item: MitzoNotification): boolean {
     const prefs = this.store.preferences();
+    // A stopped chat is not a turn completion: it is often the only signal
+    // that work halted, so the completion preference never silences it.
+    if (isStoppedChatNotificationId(item.id)) return true;
     return item.kind === 'approval'
       ? prefs.approvals
       : item.kind === 'question'
@@ -337,6 +582,8 @@ export class NotificationCenter {
     this.flushing = true;
     try {
       if (this.store.reconcilePermissions(hasPending)) this.changed();
+      // Without a read, the badge still drops a stale row within a minute.
+      if (Date.now() - this.retiredAt >= STALE_SWEEP_MS) this.retireStale();
       if (
         this.badgeRetryAt !== undefined &&
         this.badgeRetryAt <= Date.now() &&
@@ -524,6 +771,32 @@ export function recordTurnFailureNotification(
   } catch (err) {
     log.warn('could not record failure notification', { error: String(err) });
   }
+}
+
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordStoppedChatNotification(
+  input: Parameters<NotificationCenter['stoppedChat']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.stoppedChat(input);
+}
+export function resolveStoppedChatNotification(sessionId: string): void {
+  current?.resolveStoppedChat(sessionId);
+}
+
+export function reviewerAutoStartNotificationId(proposalId: string): string {
+  return `reviewer-auto-start:${proposalId}`;
+}
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordReviewerAutoStartNotification(
+  input: Parameters<NotificationCenter['reviewerAutoStarted']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.reviewerAutoStarted(input);
+}
+export function resolveReviewerAutoStartNotification(proposalId: string): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.resolveReviewerAutoStart(proposalId);
 }
 
 export function recordSeatAccessNotification(

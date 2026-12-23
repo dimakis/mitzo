@@ -32,6 +32,7 @@ interface Dependencies {
     | 'getSessionEventCursor'
     | 'getSessionEventsInRange'
     | 'getOrdinaryLocalVertexCustody'
+    | 'getOrdinaryInitialCommandId'
     | 'getSendCommand'
     | 'upsertSession'
   >;
@@ -158,6 +159,11 @@ export function createSessionTranscriptReader(read: Dependencies) {
       const session = store.getSession(sessionId);
       if (session?.accountBinding?.provider === 'anthropic-claude') {
         const custody = store.getOrdinaryLocalVertexCustody(sessionId);
+        // A chat Mitzo created whose first command never reached Claude (for
+        // example its workspace was refused below the free-space floor) has no
+        // account history yet. It reads as empty, so the chat shows its retained
+        // send failure instead of "Could not load this conversation".
+        if (!custody && store.getOrdinaryInitialCommandId(sessionId)) return [];
         if (
           !custody ||
           !('kind' in custody.credentialAuthority) ||

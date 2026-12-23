@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "reconnect_snapshot_confirmed",
+  "source": "synthetic",
+  "description": "Server confirmed the applied snapshot.",
+  "message": {
+    "type": "reconnect_snapshot_confirmed",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "cursor": 12,
+    "offerId": "00000000-0000-4000-8000-00000000b001"
+  }
+}

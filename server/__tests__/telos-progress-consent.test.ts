@@ -74,8 +74,17 @@ it.each(['agent', 'auto'] as const)(
       expect(await pending).toMatchObject({ behavior: 'allow' });
       f.sent.splice(0);
     }
-    // An item-scoped save key is reused only for that exact key.
+    // Auto admits document saves by mode; Agent keeps the item-scoped card below.
     const save = { key: 'telos-save:item-assignment', assertCurrent: () => {} };
+    if (mode === 'auto') {
+      expect(await decide('TelosSaveArtifact', { itemId: 'item' }, { save })).toMatchObject({
+        behavior: 'allow',
+      });
+      expect(cards()).toHaveLength(0);
+      expect(f.session.sessionAllowList.size).toBe(0);
+      return;
+    }
+    // An item-scoped save key is reused only for that exact key.
     const first = decide('TelosSaveArtifact', { itemId: 'item' }, { save });
     await vi.waitFor(() => expect(cards()).toHaveLength(1));
     expect(cards()[0]).toMatchObject({ approvalScope: 'session' });
@@ -97,7 +106,7 @@ it.each(['agent', 'auto'] as const)(
   },
 );
 
-it('keeps the Ask card for Telos reads and denies Ask mutations before any grant', async () => {
+it('reads in Ask without a card and denies Ask mutations before any grant', async () => {
   const f = capabilityFixture();
   const grant = f.grants.create('operator', {
     sessionIds: ['one'],
@@ -131,11 +140,8 @@ it('keeps the Ask card for Telos reads and denies Ask mutations before any grant
   expect(await decide('TelosUpdateItem', update)).toMatchObject({ behavior: 'allow' });
   f.session.mode = 'ask';
   expect(await decide('TelosUpdateItem', update)).toMatchObject({ behavior: 'deny' });
-  const read = decide('TelosGetItem', { itemId: 'item' });
-  await vi.waitFor(() =>
-    expect(f.sent.filter((event) => event.type === 'permission_request')).toHaveLength(1),
-  );
-  resolvePending(String(f.sent.at(-1)!.permId), 'deny');
-  expect(await read).toMatchObject({ behavior: 'deny' });
+  // Ask permits read-only work: a Telos read proceeds without a card.
+  expect(await decide('TelosGetItem', { itemId: 'item' })).toMatchObject({ behavior: 'allow' });
+  expect(f.sent.filter((event) => event.type === 'permission_request')).toHaveLength(0);
   await f.grants.revoke('operator', 'one', grant.id);
 });

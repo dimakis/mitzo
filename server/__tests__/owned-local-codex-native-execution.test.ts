@@ -1,6 +1,8 @@
 import { afterAll, expect, it, vi } from 'vitest';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { canonical } from '../sandbox-authority.js';
+import { codexPrivateDirectory } from '../home-credential-stores.js';
 const setup = await vi.hoisted(async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -201,7 +203,10 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(thread.developerInstructions).not.toContain(
     'Another repository needs its own verified preparation',
   );
-  expect(JSON.stringify(thread.config)).not.toContain('.config/gh');
+  // The host gh config store is a credential store: always denied, never granted.
+  const ghStore = canonical(join(homedir(), '.config', 'gh'));
+  expect(JSON.stringify(thread.config)).toContain(`${JSON.stringify(ghStore)}:"deny"`);
+  expect(JSON.stringify(thread.config)).not.toMatch(/\.config\/gh[^"]*":"(?:read|write)"/);
   // The sandbox cannot read the Keychain, so the host login reaches native
   // commands only through this private thread frame, never argv or prompts.
   expect(
@@ -218,6 +223,33 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(String(thread.developerInstructions)).not.toContain('gho_fixtureHostLogin');
   expect(thread.developerInstructions).toContain('gh api user --jq .login');
   expect(thread.developerInstructions).not.toContain('credential store is readable');
+  // Native gh needs only network: the login arrives as GH_TOKEN. A request to
+  // read the gh config store is a credential-store grant and is refused by the
+  // fence without ever reaching the user.
+  {
+    const before = approvals().length;
+    const refused = await callbacks!.onRequest(
+      'item/commandExecution/requestApproval',
+      {
+        threadId: 'real-host-thread',
+        turnId: 'real-host-turn',
+        itemId: 'native-gh-config-store',
+        startedAtMs: Date.now(),
+        kind: 'command',
+        environmentId: 'local',
+        command: 'gh pr checks 358 --repo owner/repo',
+        additionalPermissions: {
+          network: { enabled: true },
+          fileSystem: { read: [join(homedir(), '.config', 'gh')], write: null },
+        },
+        availableDecisions: ['accept', 'decline'],
+      },
+      new AbortController().signal,
+      { requestId: 'native-gh-config-store', registerResponseFence: () => {} },
+    );
+    expect(refused).toEqual({ decision: 'decline' });
+    expect(approvals().length).toBe(before);
+  }
   const project = join(f.root, 'new projects', 'example');
   for (const operation of [
     {
@@ -225,7 +257,7 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
       command: 'gh pr checks 358 --repo owner/repo',
       additionalPermissions: {
         network: { enabled: true },
-        fileSystem: { read: [join(homedir(), '.config', 'gh')], write: null },
+        fileSystem: null,
       },
     },
     {
@@ -380,6 +412,12 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(google.contentReads()).toHaveLength(3);
   expect(JSON.stringify(transport.send.mock.calls)).not.toContain('SECRET');
   const profiles = JSON.stringify(thread.config);
-  expect(profiles).toContain('.config/gws');
-  expect(profiles).toContain('deny');
+  // The Codex login root (relocated by the fixture's chat route; use the same
+  // resolver as the policy) and the Google CLI store are always denied, present
+  // or not, and never granted.
+  expect(profiles).toContain(`${JSON.stringify(canonical(codexPrivateDirectory()))}:"deny"`);
+  expect(profiles).toContain(
+    `${JSON.stringify(canonical(join(homedir(), '.config', 'gws')))}:"deny"`,
+  );
+  expect(profiles).not.toMatch(/\.config\/gws[^"]*":"(?:read|write)"/);
 }, 40000);

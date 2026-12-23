@@ -388,10 +388,23 @@ it('adds an agent, edits and refreezes its brief, silently joins and sends an at
     });
     // Defaults is initially empty in the retained projection. Its primary
     // recovery opens the picker; the normal observer adopts the server's new
-    // default policies without asking any agent to infer.
-    await waitFor(() => expect((send() as HTMLButtonElement).disabled).toBe(false), {
-      timeout: 10000,
-    });
+    // default policies without asking any agent to infer. The two policy
+    // updates are separate revisions, so an observation can land between them
+    // and show one default responder. A press against that intermediate
+    // projection is correctly refused ("Agents changed"), so only send once the
+    // composer names both reviewers the server now resolves for Defaults.
+    const defaultNames = (await h.api.view(h.group)).joinedParticipants
+      .filter((p) => p.sessionId === joined.sessionId || p.sessionId === reader.sessionId)
+      .map((p) => p.name);
+    expect(defaultNames).toHaveLength(2);
+    await waitFor(
+      () => {
+        const recipients = screen.getByTitle(/^To /).textContent ?? '';
+        for (const name of defaultNames) expect(recipients).toContain(name);
+        expect((send() as HTMLButtonElement).disabled).toBe(false);
+      },
+      { timeout: 10000 },
+    );
     expect(runtime.requests.filter((r) => r.method === 'turn/start')).toHaveLength(2);
     fireEvent.click(send());
     let fanout!: Awaited<ReturnType<typeof h.api.view>>['messages'][number];
@@ -401,6 +414,15 @@ it('adds an agent, edits and refreezes its brief, silently joins and sends an at
         fanout = next.messages.find(
           (m) => m.text === 'Both reviewers: answer independently using Defaults.',
         )!;
+        // Name a refused press instead of failing on an undefined message.
+        expect(
+          fanout,
+          'Defaults prompt was not admitted; composer status: ' +
+            [...document.querySelectorAll('[role=status],[role=alert]')]
+              .map((e) => e.textContent)
+              .filter(Boolean)
+              .join(' | '),
+        ).toBeDefined();
         expect(fanout.responders.sort()).toEqual([joined.sessionId, reader.sessionId].sort());
         expect(
           next.messages.filter((m) =>

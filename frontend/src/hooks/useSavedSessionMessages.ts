@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useEffect, useState } from 'react';
 import type { FinishedMessage } from '../types/chat';
 import { apiFetch } from '../lib/api-fetch';
@@ -16,7 +17,7 @@ export function useSavedSessionMessages(sessionId: string) {
   useEffect(() => {
     const controller = new AbortController();
     setState({ id: sessionId, messages: null, error: false });
-    void apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    void apiFetch(sessionRoutes.messages(sessionId), {
       signal: controller.signal,
     })
       .then(async (response) => {

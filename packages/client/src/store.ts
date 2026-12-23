@@ -17,8 +17,16 @@ import {
 
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
-import type { FinishedMessage, MitzoMode, ImageAttachment, SourceSnapshot } from '@mitzo/protocol';
+import type {
+  FinishedMessage,
+  MitzoMode,
+  ImageAttachment,
+  SourceSnapshot,
+  TransportResetReason,
+} from '@mitzo/protocol';
 import {
+  CHAT_MAX_WS_FRAME_BYTES,
+  chatWsFrameExceedsLimit,
   splitContextPrompt,
   RuntimeFailureSchema,
   runtimeFailureMessage,
@@ -389,7 +397,8 @@ export interface MitzoStoreState {
   // Actions — lifecycle
   invalidateAuthentication(): void;
   restoreAuthentication(): void;
-  forceReconnect(): void;
+  /** Replace the event stream; `reason` names the caller in the reset report. */
+  forceReconnect(reason?: TransportResetReason): void;
   sendSuspend(): void;
 }
 
@@ -567,6 +576,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
     ? new SseConnection({ ...options.sseConfig, sessionInterest })
     : new MitzoConnection({ ...options.wsConfig, sessionInterest });
 
+  /**
+   * Only the WebSocket transport is bound by the chat frame cap; SSE and the
+   * reviewed outbox post to REST routes that accept the full command budget.
+   */
+  const exceedsWsFrame = (msg: Record<string, unknown>) =>
+    !options.sseConfig && chatWsFrameExceedsLimit(JSON.stringify(msg));
+  const WS_FRAME_TOO_LARGE_ERROR = `This message is larger than the ${Math.floor(
+    CHAT_MAX_WS_FRAME_BYTES / (1024 * 1024),
+  )} MB send limit. Remove some attachments or text and send it again.`;
+
   function retainSessionInterest(id: string) {
     if (!sessionInterests.has(id))
       sessionInterests.set(id, { subscriptionId: String(++sessionInterestGeneration) });
@@ -627,6 +646,35 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           },
           headers: () => ({ 'X-Connection-ID': connection.getConnectionId() ?? '' }),
           notify(event) {
+            if (event.type === '_local_command_settled' && typeof event.clientMsgId === 'string') {
+              // The server settled this command terminally; it can never run.
+              // Release the composer and say what happened. Nothing is resent.
+              // Only not_delivered proves the agent never received it; an unknown
+              // outcome stays uncertain so the user checks the reply first.
+              const id = event.clientMsgId;
+              const delivered = event.settlement === 'not_delivered' ? 'failed' : 'uncertain';
+              pendingOptimisticMessageIds.delete(id);
+              settleDelivery(id, delivered, 'local', true);
+              if (store.getState().localCommand?.request?.clientMsgId === id) {
+                store.setState((s) => ({
+                  messages: messagesReducer(s.messages, {
+                    type: 'COMMAND_STATE',
+                    messageId: id,
+                    commandState: delivered,
+                  }),
+                  localCommand: null,
+                  sendError: null,
+                  sendStatus:
+                    typeof event.error === 'string'
+                      ? event.error
+                      : delivered === 'failed'
+                        ? 'This message was not delivered. Send it again when you are ready.'
+                        : 'The agent may have received this message. Check its reply before sending again.',
+                }));
+                visibleLocalCommandId = undefined;
+              }
+              return;
+            }
             if (
               event.type === '_local_command_withdrawn' &&
               typeof event.clientMsgId === 'string'
@@ -1451,7 +1499,8 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           store.setState({ historyError: 'Could not restore this conversation. Please retry.' });
           // A receipt may select the chat after its background snapshot ACK was
           // sent. Recover an authoritative prefix if that receipt's history fails.
-          if (onApplied && throughSeq === undefined) connection.checkAndReconnect(true);
+          if (onApplied && throughSeq === undefined)
+            connection.checkAndReconnect(true, 'history_recovery_failed');
         }
       })
       .finally(() => {
@@ -1978,6 +2027,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       };
 
       const msg = buildPayload();
+      const viaReviewedOutbox =
+        !!reviewedOutbox &&
+        msg.sessionId === null &&
+        (!!opts?.launchDraftId || hasReviewedSource(msg));
+      if (!viaReviewedOutbox && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       if (
         opts?.launchDraftId &&
         options.launchDrafts &&
@@ -2079,6 +2138,12 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       if (opts?.replyToMessageId) msg.replyToMessageId = opts.replyToMessageId;
 
       const reviewed = !!reviewedOutbox && msg.sessionId === null && hasReviewedSource(msg);
+      if (!reviewed && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       const sent = reviewed
         ? reviewedAuthenticated && reviewedOutbox!.enqueue(msg, reviewedSendScope++)
         : connection.send(msg);
@@ -2429,8 +2494,8 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       connection.restoreAuthentication();
     },
 
-    forceReconnect() {
-      connection.checkAndReconnect(true);
+    forceReconnect(reason = 'external') {
+      connection.checkAndReconnect(true, reason);
     },
 
     sendSuspend() {
@@ -3094,7 +3159,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           }
         })
         .catch(() => {
-          if (isCurrent()) connection.checkAndReconnect(true);
+          if (isCurrent()) connection.checkAndReconnect(true, 'snapshot_read_failed');
         })
         .finally(() => {
           if (backgroundSnapshotReads.get(eventSessionId) === read)

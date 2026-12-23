@@ -51,6 +51,9 @@ export interface ManagedSession {
     authSessionId: string;
     /** Explicit same-operator sends can renew the retained login authority. */
     reauthorize?(operatorConnectionId: string): void;
+    /** Diagnostic only: the admitting login expired or was signed out, when
+     * that closed this owner. Used to name an interruption; grants nothing. */
+    authorityFailure?(): 'auth_expired' | 'auth_revoked' | undefined;
     identity: object;
     initialCommandId: string;
     /** Frozen server entry identity; absent resume is the ordinary first-command path. */
@@ -72,6 +75,9 @@ export interface ManagedSession {
       /** Close the native process of a turn still STOPPING and settle it stopped. */
       escalateStop?(): { commandId: string; inputAcknowledged: boolean } | undefined;
       resumeQueue(): Promise<void>;
+      /** True only while this live owner will run its queued commands without
+       * an explicit Continue (not paused after Stop/failure, not retired). */
+      drainingQueue?(): boolean;
       captureInterruptTarget(): OrdinarySdkInterruptTarget | undefined;
       interruptIfCurrent(
         requestId: string,
@@ -92,6 +98,10 @@ export interface ManagedSession {
       signal: AbortSignal,
       assertPermissionCurrent?: () => void,
     ): Promise<{ dispatched: boolean }>;
+    /** Synchronous, effect-free readiness for a peer message: null when it
+     * could be delivered now, else the stable refusal code. `idle` adds the
+     * entry conditions of a new admission; a busy recipient is steered. */
+    agentMessageAdmissionBlocker?(options: { idle: boolean }): string | null;
     retryInitial(command: unknown): Promise<{ dispatched: boolean }>;
     close(): void;
   };
@@ -135,10 +145,21 @@ export interface ManagedSession {
     close: () => void;
     stopTask: (taskId: string) => Promise<void>;
   };
-  inputQueue?: { push: (msg: unknown) => void; close: () => void };
+  inputQueue?: {
+    push: (msg: unknown) => void;
+    close: () => void;
+    /** True once closed: a later push would be silently dropped. */
+    readonly isClosed?: boolean;
+  };
   currentSnapshot: MessageSnapshot | null;
   /** Provider turn lifetime; message snapshots can be empty while tools run. */
   turnInProgress?: boolean;
+  /**
+   * The user stopped or steered the running turn. Runtimes report that turn's
+   * end as an error result; the query loop consumes this at that result so it
+   * is not shown as a model failure.
+   */
+  userInterruptRequested?: boolean;
   activeSkillPolicy: Set<string> | null;
   observers: Set<SessionTransport>;
   /** Accumulates token totals across multiple query() calls in a session */

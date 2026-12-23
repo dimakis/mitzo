@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "task_deleted",
+  "source": "synthetic",
+  "description": "A task was deleted.",
+  "message": {
+    "type": "task_deleted",
+    "taskId": "task-fixture-1"
+  }
+}

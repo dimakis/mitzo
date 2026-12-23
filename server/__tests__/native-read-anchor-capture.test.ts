@@ -18,6 +18,7 @@ vi.mock('node:child_process', async (original) => {
   };
 });
 import { captureNativeReadAnchor } from '../native-file-operation.js';
+import { MAX_NATIVE_POLICY_ROOTS } from '../home-credential-stores.js';
 let root: string;
 let directory: string;
 beforeEach(async () => {
@@ -75,7 +76,7 @@ it('refuses files, malformed paths and oversized exclusion projections without a
   await expect(
     capture(
       directory,
-      Array.from({ length: 257 }, (_, index) => join(root, String(index))),
+      Array.from({ length: MAX_NATIVE_POLICY_ROOTS + 1 }, (_, index) => join(root, String(index))),
     ),
   ).rejects.toThrow();
   expect(execFile).not.toHaveBeenCalled();

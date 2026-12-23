@@ -1,6 +1,7 @@
 import { clearPublicationControllerSessionGrants } from './symposium-publication-approval.js';
 import { ownedLocalControlStatus, OWNED_LOCAL_CONTROL_ERROR } from './owned-local-codex-control.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
+import { assertSeatTermWritable } from './seat-term-guard.js';
 import { getTransportAttachmentIdentity } from '@mitzo/harness';
 import {
   isTransportConnectionOwnedBy,
@@ -771,6 +772,8 @@ export function handleSendV2(
       try {
         if (msg.sessionId)
           assertOrdinaryContributorControlAllowed(ctx.eventStore, msg.sessionId, 'send');
+        // A former Chief of Staff seat term is read-only; the error links its successor.
+        if (msg.sessionId) assertSeatTermWritable(msg.sessionId);
         if (msg.sessionId && msg.agentProfile) {
           const pinned = ctx.eventStore.getSession(msg.sessionId)?.agentProfile;
           if (

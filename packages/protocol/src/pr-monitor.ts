@@ -109,6 +109,23 @@ export const PrMonitorAuthoritySchema = z
       ctx.addIssue({ code: 'custom', message: 'Invalid monitor authority bounds' });
   });
 export type PrMonitorAuthority = z.infer<typeof PrMonitorAuthoritySchema>;
+/** Why a Watch was renewed under another login (durable audit). */
+export type PrMonitorRenewalReason = 'login_expired' | 'login_revoked' | 'legacy_time_box_expired';
+/** One durable Watch renewal record: the Watch, both logins and the reason. */
+export type PrMonitorRenewalAudit = {
+  kind: 'watch_renewed';
+  subscriptionId: string;
+  conversationId: string;
+  authorityId: string;
+  fromRevision: number;
+  toRevision: number;
+  reason: PrMonitorRenewalReason;
+  trigger: 'tick' | 'agent_activity';
+  fromIssuer: PrMonitorAuthority['issuer'];
+  toIssuer: PrMonitorAuthority['issuer'];
+  fromExpiresAt: number | null;
+  scope: PrMonitorAuthority['scope'];
+};
 export const PrMonitorReferenceSchema = z.strictObject({
   kind: z.enum(['job', 'check', 'review', 'comment']),
   id: reference,
@@ -122,12 +139,42 @@ export const PrMonitorReferenceSchema = z.strictObject({
         !u.username &&
         !u.password &&
         !u.search &&
-        (!u.hash || /^#issuecomment-[1-9][0-9]*$/.test(u.hash))
+        (!u.hash || /^#(?:issuecomment-|discussion_r)[1-9][0-9]*$/.test(u.hash))
       );
     }),
 });
+/** Wake-worthy PR evidence on the current head. Problems (CI failure, review
+ * findings, conflict, new thread) and milestones (CI green, merge verdict, PR
+ * merged/closed) both wake the owning chat; each identity wakes once. */
+export const PrMonitorFindingKindSchema = z.enum([
+  'ci_failure',
+  'review_actionable',
+  'ci_passed',
+  'review_approved',
+  'merge_conflict',
+  'review_thread',
+  'pr_merged',
+  'pr_closed',
+]);
+export type PrMonitorFindingKind = z.infer<typeof PrMonitorFindingKindSchema>;
+/** Short human labels shared by wake text and the PR Watch UI. */
+export const PR_MONITOR_EVENT_LABELS: Record<PrMonitorFindingKind, string> = {
+  ci_failure: 'CI failed',
+  review_actionable: 'Review needs changes',
+  ci_passed: 'CI passed',
+  review_approved: 'Review recommends merge',
+  merge_conflict: 'Merge conflict',
+  review_thread: 'New review thread',
+  pr_merged: 'Merged',
+  pr_closed: 'Closed',
+};
+/** Findings that remain deliverable after the PR leaves the open state. */
+export const PR_MONITOR_TERMINAL_KINDS: readonly PrMonitorFindingKind[] = [
+  'pr_merged',
+  'pr_closed',
+];
 export const PrMonitorFindingSchema = z.strictObject({
-  kind: z.enum(['ci_failure', 'review_actionable']),
+  kind: PrMonitorFindingKindSchema,
   sourceIds: z.array(reference).min(1).max(20),
   summary: z.string().max(4096),
   references: z.array(PrMonitorReferenceSchema).max(20),
@@ -143,6 +190,35 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   observedAt: timestamp,
   ci: z.enum(['none', 'pending', 'passed', 'failed', 'partial']),
   review: z.enum(['none', 'pending', 'actionable', 'partial']),
+  /** Latest eligible Centaur recommendation on this head, when one exists. */
+  verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
+  /** False when GitHub reports a merge conflict with the base; null while unknown. */
+  mergeable: z.boolean().nullable().optional(),
+  /** Latest check run per name plus commit statuses (gate excluded). */
+  checks: z
+    .strictObject({
+      total: z.number().int().nonnegative(),
+      passed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /** The commit-specific "Centaur final LGTM" status; null when not reported. Only the
+   * dedicated status App counts; "unverified" when that App login is not configured. */
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
+  /** Top-level review threads opened on this head. REST exposes no resolution. */
+  threads: z.number().int().nonnegative().optional(),
+  /** Issues listed by the current Centaur report, non-blocking follow-ups
+   * included. 0 means "LGTM — no issues found"; null when the report states no
+   * count. The merge rule requires 0, so a merge verdict with follow-ups is not clean. */
+  centaurIssues: z.number().int().nonnegative().nullable().optional(),
+  /** Retired: no longer written or read (`ci` now counts skipped and neutral
+   * as passed). Accepted so snapshots stored before the change still parse. */
+  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
+  /** When the pull request was opened. */
+  openedAt: timestamp.optional(),
+  /** The merge commit GitHub reported for a merged pull request. */
+  mergeCommit: sha.optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {
@@ -171,7 +247,32 @@ export type PrMonitorDiagnostic = {
     | 'quota_delayed';
   stage: 'read' | 'publish' | 'reconcile';
   nextRefreshAt: number | null;
+  /** Stable machine cause for incomplete/read failures, e.g. "ci_check_head_mismatch". */
+  cause?: string;
+  /** The response field the cause refers to, e.g. "check_runs[3].head_sha". */
+  field?: string;
 };
+/** Diagnostics about reading the pull request itself. They describe the one
+ * shared observation of a PR, so every Watch of that PR reports the same one.
+ * All other codes are about one Watch (its authority, chat, connection or
+ * retained evidence) and stay with that Watch. */
+export const PR_MONITOR_SHARED_DIAGNOSTIC_CODES = [
+  'rate_limited',
+  'read_failed',
+  'head_changed',
+  'incomplete',
+  'quota_delayed',
+] as const satisfies readonly PrMonitorDiagnostic['code'][];
+/** A read failure of the PR itself (shared by every Watch of it). The same
+ * codes at the publish stage describe applying evidence to one Watch (for
+ * example an event conflict in its retained history) and stay with it. */
+export const isSharedPrMonitorDiagnostic = (
+  diagnostic: Pick<PrMonitorDiagnostic, 'code' | 'stage'>,
+) =>
+  diagnostic.stage === 'read' &&
+  (PR_MONITOR_SHARED_DIAGNOSTIC_CODES as readonly string[]).includes(diagnostic.code);
+export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */
 export type PrMonitorObservation = {
   compactedEvents: number;
@@ -190,9 +291,40 @@ export type PrMonitorObservation = {
     firstObservedAt: number;
     overflow: number;
   } | null;
-  refreshState: 'current' | 'partial' | 'stale' | 'quota_delayed' | 'backoff' | 'blocked';
+  refreshState: PrMonitorRefreshState;
   diagnostic: PrMonitorDiagnostic | null;
   counters: { observations: number; distinctEvents: number; modelTurns: 0 };
+  /** Set when this Watch was retired because another chat took the PR over
+   * (it pushed the PR's branch and started its own Watch). Absent on rows
+   * stored before retirement existed. */
+  supersededBy?: { conversationId: string; at: number } | null;
+};
+export type PrMonitorRefreshState =
+  'current' | 'partial' | 'stale' | 'quota_delayed' | 'backoff' | 'blocked';
+/**
+ * The one observation of a pull request, shared by every Watch of it (same
+ * operator, repository and PR). It is read once per refresh and fanned out to
+ * each Watch's wake state; per-Watch state is limited to the subscription,
+ * wake routing (head generation, events, outbox) and authority.
+ */
+export type PrMonitorSharedObservation = {
+  version: 1;
+  operatorId: string;
+  repositoryId: string;
+  prNodeId: string;
+  snapshot: PrMonitorSnapshot | null;
+  refreshState: PrMonitorRefreshState;
+  /** Only shared (read) diagnostics; see PR_MONITOR_SHARED_DIAGNOSTIC_CODES. */
+  diagnostic: PrMonitorDiagnostic | null;
+  failureCount: number;
+  lastAttemptAt: number | null;
+  lastSuccessfulRefreshAt: number | null;
+  /** When the PR is next due. Each Watch keeps its own nextRefreshAt as the
+   * earliest time it may be the reader (its own backoff). */
+  nextRefreshAt: number | null;
+  observations: number;
+  /** The Watch whose read produced the current snapshot. */
+  readerSubscriptionId: string | null;
 };
 /** Durable wake receipt, keyed to canonical event identities on one head
  * generation. Owned by the ordinary prompt queue, not by observation. */
@@ -234,6 +366,21 @@ export type PrMonitorDeliveryReceipt = z.infer<typeof PrMonitorDeliveryReceiptSc
 export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
   version: 1;
   hiddenEvents: number;
+  /** revokedAt of the current Watch authority (null when unrevoked or absent). */
+  watchRevokedAt?: number | null;
+  /** When the login the current Watch authority wakes the chat under ends
+   * (its issuer's auth expiry). A standing Watch reference carries no expiry
+   * of its own, so this is how a lapsed Watch is told apart from an active one. */
+  watchOwnerExpiresAt?: number | null;
+  /** Whether that login is current (unexpired and unrevoked), evaluated by
+   * the application with the same check that admits wakes. Absent where the
+   * application does not report it (store-only projections, older servers). */
+  watchOwnerCurrent?: boolean;
+  /** Another chat's live Watch of the same PR (same operator), when this
+   * Watch is not live itself. That Watch receives the PR's wakes, so this one
+   * needs nothing from the operator. Absent where the application does not
+   * report it. */
+  coveredBy?: { conversationId: string; subscriptionId: string } | null;
   /** Optional until every server exposes delivery: absent means unavailable. */
   delivery?: PrMonitorDeliveryReceipt | null;
   counters: PrMonitorObservation['counters'] & { wakes?: number };

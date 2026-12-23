@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "block_delta",
+  "source": "synthetic",
+  "description": "Text block delta.",
+  "message": {
+    "type": "block_delta",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 12,
+    "messageId": "msg-fixture-1",
+    "blockId": "block-fixture-1",
+    "blockType": "text",
+    "delta": "Here are the files:"
+  }
+}

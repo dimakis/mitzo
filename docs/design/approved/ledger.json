@@ -601,7 +601,7 @@
     },
     {
       "id": "chat-status",
-      "activeRevision": "compact-inline-queue-2026-11-12",
+      "activeRevision": "server-queue-handoff-2026-12-06",
       "revisions": [
         {
           "id": "above-composer-2026-11-04",
@@ -797,6 +797,72 @@
             {
               "path": "tests/offline/chat-queue-steering.spec.ts",
               "sha256": "66288dbc3bf6d48ef18257e6367516f5729d0c4ae38f3bc16255ca2475904a82"
+            }
+          ],
+          "validation": "docs/features/compact-chat-queue.md"
+        },
+        {
+          "id": "server-queue-handoff-2026-12-06",
+          "approvedBy": "Dimitri (option A, relayed by the Mitzo CoS seat)",
+          "approvedOn": "2026-12-06",
+          "approval": {
+            "thread": "Mitzo CoS seat chat e2e67606-1462-86fe-bd1a-5ca2364db61d relaying to worker chat 65adfd9d-3532-8f5b-9fbc-4a7845fc93d2 (dimakis/mitzo PR #1553)",
+            "quote": "get them all in",
+            "scope": "Change only when an unpaused guarded queue dispatches: immediately to the server queue instead of on this page observing the turn end. Retain the compact inline queue presentation, editing, reorder, Make next and steering while paused, and all ownership, delivery and recovery fences."
+          },
+          "references": [
+            {
+              "path": "docs/design/approved/chat-status/compact-inline-queue-2026-11-12.html",
+              "sha256": "17026ebce4444c45eb912b8f0f75a907be349c6ec820668fc8e4f09b0ddc1b90"
+            },
+            {
+              "path": "docs/design/approved/chat-status/server-queue-handoff-2026-12-06.md",
+              "sha256": "b444f5443424c893aeffd7bb627c928e59222e078d1aafdb778ec13e739ce766"
+            }
+          ],
+          "invariants": [
+            "Retain the single mounted status row, existing composer tools, message actions, appearance preferences and guarded runtime owners.",
+            "Queued drafts appear inline above the composer without a card shell or status-popup dependency; minimizing retains count, next-preview and pause.",
+            "Single-line previews and compact dispatch states scroll within 14dvh or 2.5 shared control heights; full inline details are bounded to 28dvh or five control heights.",
+            "Reorder and Make next change only numbered pending dispatch order while the queue is paused; Resume hands held prompts to the server queue in that order.",
+            "Retain complete text, attachments, reply/context references, editing and removal; a late save cannot close another editor or erase the composer draft.",
+            "Unconfirmed delivery rows cannot move or be crossed; identity and original target remain owned by the existing dispatch/recovery path.",
+            "Failed order saves remain visible and hold automatic draining until explicit retry succeeds; unavailable steering exposes a reason.",
+            "Use semantic tokens, shared MotionPresence and touch-sized controls without changing the approved Chat settings design.",
+            "Callback-level engine/runtime coverage does not claim that unsupported native steering or deployed runtime support exists.",
+            "In guarded conversations an unpaused queue hands each prompt to the durable server queue immediately, one at a time after each delivery receipt, so delivery never depends on this page observing the turn end; a refused hand-off stays visible with Retry and pauses the queue."
+          ],
+          "sources": [
+            "frontend/src/components/ChatInput.tsx",
+            "frontend/src/components/QueuedDraftTray.tsx",
+            "frontend/src/components/QueuedDraftTray.css",
+            "frontend/src/hooks/useQueuedMessages.ts",
+            "frontend/src/components/ComposerStatus.tsx",
+            "frontend/src/pages/ChatView.tsx",
+            "frontend/src/pages/DesktopChatView.tsx"
+          ],
+          "checks": [
+            "frontend/src/components/__tests__/QueuedDraftTray.compact.test.tsx",
+            "frontend/src/components/__tests__/QueuedDraftTray.test.tsx",
+            "frontend/src/hooks/__tests__/useQueuedMessages.ordering.test.ts",
+            "frontend/src/hooks/__tests__/useQueuedMessages.test.ts",
+            "frontend/src/components/__tests__/ChatInputStatus.test.tsx",
+            "tests/offline/chat-queue-steering.spec.ts",
+            "tests/browser/composer-layout.spec.ts",
+            "frontend/src/components/__tests__/ChatInputLocalCommand.test.tsx"
+          ],
+          "protectedChecks": [
+            {
+              "path": "frontend/src/components/__tests__/QueuedDraftTray.compact.test.tsx",
+              "sha256": "c531e5d830bbfe632d4c44e6e9541f39b1645b1cd6b7e1a98f8f88e84acfb7f1"
+            },
+            {
+              "path": "frontend/src/hooks/__tests__/useQueuedMessages.ordering.test.ts",
+              "sha256": "10ec8a467afa590352f3f175e3b682607c0ea20f2ea6dcf3feaa6b28725290b4"
+            },
+            {
+              "path": "tests/offline/chat-queue-steering.spec.ts",
+              "sha256": "a19f4d734ed5303c65efca5e5f424f5f15cad25636a3997835733e51f9ce5e51"
             }
           ],
           "validation": "docs/features/compact-chat-queue.md"

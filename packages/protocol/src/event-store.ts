@@ -1,6 +1,7 @@
 import { OrdinaryCommandWithdrawals } from './ordinary-command-withdrawals.js';
 import { PrMonitorStore } from './pr-monitor-store.js';
 import { GitHubReadQuota } from './github-read-quota.js';
+import { PrWatchCoverageStore } from './pr-watch-coverage-store.js';
 export { GITHUB_READ_BACKGROUND_BURST } from './github-read-quota.js';
 import { OrdinaryEarlyStarts } from './ordinary-early-starts.js';
 export { DeploymentStore } from './deployment-store.js';
@@ -457,6 +458,16 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_provider_attempts_active
     ON provider_attempts (session_id, execution_id, generation, phase);
 
+  -- Claude Code reported that a chat's saved agent conversation is missing
+  -- (for example, the server stopped before the CLI first saved it). Until a
+  -- fresh agent conversation starts, resuming can only fail the same way.
+  CREATE TABLE IF NOT EXISTS agent_conversation_resets (
+    session_id TEXT PRIMARY KEY,
+    detected_at INTEGER NOT NULL,
+    notice_seq INTEGER,
+    restarted_at INTEGER
+  );
+
   CREATE TABLE IF NOT EXISTS events (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  TEXT NOT NULL,
@@ -650,8 +661,23 @@ export class EventStore {
     used: boolean;
   }>();
   private db: Database.Database | null;
+  /** Fixed SQL programs on the synchronous owner-fence reads, compiled once per
+   * connection as the collaboration and replay stores do. Only the compiled
+   * program is retained: every call still executes a fresh read and its own
+   * validation. Cleared on close; a closed store still fails at `this.db!`. */
+  readonly #statements = new Map<string, Database.Statement>();
+  #statement(source: string): Database.Statement {
+    const db = this.db!;
+    let statement = this.#statements.get(source);
+    if (!statement) {
+      statement = db.prepare(source);
+      this.#statements.set(source, statement);
+    }
+    return statement;
+  }
   readonly prMonitor: PrMonitorStore;
   readonly githubReadQuota: GitHubReadQuota;
+  readonly prWatchCoverage: PrWatchCoverageStore;
   private readonly sessionOutputs: SessionOutputReferenceStore;
   private readonly sessionCollaborations: SessionCollaborationStore;
   readonly collaborationConversation: CollaborationConversationStore;
@@ -681,7 +707,7 @@ export class EventStore {
 
   isAuthSessionRevoked(session: { id: string; expiresAt: number }): boolean {
     return Boolean(
-      this.db!.prepare(
+      this.#statement(
         'SELECT 1 FROM auth_revocations WHERE auth_session_id=? AND expires_at>?',
       ).get(session.id, Date.now()),
     );
@@ -718,7 +744,7 @@ export class EventStore {
   }
 
   getSendCommand(clientMsgId: string): SendCommandReceipt | undefined {
-    const row = this.db!.prepare('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
+    const row = this.#statement('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
       clientMsgId,
     ) as
       | { client_msg_id: string; session_id: string; payload: string; error: string | null }
@@ -854,7 +880,7 @@ export class EventStore {
   getOrdinarySessionPreparation(
     operationId: string,
   ): OrdinarySessionPreparationReceipt | undefined {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT receipt FROM ordinary_session_preparations WHERE operation_id=?',
     ).get(operationId) as { receipt: string } | undefined;
     if (!row) return undefined;
@@ -869,7 +895,7 @@ export class EventStore {
     receipt: OrdinarySessionPreparationReceipt,
     meta: SessionUpsert,
   ) {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?',
     ).get(receipt.allocationOperationId) as { metadata: string } | undefined;
     const saved = row && (JSON.parse(row.metadata) as SessionUpsert | undefined);
@@ -1360,7 +1386,7 @@ export class EventStore {
   }
 
   private readPreparedRepositoryTransition(commandId: string): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { ordinary_admission: string | null } | undefined;
     const admission = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -1388,7 +1414,7 @@ export class EventStore {
     bootstrapCommandId: string,
   ): OrdinaryLocalCommandAdmission {
     const read = (commandId: string, transition?: PreparedRepositoryTransition) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(commandId) as
         | {
@@ -1446,7 +1472,7 @@ export class EventStore {
       if (sourcePrimary !== prior)
         throw Error('Original prepared repository primary pointer changed');
       if (!prior) {
-        const earlier = this.db!.prepare(
+        const earlier = this.#statement(
           `SELECT 1 FROM send_commands WHERE session_id=? AND rowid<?
           AND json_extract(ordinary_admission,'$.preparedRepositoryTransition') IS NOT NULL LIMIT 1`,
         ).get(current.session_id, source.rowid);
@@ -1488,7 +1514,7 @@ export class EventStore {
       // child row. Qualify that historical bridge separately below.
     }
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1564,7 +1590,7 @@ export class EventStore {
   ): OrdinaryLocalCommandAdmission {
     const refuse = () => Error('Qualified cold bootstrap observation unavailable');
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1733,7 +1759,7 @@ export class EventStore {
     const transition = primary.preparedRepositoryTransition!;
     const send = this.getSendCommand(commandId);
     const anchor = this.getSendCommand(transitionId);
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT rowid,ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { rowid: number; ordinary_admission: string | null } | undefined;
     const original = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -1751,7 +1777,7 @@ export class EventStore {
     )
       throw Error('Original prepared repository command evidence unavailable');
     if (original.preparedRepositoryPrimaryCommandId) {
-      const originalPrimary = this.db!.prepare(
+      const originalPrimary = this.#statement(
         'SELECT rowid,session_id FROM send_commands WHERE client_msg_id=?',
       ).get(original.preparedRepositoryPrimaryCommandId) as
         { rowid: number; session_id: string } | undefined;
@@ -1774,7 +1800,7 @@ export class EventStore {
   getOrdinaryLocalCommandExecutionAdmission(
     commandId: string,
   ): OrdinaryLocalCommandAdmission | undefined {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       `SELECT execution.transition_id,source.session_id FROM ordinary_execution_admissions execution
       LEFT JOIN send_commands source ON source.client_msg_id=execution.command_id
       WHERE execution.command_id=? ORDER BY execution.revision DESC LIMIT 1`,
@@ -1853,7 +1879,7 @@ export class EventStore {
   observePreparedRepositoryCommandRouting(commandId: string, historicalOnly = false) {
     const refuse = () => Error('Retained command workspace lineage unavailable');
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1869,7 +1895,7 @@ export class EventStore {
         admission: OrdinaryLocalCommandAdmissionSchema.parse(JSON.parse(row.ordinary_admission)),
       };
     };
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { ordinary_admission: string | null } | undefined;
     if (!row?.ordinary_admission) return undefined;
@@ -1976,7 +2002,7 @@ export class EventStore {
     commandId: string,
     transitionId: string,
   ): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT original_admission,execution_admission FROM ordinary_execution_admissions WHERE command_id=? AND transition_id=? ORDER BY revision DESC LIMIT 1',
     ).get(commandId, transitionId) as
       { original_admission: string; execution_admission: string } | undefined;
@@ -2379,7 +2405,7 @@ export class EventStore {
     commandId: string,
     transition: PreparedRepositoryTransition,
   ): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT rowid,ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { rowid: number; ordinary_admission: string | null } | undefined;
     const original = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -2393,9 +2419,9 @@ export class EventStore {
         : value.preparedRepositoryPrimaryCommandId) === transition.priorPrimaryCommandId;
     if (matches(original)) {
       if (transition.priorPrimaryCommandId) {
-        const parent = this.db!.prepare(
-          'SELECT rowid FROM send_commands WHERE client_msg_id=?',
-        ).get(transition.priorPrimaryCommandId) as { rowid: number } | undefined;
+        const parent = this.#statement('SELECT rowid FROM send_commands WHERE client_msg_id=?').get(
+          transition.priorPrimaryCommandId,
+        ) as { rowid: number } | undefined;
         if (
           !parent ||
           parent.rowid > row!.rowid ||
@@ -2407,7 +2433,7 @@ export class EventStore {
     }
     if (!transition.priorPrimaryCommandId)
       throw Error('Original prepared repository source execution unavailable');
-    const revisions = this.db!.prepare(
+    const revisions = this.#statement(
       'SELECT original_admission,execution_admission FROM ordinary_execution_admissions WHERE command_id=? AND transition_id=? ORDER BY revision DESC',
     ).all(commandId, transition.priorPrimaryCommandId) as Array<{
       original_admission: string;
@@ -2749,7 +2775,7 @@ export class EventStore {
   }
 
   getOrdinaryCommandAdmission(clientMsgId: string): OrdinaryLocalCommandAdmission | undefined {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission, session_id FROM send_commands WHERE client_msg_id=?',
     ).get(clientMsgId) as { ordinary_admission: string | null; session_id: string } | undefined;
     if (!row || row.ordinary_admission === null) return undefined;
@@ -3146,6 +3172,63 @@ export class EventStore {
     );
   }
 
+  /** Record that Claude Code could not find this chat's saved agent conversation.
+   * The next start begins a fresh agent conversation instead of resuming. A new
+   * detection after a completed reset opens a new reset. */
+  recordMissingAgentConversation(sessionId: string, noticeSeq?: number): void {
+    this.db!.prepare(
+      `INSERT INTO agent_conversation_resets (session_id, detected_at, notice_seq, restarted_at)
+       VALUES (?, ?, ?, NULL)
+       ON CONFLICT(session_id) DO UPDATE SET
+         detected_at=excluded.detected_at, notice_seq=excluded.notice_seq, restarted_at=NULL`,
+    ).run(sessionId, Date.now(), noticeSeq ?? null);
+  }
+
+  /** True while a missing agent conversation awaits its fresh start. */
+  hasPendingAgentConversationReset(sessionId: string): boolean {
+    return !!this.db!.prepare(
+      'SELECT 1 FROM agent_conversation_resets WHERE session_id=? AND restarted_at IS NULL',
+    ).get(sessionId);
+  }
+
+  /** A fresh agent conversation started; later starts resume it normally. */
+  completeAgentConversationReset(sessionId: string): void {
+    this.db!.prepare(
+      'UPDATE agent_conversation_resets SET restarted_at=? WHERE session_id=? AND restarted_at IS NULL',
+    ).run(Date.now(), sessionId);
+  }
+
+  /** The durable terminal outcome of a Claude SDK command that settlement
+   * failed (restart, ended runtime or failed startup): its claim is consumed,
+   * its send failed, and its sanctioned notice names the outcome. Such a command
+   * can never run, so a device may retire its retained copy. Undefined for any
+   * other state, including accepted, pending and still-uncertain commands. */
+  getSettledOrdinarySdkCommand(
+    sessionId: string,
+    commandId: string,
+  ): { outcome: 'not_delivered' | 'unknown'; notice: string } | undefined {
+    const send = this.getSendCommand(commandId);
+    if (
+      send?.sessionId !== sessionId ||
+      !send.error ||
+      this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state !== 'consumed'
+    )
+      return;
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload,'$.restartSettlement') AS outcome,
+              json_extract(payload,'$.error') AS error
+       FROM events WHERE session_id=? AND type='error'
+       AND json_extract(payload,'$.restartCommandId')=?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, commandId) as { outcome: unknown; error: unknown } | undefined;
+    if (row?.outcome !== 'not_delivered' && row?.outcome !== 'unknown') return;
+    const notice =
+      typeof row.error === 'string' ? row.error.replace(/^Message saved\. /, '') : undefined;
+    // Only the exact sanctioned text is ever projected back to a device.
+    if (!notice || !sdkInterruptionCauseForNotice(row.outcome, notice)) return;
+    return { outcome: row.outcome, notice };
+  }
+
   private hasRestartSettlementNotice(
     sessionId: string,
     commandId: string,
@@ -3290,6 +3373,7 @@ export class EventStore {
       db.exec(SCHEMA);
       this.prMonitor = new PrMonitorStore(db);
       this.githubReadQuota = new GitHubReadQuota(db);
+      this.prWatchCoverage = new PrWatchCoverageStore(db);
       this.commandWithdrawals = new OrdinaryCommandWithdrawals({
         database: () => this.db!,
         hasConversation: (id) => !!this.getSession(id),
@@ -3367,25 +3451,38 @@ export class EventStore {
               status === 'accepted' ? 'steered' : status === 'unconfirmed' ? 'uncertain' : 'failed',
           });
       });
-      this.agentCommunication = new AgentCommunicationStore(db, (message) => {
-        const senderName =
-          this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
-        const recipientName =
-          this.getSession(message.recipientConversationId)?.summary ??
-          message.recipientConversationId;
-        const timestamp = message.createdAt ?? Date.now();
-        for (const [sessionId, direction] of [
-          [message.senderConversationId, 'outgoing'],
-          [message.recipientConversationId, 'incoming'],
-        ]) {
-          this.append(sessionId, 'agent_message', {
-            type: 'agent_message',
-            v: 2,
-            ts: timestamp,
-            projection: { message, direction, senderName, recipientName, timestamp },
-          });
-        }
-      });
+      this.agentCommunication = new AgentCommunicationStore(
+        db,
+        (message) => {
+          const senderName =
+            this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
+          const recipientName =
+            this.getSession(message.recipientConversationId)?.summary ??
+            message.recipientConversationId;
+          const timestamp = message.createdAt ?? Date.now();
+          for (const [sessionId, direction] of [
+            [message.senderConversationId, 'outgoing'],
+            [message.recipientConversationId, 'incoming'],
+          ]) {
+            this.append(sessionId, 'agent_message', {
+              type: 'agent_message',
+              v: 2,
+              ts: timestamp,
+              projection: { message, direction, senderName, recipientName, timestamp },
+            });
+          }
+        },
+        (code, error) =>
+          (this.log.warn ?? this.log.info).call(
+            this.log,
+            'Agent message listener failed after its receipt committed',
+            {
+              code,
+              stage: 'agent_message_listener',
+              errorName: error instanceof Error ? error.name : typeof error,
+            },
+          ),
+      );
       this.sessionCollaborations = new SessionCollaborationStore(db, (membership) =>
         this.collaborationConversation.membershipChanged(membership),
       );
@@ -4288,6 +4385,7 @@ export class EventStore {
 
   close(): void {
     this.sessionMetadata.close();
+    this.#statements.clear();
     if (this.db) {
       this.#telosOwner.close();
       this.db = null;
@@ -4688,6 +4786,16 @@ export class EventStore {
     return this.stmts.hasUserMessage.get(sessionId, messageId) != null;
   }
 
+  /** An agent message of this conversation (idx_events_message_identity lookup). */
+  hasAssistantMessage(sessionId: string, messageId: string): boolean {
+    return (
+      this.#statement(
+        `SELECT 1 FROM events WHERE session_id=? AND type='message_start'
+         AND json_extract(payload,'$.messageId')=? LIMIT 1`,
+      ).get(sessionId, messageId) != null
+    );
+  }
+
   /** Indexed lookup avoids parsing a conversation's full stream for one artifact. */
   getLatestWorktreePath(sessionId: string, repoName: string): string | null {
     const row = this.stmts.latestWorktreePath.get(sessionId, repoName) as
@@ -4741,6 +4849,19 @@ export class EventStore {
       'SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE session_id=?',
     ).get(sessionId) as { seq: number };
     return row.seq;
+  }
+
+  /** Latest recorded display state of one ordinary command. The equality terms
+   * match idx_events_user_msg_dedup (session_id, type, $.messageId), so this is
+   * an index search, not a scan of the chat's events (pinned by a plan test). */
+  getLatestCommandDisplayState(sessionId: string, messageId: string): string | undefined {
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload, '$.commandState') AS state FROM events
+       WHERE session_id = ? AND type = 'ordinary_command_state'
+         AND json_extract(payload, '$.messageId') = ?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, messageId) as { state: unknown } | undefined;
+    return typeof row?.state === 'string' ? row.state : undefined;
   }
 
   getLatestEvent(sessionId: string, type: string): StoredEvent | null {
@@ -4878,6 +4999,16 @@ export class EventStore {
         const event = row as { type: string; payload: string };
         return { type: event.type, payload: JSON.parse(event.payload) as unknown };
       });
+  }
+  /** Private refusal evidence beside one command's settled SDK record. It is a
+   * separate event type so readers of the settled record never see it. */
+  getOrdinarySdkTurnRefusals(sessionId: string, commandId: string): unknown[] {
+    return (
+      this.db!.prepare(
+        `SELECT payload FROM events WHERE session_id=? AND type='ordinary_sdk_turn_refusal'
+         AND json_extract(payload,'$.commandId')=? ORDER BY seq LIMIT 2`,
+      ).all(sessionId, commandId) as Array<{ payload: string }>
+    ).map((row) => JSON.parse(row.payload) as unknown);
   }
   getOrdinarySdkInterruptReceipt(sessionId: string, requestId: string) {
     const rows = this.db!.prepare(
@@ -5089,7 +5220,7 @@ export class EventStore {
   /** Fresh authority records only. Never decode transcript/tool payloads in a
    * repeated ownership fence, and never cache away a newly retained conflict. */
   getOrdinaryContributorContextEvents(sessionId: string): StoredEvent[] {
-    const rows = this.db!.prepare(
+    const rows = this.#statement(
       `SELECT seq, session_id, type, payload, created_at, seat_id, symposium_provenance
        FROM events WHERE session_id = ?
         AND type IN ('contributor_guidance', 'telos_work_role_context') ORDER BY seq`,
@@ -9578,6 +9709,22 @@ export class EventStore {
 
   hideSession(sessionId: string): void {
     this.sessionMetadata.hideSession(sessionId);
+  }
+
+  /** When the chat's latest prompt (operator, peer agent or automated) was
+   * recorded, or null. The query plan searches idx_events_user_msg_dedup
+   * (session_id, type, …), so it reads only this chat's user_message rows,
+   * never its streamed events. */
+  lastPromptAt(sessionId: string): number | null {
+    const row = this.db!.prepare(
+      "SELECT MAX(created_at) AS at FROM events WHERE session_id=? AND type='user_message'",
+    ).get(sessionId) as { at: number | null } | undefined;
+    return row?.at ?? null;
+  }
+
+  /** Whether any event of the chat remains (one indexed probe). */
+  hasSessionEvents(sessionId: string): boolean {
+    return !!this.db!.prepare('SELECT 1 FROM events WHERE session_id=? LIMIT 1').get(sessionId);
   }
 
   incrementPromptCount(sessionId: string): number {

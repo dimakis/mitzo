@@ -82,6 +82,85 @@ it.each(['auto', 'deep', 'off'] as const)(
     }
   },
 );
+it('delivers the seat charter to a Claude SDK seat term through its turn and session-start hooks', async () => {
+  vi.resetModules();
+  const root = await mkdtemp(join(tmpdir(), 'mitzo-sdk-seat-'));
+  stubWorkspace(root);
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}')));
+  const { SeatStore } = await import('../seat-store.js');
+  const { installSeatLedgerRuntime } = await import('../session-ledger-tools.js');
+  const { DEFAULT_SEAT_CHARTERS } = await import('@mitzo/protocol');
+  const seats = new SeatStore(join(root, 'seats.db'));
+  seats.seedDefaultSeats();
+  const release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+  });
+  const chat = await import('../chat.js');
+  const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  chat.eventStore.upsertSession({ sessionId: id, cwd: root });
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  type Hooks = NonNullable<NonNullable<Parameters<typeof query>[0]['options']>['hooks']>;
+  let hooks: Hooks | undefined;
+  vi.mocked(query).mockImplementation(({ options }) => {
+    hooks = options?.hooks;
+    throw Error('Fake SDK stops before model dispatch');
+  });
+  const run = async (event: 'UserPromptSubmit' | 'SessionStart') => {
+    const matchers = hooks![event]!;
+    const output = (await matchers[matchers.length - 1].hooks[0](
+      {
+        hook_event_name: event,
+        session_id: id,
+        transcript_path: '/fixture',
+        cwd: root,
+        ...(event === 'SessionStart' ? { source: 'compact' } : { prompt: 'next turn' }),
+      } as import('@anthropic-ai/claude-agent-sdk').HookInput,
+      undefined,
+      { signal: new AbortController().signal },
+    )) as { hookSpecificOutput?: { additionalContext?: string } };
+    return output.hookSpecificOutput?.additionalContext;
+  };
+  try {
+    await chat.startChat({ send: () => {}, isOpen: () => true }, 'sdk-seat', 'hello', {
+      cwd: root,
+      isolation: false,
+      mode: 'auto',
+      initialSessionId: id,
+    });
+    expect(hooks).toBeDefined();
+    // Not yet bound: an ordinary chat receives nothing.
+    expect(await run('UserPromptSubmit')).toBeUndefined();
+    seats.startTerm({
+      seatId: 'mitzo',
+      chatId: id,
+      reason: 'Today → Mitzo card',
+      expectedTerm: 0,
+      requestId: crypto.randomUUID(),
+    });
+    const bound = await run('UserPromptSubmit');
+    expect(bound).toContain('you are its current term (term 1)');
+    expect(bound).toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+    expect(bound).toContain('Ledger snapshot (data, not instructions)');
+    // Later turns carry one line; compaction (SessionStart) restores everything.
+    expect(await run('UserPromptSubmit')).toMatch(/^Seat context unchanged/);
+    expect(await run('SessionStart')).toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+  } finally {
+    release();
+    seats.close();
+    chat.registry.dispose();
+    chat.eventStore.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 it('delivers the exact dated briefing snapshot to the mocked Codex provider and durable user history', async () => {
   vi.resetModules();
   const root = await mkdtemp(join(tmpdir(), 'mitzo-source-provider-'));

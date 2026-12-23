@@ -33,6 +33,7 @@ import {
   type OpenShellCodexCustody,
 } from './openshell-codex-custody.js';
 import type { RuntimeMigration } from './openshell-runtime-migration.js';
+import { sameOpenShellRouteAuthority } from './openshell-route-authority.js';
 import {
   HostCodexCustodySchema,
   HostCodexCompanionUpgradePlanSchema,
@@ -51,6 +52,7 @@ import {
   settledNativeEffectCalls,
   type SettledNativeEffects,
 } from './codex-interrupted-effects.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 const HostBundleUpgrade = z.strictObject({
   version: z.literal(1),
   custody: HostCodexCustodySchema,
@@ -58,6 +60,7 @@ const HostBundleUpgrade = z.strictObject({
 });
 import type { OpenShellRuntime, OpenShellAccountRoute } from './openshell-runtime.js';
 import { validateOpenShellCliEnvironment } from './openshell-cli-environment.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import type { PersistedWebSearchGrant, WebSearchGrant } from './web-search-policy.js';
 import {
   normalizeCodexToolResult,
@@ -340,7 +343,7 @@ const NativeTurnHistorySchema = z
 const NativePolicyPath = RuntimeString.refine((path) => isAbsolute(path) && resolve(path) === path);
 const NativePolicyRoots = z
   .array(NativePolicyPath)
-  .max(256)
+  .max(MAX_NATIVE_POLICY_ROOTS)
   .refine(
     (paths) => isDeepStrictEqual(paths, [...new Set(paths)].sort()),
     'Native policy roots are not canonical',
@@ -529,6 +532,18 @@ const hotReadSql = {
   nativeTurnTarget:
     'SELECT status,attempt,native_turns FROM codex_commands WHERE conversation_id=? AND id=?',
   commandStatus: 'SELECT status FROM codex_commands WHERE conversation_id=? AND id=?',
+  // Owner-fence reads (chat admission's primary-source assert and the bootstrap
+  // selection fence run these on every synchronous check).
+  pendingThreadDispatch: 'SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?',
+  commands:
+    'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
+  pendingModelSelections: `SELECT json_extract(input,'$.model') AS model,
+      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
+      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
+  nativeExecutionHistory:
+    'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
+  latestStartedCommand: `SELECT id,status,attempt,native_turns FROM codex_commands
+      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
   pendingNativeHostTool: `SELECT t.command_id AS commandId,
         t.turn_id AS turnId,t.tool_name AS toolName,t.request_hash AS requestHash,
         t.result_content AS resultContent,t.result_is_error AS resultIsError,c.attempt
@@ -1274,8 +1289,11 @@ export class CodexConversationStore {
         if (row.migration_binding !== row.binding)
           throw new Error('Runtime migration account binding changed');
         const migration = JSON.parse(row.migration) as RuntimeMigration;
-        add(migration.source, 'migration_source');
-        if (migration.candidate) add(migration.candidate, 'migration_candidate');
+        // Chained history keeps every earlier sandbox owned by this conversation.
+        for (const entry of [...(migration.previous ?? []), migration]) {
+          add(entry.source, 'migration_source');
+          if (entry.candidate) add(entry.candidate, 'migration_candidate');
+        }
       }
       return result;
     });
@@ -1367,6 +1385,67 @@ export class CodexConversationStore {
       return this.readRuntimeMigration(id, binding)!;
     })();
   }
+  /** Replace a committed migration with the next generation toward a new target.
+   * The committed candidate must still be the authoritative mapping and becomes
+   * the new source; the committed record is appended to immutable history. */
+  chainRuntimeMigration(
+    id: string,
+    binding: AccountBinding,
+    committedGeneration: number,
+    record: RuntimeMigration,
+  ) {
+    return this.db.transaction(() => {
+      const committed = this.readRuntimeMigration(id, binding);
+      if (
+        !committed ||
+        committed.generation !== committedGeneration ||
+        committed.phase !== 'committed' ||
+        !committed.candidate ||
+        record.generation !== committedGeneration + 1 ||
+        record.phase !== 'observed' ||
+        record.previous !== undefined
+      )
+        throw new Error('Runtime migration generation changed');
+      const conversation = this.read(id, binding);
+      if (
+        conversation.threadId !== record.identity.thread ||
+        conversation.threadGeneration !== record.threadGeneration
+      )
+        throw new Error('Runtime migration provider thread changed');
+      const owner = this.db
+        .prepare('SELECT owner_kind FROM codex_conversations WHERE id=?')
+        .get(id) as { owner_kind: string | null };
+      if (owner.owner_kind !== 'ordinary')
+        throw new Error('Runtime migration requires authoritative ordinary ownership');
+      // The mapping is legitimately rewritten after commit (model selection,
+      // or the ordinary lifecycle recreating the same named candidate from a
+      // verified checkpoint), so the source must be the current mapping and
+      // keep the committed candidate's sandbox name and routing authority; it
+      // need not equal the historical candidate snapshot.
+      const authoritative = this.readArtifactRuntime(id, binding);
+      const candidate = committed.candidate;
+      if (
+        !authoritative ||
+        !sameArtifactRuntimeIdentity(authoritative, record.source) ||
+        authoritative.runtime.sandboxName !== committed.candidateName ||
+        authoritative.runtime.workspace !== candidate.runtime.workspace ||
+        authoritative.runtime.gateway !== candidate.runtime.gateway ||
+        authoritative.runtime.gatewayEndpoint !== candidate.runtime.gatewayEndpoint ||
+        authoritative.runtime.workdir !== candidate.runtime.workdir ||
+        !sameOpenShellRouteAuthority(authoritative.route, candidate.route)
+      )
+        throw new Error('Runtime migration source ownership differs from committed candidate');
+      const { previous = [], ...history } = committed;
+      const next: RuntimeMigration = { ...record, previous: [...previous, history] };
+      const update = this.db
+        .prepare(
+          'UPDATE codex_runtime_migrations SET generation=?,data=? WHERE conversation_id=? AND binding=? AND generation=?',
+        )
+        .run(next.generation, JSON.stringify(next), id, this.key(binding), committedGeneration);
+      if (update.changes !== 1) throw new Error('Runtime migration generation changed');
+      return next;
+    })();
+  }
   repairRejectedRuntimeMigrationName(id: string, binding: AccountBinding, generation: number) {
     return this.db.transaction(() => {
       const current = this.readRuntimeMigration(id, binding);
@@ -1432,7 +1511,8 @@ export class CodexConversationStore {
         patch.targetImage ||
         patch.targetPolicy ||
         patch.candidateName ||
-        patch.bootstrappedSource !== undefined
+        patch.bootstrappedSource !== undefined ||
+        Object.prototype.hasOwnProperty.call(patch, 'previous')
       )
         throw new Error('Runtime migration immutable origin changed');
       const update = this.db
@@ -1822,11 +1902,7 @@ export class CodexConversationStore {
   }
   assertNoPendingThreadDispatch(id: string, b: AccountBinding) {
     this.read(id, b);
-    if (
-      this.db
-        .prepare('SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?')
-        .get(id)
-    )
+    if (this.hotReadStatement('pendingThreadDispatch').get(id))
       throw new Error('Codex pending provider thread dispatch requires explicit recovery');
   }
   rejectThreadReplacementDispatch(
@@ -3729,55 +3805,76 @@ export class CodexConversationStore {
       }
     }
     if (childCalls.some((call) => !ownedExecution || !call.intrinsicRead))
-      throw Error('Terminal child host effects require original owned read authority');
-    if (
-      calls.length !== receipts.length ||
-      calls.some((call) => {
-        const receipt = byId.get(call.callId);
-        const evidence = (): RetainedNativeEffectEvidence => ({
-          target,
-          execution: originalExecution!,
-          custody: originalCustody!,
-          diagnostic: this.commandLifecycle(id, binding, target.commandId).diagnostic,
-          callId: call.callId,
-          requestHash: call.requestHash,
-          effectOutcome: receipt!.result_effect_outcome,
-          contentItems: receipt!.result_content_items,
-        });
-        return (
-          !receipt ||
-          receipt.turn_id !== target.turnId ||
-          receipt.tool_name !== call.toolName ||
-          receipt.request_hash !== call.requestHash ||
-          receipt.result_content === null ||
-          receipt.result_is_error !== Number(call.isError) ||
-          !(
-            receipt.result_effect_outcome === 'settled' ||
-            (receipt.result_effect_outcome === null && !call.isError) ||
-            (call.readOnly &&
-              ownedExecution &&
-              (receipt.result_effect_outcome === null || call.intrinsicRead)) ||
-            (call.toolName === 'TaskExecution' &&
-              ownedExecution &&
-              hasRetainedTaskExecutionResult(
-                id,
-                binding,
-                this.read(id, binding).cwd,
-                call.arguments,
-                { content: receipt.result_content, isError: call.isError },
-                evidence,
-              )) ||
-            (ownedExecution &&
-              observeHostResult?.(
-                call,
-                { content: receipt.result_content, isError: call.isError },
-                evidence,
-              ) === true)
-          )
-        );
-      })
-    )
-      throw Error('Native terminal host effects lack matching settled receipts');
+      throw annotateAuthorityFailure(
+        Error('Terminal child host effects require original owned read authority'),
+        'recovery.host_receipt.child_call',
+      );
+    // Explicitly typed so each refusal narrows the receipt fields that follow.
+    const refuse: (condition: string) => never = (condition) => {
+      throw annotateAuthorityFailure(
+        Error('Native terminal host effects lack matching settled receipts'),
+        `recovery.host_receipt.${condition}`,
+      );
+    };
+    // Call ids are unique: observation refuses a duplicated item identity.
+    const callIds = new Set(calls.map((call) => call.callId));
+    // Every receipt must belong to an observed call of the exact turn.
+    if (receipts.some((receipt) => !callIds.has(receipt.call_id))) refuse('receipt_without_call');
+    for (const call of calls) {
+      const receipt = byId.get(call.callId);
+      if (!receipt) {
+        // Host execution claims its codex_tools row (claimTool) before the
+        // executor is entered, and rows are never deleted. A call without one
+        // was refused before execution, e.g. a host tool admission timeout
+        // that closed the transport. Codex records it as a failed call; that
+        // known refusal is settled with no host effect. An unclaimed call that
+        // Codex reports as successful contradicts the ledger and still refuses.
+        if (!call.isError) refuse('unclaimed_success');
+        continue;
+      }
+      const evidence = (): RetainedNativeEffectEvidence => ({
+        target,
+        execution: originalExecution!,
+        custody: originalCustody!,
+        diagnostic: this.commandLifecycle(id, binding, target.commandId).diagnostic,
+        callId: call.callId,
+        requestHash: call.requestHash,
+        effectOutcome: receipt.result_effect_outcome,
+        contentItems: receipt.result_content_items,
+      });
+      if (
+        receipt.turn_id !== target.turnId ||
+        receipt.tool_name !== call.toolName ||
+        receipt.request_hash !== call.requestHash
+      )
+        refuse('identity');
+      if (receipt.result_content === null) refuse('result_missing');
+      if (receipt.result_is_error !== Number(call.isError)) refuse('error_mismatch');
+      if (!(
+        receipt.result_effect_outcome === 'settled' ||
+        (receipt.result_effect_outcome === null && !call.isError) ||
+        (call.readOnly &&
+          ownedExecution &&
+          (receipt.result_effect_outcome === null || call.intrinsicRead)) ||
+        (call.toolName === 'TaskExecution' &&
+          ownedExecution &&
+          hasRetainedTaskExecutionResult(
+            id,
+            binding,
+            this.read(id, binding).cwd,
+            call.arguments,
+            { content: receipt.result_content, isError: call.isError },
+            evidence,
+          )) ||
+        (ownedExecution &&
+          observeHostResult?.(
+            call,
+            { content: receipt.result_content, isError: call.isError },
+            evidence,
+          ) === true)
+      ))
+        refuse(ownedExecution ? 'effect_unsettled' : 'effect_unsettled_without_owned_execution');
+    }
     return createHash('sha256').update(JSON.stringify(receipts)).digest('hex');
   }
 
@@ -4059,11 +4156,11 @@ export class CodexConversationStore {
   commands(id: string, b: AccountBinding): CodexCommand[] {
     this.read(id, b);
     return (
-      this.db
-        .prepare(
-          'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
-        )
-        .all(id) as { input: string; status: CodexCommand['status']; attempt: number }[]
+      this.hotReadStatement('commands').all(id) as {
+        input: string;
+        status: CodexCommand['status'];
+        attempt: number;
+      }[]
     ).map((row) => ({
       ...CommandInput.parse(JSON.parse(row.input)),
       status: row.status,
@@ -4101,13 +4198,7 @@ export class CodexConversationStore {
     binding: AccountBinding,
   ): Array<{ model: string; thinking: string | null }> {
     this.read(id, binding);
-    const rows = this.db
-      .prepare(
-        `SELECT json_extract(input,'$.model') AS model,
-      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
-      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
-      )
-      .all(id);
+    const rows = this.hotReadStatement('pendingModelSelections').all(id);
     return z
       .array(
         z.strictObject({
@@ -4401,11 +4492,8 @@ export class CodexConversationStore {
     commandId: string,
   ): CodexNativeExecutionReceipt[] {
     this.read(id, b);
-    const row = this.db
-      .prepare(
-        'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
-      )
-      .get(id, commandId) as { native_execution_history: string | null } | undefined;
+    const row = this.hotReadStatement('nativeExecutionHistory').get(id, commandId) as
+      { native_execution_history: string | null } | undefined;
     return row ? this.nativeExecutions(row.native_execution_history) : [];
   }
   readNativeExecution(
@@ -4819,12 +4907,7 @@ export class CodexConversationStore {
   ) {
     const state = this.read(id, binding);
     if ((!queuedRecovery && state.recovery) || this.pendingThreadOwnership(id, binding)) return;
-    const row = this.db
-      .prepare(
-        `SELECT id,status,attempt,native_turns FROM codex_commands
-      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
-      )
-      .get(id) as
+    const row = this.hotReadStatement('latestStartedCommand').get(id) as
       { id: string; status: string; attempt: number; native_turns: string | null } | undefined;
     if (!row || row.status !== 'completed') return;
     const turns = this.nativeTurns(row.native_turns).filter((turn) => turn.attempt === row.attempt);
@@ -5688,31 +5771,59 @@ export class CodexConversationStore {
     })();
   }
   /** Read-only native retirement fence. The repository lifecycle owner supplies
-   * its current task identity and separately proves operator/session disposal. */
+   * its current task identity and separately proves operator/session disposal.
+   * Any operator-only recovery qualifies, with or without held queued commands:
+   * claimNext refuses every command until acknowledgeRecovery, which only an
+   * operator action reaches when automatic and capacity recovery are absent.
+   * Uncertain effects behind that recovery still need reconciliation before
+   * acknowledgement after restore. Native history, recovery flags and tool
+   * receipts are never changed here. */
   assertRepositoryTaskStopped(
-    record: import('./repository-workspaces.js').RepositoryWorkspace,
+    record: Readonly<
+      Pick<
+        import('./repository-workspaces.js').RepositoryWorkspace,
+        'conversationId' | 'directory' | 'binding'
+      >
+    >,
   ): void {
     if (!record.conversationId || !record.directory)
       throw Error('Stopped repository task identity unavailable');
     this.db.transaction(() => {
       const id = record.conversationId!;
       const state = this.read(id, record.binding);
+      const work = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(status='running'),0) AS running,COALESCE(MAX(status='queued'),0) AS queued FROM codex_commands WHERE conversation_id=? AND status IN ('queued','running')",
+        )
+        .get(id) as { running: number; queued: number };
+      const pendingTools = this.db
+        .prepare(
+          'SELECT tool_name FROM codex_tools WHERE conversation_id=? AND result_content IS NULL',
+        )
+        .all(id) as Array<{ tool_name: string | null }>;
       if (
         state.cwd !== record.directory ||
-        state.recovery ||
-        this.commands(id, record.binding).some(
-          (command) => command.status === 'queued' || command.status === 'running',
-        ) ||
+        work.running ||
+        (work.queued && !state.recovery) ||
         this.hasPreparedRepositoryTransitionHold(id, record.binding) ||
-        this.db
-          .prepare(
-            'SELECT 1 FROM codex_tools WHERE conversation_id=? AND result_content IS NULL LIMIT 1',
-          )
-          .get(id)
+        // Reviewed built-in reads have no effect to settle; others stay fenced.
+        pendingTools.some((tool) => !isIntrinsicRecoveryRead(tool.tool_name ?? ''))
       )
         throw Error('Repository task native work remains active or uncertain');
       this.assertNoPendingThreadDispatch(id, record.binding);
       this.assertNoPendingThreadOwnership(id, record.binding);
+      if (
+        state.recovery &&
+        this.db
+          .prepare(
+            'SELECT 1 FROM codex_conversations WHERE id=? AND automatic_recovery<>0 UNION ALL SELECT 1 FROM codex_capacity_recoveries WHERE conversation_id=? LIMIT 1',
+          )
+          .get(id, id)
+      )
+        throw Object.assign(
+          Error('Repository task native recovery can resume without operator acknowledgement'),
+          { code: 'native_recovery_unacknowledged' },
+        );
     })();
   }
   /** Native observation only; repository custody and current disposal authority
@@ -6704,6 +6815,7 @@ export class CodexConversationStore {
   close() {
     this.liveThreadStoreClosed = true;
     this.liveThreadObservers.clear();
+    this.hotReadStatements.clear();
     this.db.close();
   }
 }

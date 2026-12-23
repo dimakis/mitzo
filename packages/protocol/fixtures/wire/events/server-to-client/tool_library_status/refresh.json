@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "tool_library_status",
+  "source": "synthetic",
+  "description": "A running chat started without, or recovered, a Tool Library source.",
+  "message": {
+    "event": "tool_library_status",
+    "data": {
+      "action": "refresh"
+    }
+  }
+}

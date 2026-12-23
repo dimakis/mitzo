@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as operations from '../native-file-operation.js';
 import { executeSandboxedCommand } from '../sandboxed-command.js';
+import { MAX_NATIVE_POLICY_ROOTS } from '../home-credential-stores.js';
 
 let root: string;
 let scratch: string;
@@ -144,7 +145,9 @@ it.each(['duplicate', 'mixed', 'overlimit', 'getter', 'denials'] as const)(
     if (fault === 'overlimit') input.items = Array.from({ length: 9 }, () => input.items[0]);
     if (fault === 'denials')
       Object.assign(input, {
-        deniedRoots: Array.from({ length: 257 }, (_, index) => join(root, String(index))),
+        deniedRoots: Array.from({ length: MAX_NATIVE_POLICY_ROOTS + 1 }, (_, index) =>
+          join(root, String(index)),
+        ),
       });
     const getter = vi.fn(() => directories[0]);
     if (fault === 'getter') Object.defineProperty(input.items[0], 'file_path', { get: getter });

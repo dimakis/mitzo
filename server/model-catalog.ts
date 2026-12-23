@@ -1,10 +1,25 @@
 import { z } from 'zod';
 
+/** Mirrors `ModelInputModalitiesSchema` from `@mitzo/protocol`. Kept local so the
+ * dependency-light staging custodian graph (which loads this module) does not
+ * gain a runtime dependency on the protocol package. Parity with the shared
+ * schema is asserted in model-input-modality.test.ts. */
+export const CatalogInputModalities = z
+  .array(z.enum(['text', 'image']))
+  .min(1)
+  .max(2)
+  .refine((value) => new Set(value).size === value.length, {
+    message: 'Input modalities must be unique',
+  });
+
 export const CatalogModel = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   reasoningEfforts: z.array(z.string().min(1)).optional(),
   defaultReasoningEffort: z.string().optional(),
+  /** Operator-declared input modalities; wins over the shared allowlist so a
+   * proven multimodal model is not refused images, and vice versa. */
+  inputModalities: CatalogInputModalities.optional(),
 });
 export type CatalogModel = z.infer<typeof CatalogModel>;
 /** Admission depends on support and availability, not discovery time, labels or

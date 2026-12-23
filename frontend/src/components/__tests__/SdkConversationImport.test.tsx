@@ -10,6 +10,8 @@ vi.mock('../../lib/api-fetch', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/api-fetch')>()),
   apiFetch,
 }));
+// The import flow owns every apiFetch call here; the pinned seat row reads its own store.
+vi.mock('../CosSeatPinnedRow', () => ({ CosSeatPinnedRow: () => null }));
 vi.mock('../../hooks/useSessionList', () => ({
   useSessionList: () => ({
     sessions: [],

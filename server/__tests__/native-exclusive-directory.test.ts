@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as operations from '../native-file-operation.js';
 import { executeSandboxedCommand } from '../sandboxed-command.js';
+import { MAX_NATIVE_POLICY_ROOTS } from '../home-credential-stores.js';
 
 let root: string;
 let parent: string;
@@ -216,7 +217,12 @@ it('refuses denied, malformed, oversized and missing-transport requests before a
   for (const invalid of [
     { ...input, deniedRoots: [parent] },
     { ...input, deniedRoots: undefined },
-    { ...input, deniedRoots: Array.from({ length: 257 }, (_, index) => join(root, String(index))) },
+    {
+      ...input,
+      deniedRoots: Array.from({ length: MAX_NATIVE_POLICY_ROOTS + 1 }, (_, index) =>
+        join(root, String(index)),
+      ),
+    },
     { ...input, expectedAbsent: false },
     { ...input, file_path: target + '/..' },
     { ...input, file_path: '/' },

@@ -41,16 +41,21 @@ it('retires an independently owned checkout under the existing preservation owne
     }),
   );
 });
-it('explicitly retains linked worktrees instead of claiming disk reclamation', async () => {
+it('retires linked worktrees too and says the disk space is reclaimed', async () => {
   const f = fixture(true);
   expect(f.service.preview('chat')).toMatchObject({
-    action: 'retain',
-    reason: expect.stringMatching(/disk space/),
+    action: 'retire',
+    reason: expect.stringMatching(/bundle.*patch.*reclaim/i),
   });
   await f.service.release('chat', f.current);
-  expect(f.workspaces.retireTask).not.toHaveBeenCalled();
+  expect(f.workspaces.retireTask).toHaveBeenCalledOnce();
 });
-it('invalidates review if workspace custody changes from retention to retirement', () => {
+it('retains a chat without an owned task checkout', () => {
+  const f = fixture();
+  f.record.taskIdentity = undefined as never;
+  expect(f.service.preview('chat')).toMatchObject({ action: 'retain' });
+});
+it('invalidates review if the retired checkout identity changes', () => {
   const f = fixture(true);
   const before = f.service.fingerprint('chat');
   f.record.taskIdentity.linkedGit = false;

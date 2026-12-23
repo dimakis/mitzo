@@ -10,7 +10,7 @@ import { mkdirSync, existsSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { initializeTelosSchema } from './telos-schema.js';
 import { initializeTelosWorkKinds } from './telos-work-schema.js';
-import { assertTelosItemActive } from './telos-lifecycle-facts.js';
+import { assertTelosItemActive, readTelosLifecycleVisibility } from './telos-lifecycle-facts.js';
 import { drainRejectedTelosAuthority } from './telos-authority-diagnostic.js';
 import { retainCallbackOutcome, retainedCallbackOutcome } from './turn-callbacks.js';
 import {
@@ -302,16 +302,79 @@ export class TelosItemStore {
     ) as TelosChildCreationReceipt;
   }
 
+  /**
+   * `options.profile` files the item under a Telos profile (e.g. work or
+   * personal) instead of `manual`; host callers only, never agent input.
+   */
   createFeatureGuarded(
     raw: TelosCreateFeatureInput,
     sessionId: string,
     assertion: () => void,
+    options: { profile?: string } = {},
   ): TelosItemUpdateReceipt {
     return this.createBacklogGuarded(
       TelosCreateFeatureInputSchema.parse(raw),
       sessionId,
       assertion,
+      undefined,
+      options.profile,
     );
+  }
+
+  /** The item a committed creation request made, or null when none was committed. */
+  createdItemId(sessionId: string, requestId: string): string | null {
+    if (!this.hasUpdates()) return null;
+    const row = this.db
+      .prepare('SELECT item_id FROM telos_item_updates WHERE session_id=? AND request_id=?')
+      .get(sessionId, requestId) as { item_id: string } | undefined;
+    return row?.item_id ?? null;
+  }
+
+  /** The item's profile (work, personal, manual, …), or null when it doesn't exist. */
+  itemProfile(itemId: string): string | null {
+    const row = this.db.prepare('SELECT profile FROM items WHERE id=?').get(itemId) as
+      { profile: string } | undefined;
+    return row ? row.profile : null;
+  }
+
+  /**
+   * Open items whose summary contains `query` (case-insensitive), newest
+   * first, within the profile filter. The filter is applied in SQL, before the
+   * candidate limit, so newer items of other profiles never crowd out matches.
+   * Archived and trashed items are left out.
+   */
+  searchOpen(
+    query: string,
+    filter: { profile?: string; excludeProfile?: string },
+    limit = 20,
+  ): Array<{ id: string; summary: string; status: string; profile: string }> {
+    return this.db.transaction(() => {
+      const pattern = `%${query.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const rows = this.db
+        .prepare(
+          `SELECT id, summary, status, profile FROM items
+           WHERE status IN ('active','acknowledged') AND summary LIKE ? ESCAPE '\\'
+             AND (? IS NULL OR profile = ?) AND (? IS NULL OR profile <> ?)
+           ORDER BY updated_at DESC LIMIT 200`,
+        )
+        .all(
+          pattern,
+          filter.profile ?? null,
+          filter.profile ?? null,
+          filter.excludeProfile ?? null,
+          filter.excludeProfile ?? null,
+        ) as Array<{ id: string; summary: string; status: string; profile: string }>;
+      if (!rows.length) return [];
+      const visible = new Set(
+        readTelosLifecycleVisibility(
+          this.db,
+          rows.map((row) => row.id),
+        )
+          .filter((row) => row.effectiveDisposition === 'active')
+          .map((row) => row.itemId),
+      );
+      return rows.filter((row) => visible.has(row.id)).slice(0, limit);
+    })();
   }
 
   /** Both creators share the original canonical writer, atomic audit and replay ledger. */
@@ -320,6 +383,7 @@ export class TelosItemStore {
     sessionId: string,
     assertion: () => void,
     beforeApply?: () => void,
+    profile?: string,
   ): TelosItemUpdateReceipt & { parentRevision?: string } {
     const child = 'parentId' in input ? input : undefined;
     if (
@@ -332,7 +396,12 @@ export class TelosItemStore {
     return this.writeWithReceipt(
       sessionId,
       input.requestId,
-      { operation: child ? 'create-child' : 'create-feature', input },
+      // A profile joins the fingerprint only when given, so existing receipts replay.
+      {
+        operation: child ? 'create-child' : 'create-feature',
+        input,
+        ...(profile ? { profile } : {}),
+      },
       assertion,
       (inputHash, updatesExist, beforeWrite) => {
         const parent = child ? this.snapshot(child.parentId, updatesExist) : undefined;
@@ -363,7 +432,7 @@ export class TelosItemStore {
         this.db
           .prepare(
             `INSERT INTO items(id,parent_id,summary,intent,rationale,acceptance_criteria,profile,status,
-          context_hints,first_seen,last_seen,created_at,updated_at) VALUES(?,?,?,?,?,?,'manual','active',?,?,?,?,?)`,
+          context_hints,first_seen,last_seen,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'active',?,?,?,?,?)`,
           )
           .run(
             itemId,
@@ -372,6 +441,7 @@ export class TelosItemStore {
             input.intent,
             input.rationale,
             JSON.stringify(input.acceptanceCriteria),
+            profile ?? 'manual',
             JSON.stringify({ session_ids: [sessionId] }),
             now,
             now,

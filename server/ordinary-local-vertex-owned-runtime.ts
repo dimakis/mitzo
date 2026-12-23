@@ -7,9 +7,12 @@ import { assertAgentToolRoute } from './agent-tool-selection.js';
 import { readOrdinaryCodexAgentProfile } from './ordinary-codex-agent-profile.js';
 import { readOrdinaryLocalVertexHistory } from './ordinary-local-vertex-native-history.js';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import { z } from 'zod';
 import { LocalVertexClaudeFirstCommandSchema, type AccountBinding } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding, loadAccountProfiles } from './account-profiles.js';
+import { ProviderFailureError, modelInputModalityFailure } from './provider-failure.js';
 import type { EventStore } from './event-store.js';
 import type { AgentLibraryStore } from './agent-library-store.js';
 import type {
@@ -19,7 +22,6 @@ import type {
 } from './repository-workspaces.js';
 import { captureAgentLibraryAuthorization } from './agent-library-transport.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
-import { loadAccountProfiles } from './account-profiles.js';
 import { hasPersistentRevocationAuthority } from './auth.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { custodianControllerMode, custodianOwnerMode } from './symposium-custodian-mode.js';
@@ -115,6 +117,12 @@ export class OrdinaryLocalVertexOwnedRuntime {
       this.#operator.release();
       throw error;
     }
+  }
+  /** Diagnostic only: why the admitting operator login stopped this runtime
+   * (expired or signed out), when that is what closed it. Grants nothing. */
+  authorityFailure(): 'auth_expired' | 'auth_revoked' | undefined {
+    const code = this.#operator.failure()?.code;
+    return code === 'auth_expired' || code === 'auth_revoked' ? code : undefined;
   }
   close() {
     if (this.#closed) return;
@@ -404,6 +412,25 @@ export class OrdinaryLocalVertexOwnedRuntime {
     )
       throw unavailable();
     profiles.validateModelSelection(original, request.selection.model, request.selection.thinking);
+    // Refuse image attachments the selected model cannot read before the
+    // command is persisted or echoed. startChat guards the first command the
+    // same way; owned later commands do not pass through sendToChat, so this
+    // admission is their only server-side modality gate. The already-resolved
+    // profiles instance answers the capability check without a second load.
+    // A re-delivery of a command this conversation already admitted keeps its
+    // original admission instead of a fresh refusal: the retained receipt owns
+    // its retry semantics, and refusing an uncertain or consumed command here
+    // would answer a retained command with the modality message (mixed
+    // signals) when the original admission already accepted its payload.
+    const priorAdmission = this.owners.eventStore.getOrdinaryLocalVertexCommandAdmission(
+      request.clientMsgId,
+    );
+    if (
+      !(priorAdmission && ['uncertain', 'consumed'].includes(priorAdmission.state)) &&
+      payload.images?.length &&
+      !modelAcceptsImagesForBinding(request.runtime.account, request.selection.model, profiles)
+    )
+      throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
     const descriptor = this.owners.workspace.getHostReservation(this.owners.reservation);
     let startWithoutHistory = false;
     if (resume) {

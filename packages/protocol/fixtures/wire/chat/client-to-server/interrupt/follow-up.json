@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "interrupt",
+  "source": "synthetic",
+  "description": "Interrupt the running turn with a follow-up prompt.",
+  "message": {
+    "type": "interrupt",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "prompt": "Stop and summarise instead.",
+    "clientMsgId": "client-msg-fixture-2"
+  }
+}

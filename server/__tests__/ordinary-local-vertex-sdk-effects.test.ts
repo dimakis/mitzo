@@ -89,6 +89,7 @@ it.each(['async', 'sync', 'wrapped'] as const)(
       'SchedulePrompt',
       'SessionTimers',
       'SendSessionMessage',
+      'PrStatus',
       'CaptureMemoryCandidate',
       'Ledger',
       'ReadKnowledge',
@@ -97,6 +98,7 @@ it.each(['async', 'sync', 'wrapped'] as const)(
       'AgentProposeTask',
       'AttachRepositoryCheckout',
       'StartSession',
+      'SessionAccounts',
       'TelosCreateSession',
       'ReadToolOutput',
     ]);

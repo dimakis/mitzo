@@ -1,5 +1,6 @@
 import type { ContextCompaction, SourceSnapshot } from '@mitzo/protocol';
 import type { SubagentDiagnostic } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import { bindClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { isSdkQueryRetiredEvent } from './sdk-query-retirement.js';
 import { replayUnstreamedAssistantMessages } from './unstreamed-assistant-replay.js';
@@ -24,6 +25,7 @@ import {
 import { createLogger } from './logger.js';
 import type { SessionRegistry, MessageSnapshot } from './session-registry.js';
 import { MessageStreamState } from './message-stream-state.js';
+import { recordMessageTurn } from './message-turn-binding.js';
 import type { EventStore } from './event-store.js';
 import { updateSessionSdkId } from './session-index.js';
 import { sendTurnCompleteNotification as ntfyTurnComplete } from './notify.js';
@@ -33,7 +35,16 @@ import { extractSnippet } from './notification-helpers.js';
 import { NOTIFY_SNIPPET_MAX_CHARS } from './constants.js';
 import { createGoal, reportUsage, deriveGoalTitle } from './goal-client.js';
 import { tracer } from './tracing.js';
-import { recordRuntimeFailure } from './runtime-failure-diagnostics.js';
+import {
+  TurnUsageTracker,
+  classifyTurnTrigger,
+  recordTurnUsage,
+  type TurnTriggerKind,
+  type TurnTriggerLookups,
+  type TurnUsageMeta,
+} from './turn-usage-telemetry.js';
+import { recordRuntimeFailure, retainRuntimeFailure } from './runtime-failure-diagnostics.js';
+import { ClaudeProviderSignals, claudeRuntimeNotice } from './claude-runtime-notices.js';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
 import { ProgressTracker } from './progress-tracker.js';
 import type { ProviderFailure, AccountBinding } from '@mitzo/protocol';
@@ -49,7 +60,12 @@ import { findSessionRuntimeError } from './session-runtime-error.js';
 import { uncertainOperationsNotice } from './uncertain-operations-notice.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { ClaudeMessageRetractions } from './claude-message-retractions.js';
-import { retainRuntimeFailure } from './runtime-failure-diagnostics.js';
+import {
+  cleanupMissingAgentConversationRuntime,
+  isMissingAgentConversation,
+  missingAgentConversationNotice,
+  recordMissingAgentConversation,
+} from './agent-conversation-missing.js';
 const log = createLogger('query-loop');
 
 /** Truncate text for trace/log payloads, returning a truncated flag when clipped. */
@@ -71,9 +87,20 @@ function endSubagentSpans(
       cacheReadTokens: number;
       cacheCreationTokens: number;
     } | null;
+    usageTracker: TurnUsageTracker;
+    turnIndex: number;
+    /** The subagent's own model, never the parent's. */
+    model?: string;
+    /** Parent command attribution captured when the subagent turn started. */
+    attribution?: Readonly<Record<string, string>>;
   },
   statusCode: typeof SpanStatusCode.OK | typeof SpanStatusCode.ERROR,
   toolCompletion = 'subagent_ended',
+  telemetry?: {
+    /** Scopes the once-per-session absent-usage warning. */
+    sessionKey: object;
+    meta: Omit<TurnUsageMeta, 'subagent' | 'turnIndex'>;
+  },
 ): void {
   // End any open tool spans
   for (const [, ts] of sub.toolSpans) {
@@ -83,8 +110,17 @@ function endSubagentSpans(
   }
   sub.toolSpans.clear();
 
-  // End turn span
+  // End turn span, recording its provider-reported usage
   if (sub.turnSpan) {
+    const usage = sub.usageTracker?.finish();
+    if (usage && telemetry) {
+      recordTurnUsage(
+        sub.turnSpan,
+        usage,
+        { ...telemetry.meta, turnIndex: sub.turnIndex, subagent: true },
+        telemetry.sessionKey,
+      );
+    }
     sub.turnSpan.setStatus({ code: statusCode });
     sub.turnSpan.end();
     sub.turnSpan = null;
@@ -117,11 +153,21 @@ function send(transport: SessionTransport, data: Record<string, unknown>) {
   }
 }
 
+/**
+ * Shown when a turn ends in an error result the provider did not classify. The
+ * turn may already have replied or run tools, so it claims neither and asks
+ * for a check before a resend that could repeat their effects.
+ */
+export const UNCLASSIFIED_TURN_FAILURE =
+  'The turn ended with a model error before it finished. Your message was kept. Check any reply or tool results above before sending it again.';
+
 /** Shape of the SDK result event — fields we extract for usage tracking. */
 interface SdkResultEvent {
   modelUsage?: Record<string, { contextWindow?: unknown; maxOutputTokens?: unknown }>;
   is_error?: boolean;
   provider_failure?: ProviderFailure;
+  /** Error results carry the CLI's own failure messages. */
+  errors?: unknown;
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
@@ -242,6 +288,11 @@ export interface QueryLoopOptions {
   resolveTokenLimits?: (provider: string, model: string) => Promise<ModelTokenLimits>;
   initialClientMsgId?: string;
   initialImages?: string[];
+  /** Caller-owned delivery evidence for images this conversation has sent
+   * (initial prompt or tool results). A successful history repair clears it
+   * mid-loop so later failures are not misclassified as image-modality
+   * refusals; when absent, the loop keeps its own evidence for its lifetime. */
+  imagesInConversationHistory?: { current: boolean };
   initialContextBlocks?: string[];
   initialSourceSnapshots?: SourceSnapshot[];
   connRegistry?: ConnectionRegistry;
@@ -259,6 +310,10 @@ export interface QueryLoopOptions {
   onTurnStart?: (clientId: string) => void;
   /** Allowlisted trace-only identity from the resolved runtime/command owner. */
   turnTraceAttributes?: () => Readonly<Record<string, string>>;
+  /** Lookups that classify what woke each turn, for its usage log line. */
+  turnTriggerLookups?: TurnTriggerLookups;
+  /** Runtime label for usage lines; omitted when the caller leaves it unset. */
+  usageRuntime?: 'claude-sdk' | 'openai-responses' | 'google-vertex';
   /** Called at the provider's terminal result, after all renderer messages. */
   onTurnEnd?: (clientId: string) => void;
   /** Owned SDK queries qualify replays against their exact submitted input. */
@@ -268,14 +323,18 @@ export interface QueryLoopOptions {
   /** Settle the echoed parent input before publishing terminal success. */
   onResult?: (
     clientId: string,
-    result: { is_error?: boolean },
+    result: { is_error?: boolean; provider_failure?: ProviderFailure },
     inputUuid?: string,
+    /** Host-observed: whether a top-level tool call began during this turn. */
+    evidence?: { toolsStarted: boolean },
   ) => void | Promise<void>;
   /** Prepare queued work after the settled result's usage and completion are published.
    * Failure belongs to that successor and cannot erase the confirmed result. */
   onResultDelivered?: () => Promise<void>;
   /** Historical completed use; a model is included only when observed from the provider. */
   onSuccessfulAccountUse?: (binding: AccountUseBinding) => void;
+  /** The provider's first event arrived; `failed` when it was an error result. */
+  onFirstSdkEvent?: (failed: boolean) => void;
 }
 
 type FinalizationFailure = { cause: unknown };
@@ -403,6 +462,12 @@ async function _runQueryLoopInner(
         cacheReadTokens: number;
         cacheCreationTokens: number;
       } | null;
+      /** Provider-reported usage of the subagent's current turn span. */
+      usageTracker: TurnUsageTracker;
+      /** The subagent's own model, never the parent's. */
+      model?: string;
+      /** Parent command attribution captured when the subagent turn started. */
+      attribution?: Readonly<Record<string, string>>;
       // OTel span hierarchy for subagent
       span: Span | null;
       turnSpan: Span | null;
@@ -508,6 +573,10 @@ async function _runQueryLoopInner(
         sub,
         status === 'completed' ? SpanStatusCode.OK : SpanStatusCode.ERROR,
         status,
+        {
+          sessionKey: turnUsageSessionKey,
+          meta: usageMeta(sub.model, sub.attribution),
+        },
       );
       activeSubagents.delete(toolId);
     }
@@ -576,6 +645,12 @@ async function _runQueryLoopInner(
   // Turn and tool span tracking
   let currentTurnSpan: Span | null = null;
   let turnBlockCount = 0;
+  // Provider-reported usage of the current parent turn (renderer-only
+  // synthetic messages carry no provider usage and stay unset).
+  let currentTurnUsage: TurnUsageTracker | null = null;
+  let currentTurnAttribution: Record<string, string> | undefined;
+  let currentTurnStartIndex = 0;
+  const turnUsageSessionKey = {};
   const toolSpans = new Map<string, Span>(); // tool use ID → tool span
 
   // Token tracking state for live token_update events
@@ -804,14 +879,62 @@ async function _runQueryLoopInner(
       );
       messageState.clear();
       session.currentSnapshot = null;
-      // End turn span when message is fully flushed
-      if (currentTurnSpan) {
-        currentTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-        currentTurnSpan.setStatus({ code: SpanStatusCode.OK });
-        currentTurnSpan.end();
-        currentTurnSpan = null;
-      }
+      // Rendering-only flush. The turn span stays open: the SDK emits its
+      // normalized assistant envelope per content block, before the final
+      // message_delta usage, so the span ends at the parent message_delta.
     }
+  }
+
+  /** Shared usage-log metadata for a parent or subagent model turn. */
+  function usageMeta(
+    model: string | undefined,
+    attributionSource?: Readonly<Record<string, string>>,
+  ): Omit<TurnUsageMeta, 'subagent' | 'turnIndex'> {
+    const attribution = attributionSource ?? currentTurnAttribution ?? {};
+    const commandId = attribution['mitzo.command.id'];
+    return {
+      // The runtime label comes from the call site: this loop also serves
+      // OpenAI Responses and Gemini harness streams, not just the Claude SDK.
+      ...(options?.usageRuntime ? { runtime: options.usageRuntime } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(commandId && commandId !== 'unknown' ? { commandId } : {}),
+      ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
+        ? { accountId: attribution['mitzo.account.id'] }
+        : {}),
+      ...(attribution['mitzo.route'] && attribution['mitzo.route'] !== 'unknown'
+        ? { route: attribution['mitzo.route'] }
+        : {}),
+      ...(model ? { model } : {}),
+    };
+  }
+
+  /** End the open parent turn span, recording its provider-reported usage. */
+  function endCurrentTurnSpan(): void {
+    if (!currentTurnSpan) return;
+    const span = currentTurnSpan;
+    currentTurnSpan = null;
+    const tracker = currentTurnUsage;
+    currentTurnUsage = null;
+    span.setAttribute('turn.block_count', turnBlockCount);
+    span.setStatus({ code: SpanStatusCode.OK });
+    if (tracker) {
+      const attribution = currentTurnAttribution ?? {};
+      // Missing or unselected attribution is not proof of an operator turn;
+      // classifyTurnTrigger records unknown instead of guessing.
+      const triggerKind: TurnTriggerKind = classifyTurnTrigger(
+        attribution['mitzo.command.id'],
+        options?.turnTriggerLookups ?? {},
+      );
+      const meta: TurnUsageMeta = {
+        ...usageMeta(tokenModel),
+        triggerKind,
+        turnIndex: currentTurnStartIndex,
+      };
+      const usage = tracker.finish();
+      // Renderer-only turns carry no provider usage and stay unrecorded.
+      if (usage) recordTurnUsage(span, usage, meta, turnUsageSessionKey);
+    }
+    span.end();
   }
 
   function forceFlushPendingMessage(session: { currentSnapshot: MessageSnapshot | null }) {
@@ -870,6 +993,15 @@ async function _runQueryLoopInner(
     options?.onFirstEventOutcome?.(error);
   };
   let terminalOutcomeReported = false;
+  const claudeSignals = new ClaudeProviderSignals();
+  // Delivery evidence for modality classification: images that entered this
+  // conversation's history (initial prompt or tool results) are re-sent by
+  // every later turn. The flag persists until a successful history repair
+  // proves the transcript no longer carries image blocks.
+  const imagesInConversationHistory = options?.imagesInConversationHistory ?? {
+    current: !!options?.initialImages?.length,
+  };
+  const runtimeNoticeIds = new Set<string>();
   const persistenceNotices = new Set<string>();
   const reportTerminalOutcome = (error?: Error) => {
     if (terminalOutcomeReported) return;
@@ -917,6 +1049,15 @@ async function _runQueryLoopInner(
         if (!firstEventReceived) {
           firstEventReceived = true;
           clearTimeout(firstEventTimer);
+          try {
+            options?.onFirstSdkEvent?.(msg.type === 'result' && msg.is_error === true);
+          } catch (cause) {
+            log.warn('First SDK event observer failed', {
+              code: 'first_sdk_event_observer_failed',
+              clientId,
+              errorName: cause instanceof Error ? cause.name : typeof cause,
+            });
+          }
           reportFirstEventOutcome(
             msg.type === 'result' && msg.is_error === true
               ? new Error('Provider returned an error result as its first event')
@@ -947,6 +1088,35 @@ async function _runQueryLoopInner(
         }
 
         log.debug('sdk event', { clientId, type: msg.type });
+
+        // Native account evidence for this SDK process. Before the first
+        // assistant event resolves the session, the event's own id is the only
+        // one this process has.
+        const signalSessionId =
+          currentSession.sessionId ||
+          resolvedSessionId ||
+          (typeof msg.session_id === 'string' ? msg.session_id : '');
+        const signalProvider = currentSession.accountBinding?.provider;
+        claudeSignals.observe(msg, signalSessionId, signalProvider);
+        const runtimeNotice = claudeRuntimeNotice(msg, signalSessionId, signalProvider);
+        if (runtimeNotice) {
+          if (abortController.signal.aborted || runtimeNoticeIds.has(runtimeNotice.correlationId))
+            continue;
+          if (runtimeNoticeIds.size >= 256)
+            runtimeNoticeIds.delete(runtimeNoticeIds.values().next().value!);
+          runtimeNoticeIds.add(runtimeNotice.correlationId);
+          retainRuntimeFailure(runtimeNotice.correlationId, msg, () =>
+            log.warn('Claude reported a request failure', {
+              stage: runtimeNotice.stage,
+              code: runtimeNotice.code,
+              correlationId: runtimeNotice.correlationId,
+              sessionId: resolvedSessionId,
+              ...claudeSignals.diagnostic(),
+            }),
+          );
+          emit(v2('error', runtimeNotice));
+          continue;
+        }
 
         const observedMessageId = messageState.messageId;
 
@@ -1122,10 +1292,63 @@ async function _runQueryLoopInner(
           closeUnconfirmedCompaction();
           // Extract usage data from SDK result event
           const result = msg as SdkResultEvent;
+          // Classify a top-level Claude error result from native account
+          // evidence before any consumer settles it. A Stop, steer or abort also
+          // ends in an error result and is never relabelled as a provider limit.
+          const resultTopLevel = !msg.parent_tool_use_id;
+          // Backstop for streams whose runtime emits neither message_delta nor
+          // message_stop for a parent turn (e.g. unstreamed assistant replay):
+          // a top-level result proves the turn completed.
+          if (resultTopLevel) endCurrentTurnSpan();
+          const resultToolsStarted = claudeSignals.toolsStarted;
+          let resultDiagnosticId: string | undefined;
+          if (result.is_error === true && resultTopLevel) {
+            resultDiagnosticId = randomUUID();
+            // The serving model's id when the turn produced one, else the bound
+            // selection: a first-turn rejection carries no assistant message
+            // that would report the API's full model id.
+            const servingModel = tokenModel ?? currentSession.accountBinding?.model;
+            const classified =
+              !result.provider_failure &&
+              currentSession.userInterruptRequested !== true &&
+              msg.account_use_cancelled !== true &&
+              !abortController.signal.aborted
+                ? claudeSignals.classify({
+                    correlationId: resultDiagnosticId,
+                    accountLabel: currentSession.accountBinding?.accountLabel,
+                    imageInTurn: imagesInConversationHistory.current,
+                    modelTextOnly:
+                      !!servingModel &&
+                      !modelAcceptsImagesForBinding(currentSession.accountBinding, servingModel),
+                  })
+                : undefined;
+            if (classified) result.provider_failure = classified;
+            // The sanitized cause of every failed result, classified or not.
+            // The raw native result stays host-internal under the same id. A
+            // classified failure already warns below ('provider turn failed').
+            const diagnosticId = resultDiagnosticId;
+            const classifiedFailure = !!result.provider_failure;
+            const write = (message: string, context: Record<string, unknown>) =>
+              classifiedFailure ? log.info(message, context) : log.warn(message, context);
+            retainRuntimeFailure(diagnosticId, msg, () =>
+              write('provider result failed', {
+                code: 'provider_result_failed',
+                stage: 'provider_result',
+                clientId,
+                sessionId: msg.session_id,
+                correlationId: diagnosticId,
+                provider: currentSession.accountBinding?.provider,
+                classifiedCategory: result.provider_failure?.category,
+                ...claudeSignals.diagnostic(msg),
+              }),
+            );
+          }
+          if (resultTopLevel) claudeSignals.endTurn();
           await options?.onResult?.(
             clientId,
             result,
             parentInputCorrelationAmbiguous ? undefined : pendingParentInputUuid,
+            { toolsStarted: resultToolsStarted },
           );
           pendingParentInputUuid = undefined;
           parentInputCorrelationAmbiguous = false;
@@ -1143,6 +1366,11 @@ async function _runQueryLoopInner(
             }
           }
           const isError = result.is_error === true;
+          // A user Stop or steer ends the running turn with an error result.
+          // Consume the marker here so it never applies to a later turn.
+          const userInterrupted =
+            !msg.parent_tool_use_id && currentSession.userInterruptRequested === true;
+          if (!msg.parent_tool_use_id) currentSession.userInterruptRequested = false;
           if (
             !isError &&
             !result.provider_failure &&
@@ -1162,7 +1390,8 @@ async function _runQueryLoopInner(
           primaryModels.clear();
           turnAccountBinding = undefined;
           const providerFailure = isError ? result.provider_failure : undefined;
-          if (msg.tool_failure_notice === true && !providerFailure) {
+          const toolFailureNotice = msg.tool_failure_notice === true && !providerFailure;
+          if (toolFailureNotice) {
             const failure = ToolFailureSchema.safeParse(msg.tool_failure);
             // Name the uncertain operation and its original request ID when known.
             const operations = uncertainOperationsNotice(
@@ -1178,6 +1407,33 @@ async function _runQueryLoopInner(
                     : 'The last tool did not finish successfully and the agent ended the turn without a follow-up. You can send a message to continue. Check the tool result before retrying.'),
               }),
             );
+          }
+          // Claude Code could not resume this chat's saved conversation: the CLI
+          // exited before running anything. Without a named notice the turn
+          // ended silently, and every later resume failed the same way.
+          const missingSessionId =
+            (typeof msg.session_id === 'string' && msg.session_id) || resolvedSessionId;
+          const missingConversation =
+            isError &&
+            !providerFailure &&
+            Boolean(missingSessionId) &&
+            isMissingAgentConversation(result.errors);
+          if (missingConversation && missingSessionId) {
+            const noticeSeq = emit(
+              missingAgentConversationNotice(missingSessionId),
+              missingSessionId,
+            );
+            recordMissingAgentConversation(store, missingSessionId, noticeSeq, 'provider_result');
+            // The CLI has already exited. End the session before announcing the
+            // turn's end, so a message sent at once takes the fresh-start path
+            // instead of joining an input queue that nothing will read again.
+            cleanupMissingAgentConversationRuntime(() => {
+              currentSession.inputQueue?.close();
+              store?.setSessionState(missingSessionId, 'ENDED', {
+                clientId,
+                reason: 'agent_conversation_missing',
+              });
+            }, missingSessionId);
           }
           caughtError ||= isError;
           if (isError) {
@@ -1205,6 +1461,37 @@ async function _runQueryLoopInner(
               v2('error', {
                 error: providerFailure.message,
                 providerFailure,
+              }),
+            );
+          } else if (
+            isError &&
+            !toolFailureNotice &&
+            !missingConversation &&
+            !msg.parent_tool_use_id &&
+            !userInterrupted &&
+            msg.account_use_cancelled !== true &&
+            !abortController.signal.aborted
+          ) {
+            // An error result the provider did not classify still ends the
+            // turn. Without this typed, durable error the session_end's
+            // terminalReason "failed" is the only trace and every client
+            // shows just the user's prompt. Its sanitized cause was logged
+            // under the same correlation id (provider_result_failed); the raw
+            // native result is retained host-internally, never published.
+            const correlationId = resultDiagnosticId ?? randomUUID();
+            log.warn('provider turn ended in an unclassified error result', {
+              code: 'provider_turn_failed',
+              stage: 'provider_result',
+              clientId,
+              sessionId: msg.session_id,
+              correlationId,
+            });
+            emit(
+              v2('error', {
+                code: 'provider_turn_failed',
+                stage: 'provider_result',
+                correlationId,
+                error: UNCLASSIFIED_TURN_FAILURE,
               }),
             );
           }
@@ -1364,6 +1651,10 @@ async function _runQueryLoopInner(
               const parentBlockId = toolIdToBlockId.get(parentToolUseId);
               const apiMsg = evt.message as Record<string, unknown> | undefined;
               const subagentMessageId = (apiMsg?.id as string | undefined) ?? `msg-${randomUUID()}`;
+              // Subagent turns report their own model; usage lines must never
+              // inherit the parent's.
+              const subagentModel =
+                typeof apiMsg?.model === 'string' && apiMsg.model ? apiMsg.model : undefined;
 
               if (parentBlockId && agentToolIds.has(parentToolUseId)) {
                 const parentMessageId = toolIdToMessageId.get(parentToolUseId);
@@ -1374,9 +1665,25 @@ async function _runQueryLoopInner(
                 if (existing) {
                   // Multi-turn subagent: end previous turn span, start a new one
                   if (existing.turnSpan) {
+                    const usage = existing.usageTracker.finish();
+                    if (usage) {
+                      recordTurnUsage(
+                        existing.turnSpan,
+                        usage,
+                        {
+                          ...usageMeta(existing.model, existing.attribution),
+                          turnIndex: existing.turnIndex,
+                          subagent: true,
+                        },
+                        turnUsageSessionKey,
+                      );
+                    }
                     existing.turnSpan.setStatus({ code: SpanStatusCode.OK });
                     existing.turnSpan.end();
                   }
+                  existing.usageTracker = new TurnUsageTracker();
+                  existing.model = subagentModel ?? existing.model;
+                  existing.attribution = currentTurnAttribution ?? undefined;
                   existing.turnIndex += 1;
                   existing.subagentMessageId = subagentMessageId;
                   existing.subagentBlockIdByIndex.clear();
@@ -1416,6 +1723,9 @@ async function _runQueryLoopInner(
                     subagentBlockIdByIndex: new Map(),
                     subagentToolInputBuffers: new Map(),
                     usage: null,
+                    usageTracker: new TurnUsageTracker(),
+                    model: subagentModel,
+                    attribution: currentTurnAttribution ?? undefined,
                     span: subagentSpan,
                     turnSpan: subTurnSpan,
                     turnIndex: 0,
@@ -1435,6 +1745,10 @@ async function _runQueryLoopInner(
                     cacheCreationTokens: msgUsage.cache_creation_input_tokens ?? 0,
                   };
                 }
+                // Provider-reported usage of the subagent's current turn span.
+                activeSubagents
+                  .get(parentToolUseId)!
+                  .usageTracker.seed(msgUsage, { rendererOnly: msg.renderer_only === true });
 
                 if (!existing && !startedSubagents.has(parentToolUseId)) {
                   startedSubagents.add(parentToolUseId);
@@ -1461,12 +1775,7 @@ async function _runQueryLoopInner(
             options?.onTurnStart?.(clientId);
 
             // End previous turn span if still open (e.g. deferred message_end)
-            if (currentTurnSpan) {
-              currentTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-              currentTurnSpan.setStatus({ code: SpanStatusCode.OK });
-              currentTurnSpan.end();
-              currentTurnSpan = null;
-            }
+            endCurrentTurnSpan();
             forceFlushPendingMessage(currentSession);
             progressTracker.reset();
             blockCounter = 0;
@@ -1483,13 +1792,21 @@ async function _runQueryLoopInner(
 
             // Start turn child span under the session span
             currentTurnSpan = tracer.startSpan('turn', {}, context.active());
-            if (options?.turnTraceAttributes)
-              currentTurnSpan.setAttributes(options.turnTraceAttributes());
+            currentTurnAttribution = options?.turnTraceAttributes?.();
+            if (currentTurnAttribution) currentTurnSpan.setAttributes(currentTurnAttribution);
+            currentTurnStartIndex = turnIndex;
             currentTurnSpan.setAttribute('turn.index', turnIndex);
             currentTurnSpan.setAttribute(
               'turn.message_id',
               currentSession.currentSnapshot.messageId,
             );
+            // Write-only trace binding so operator reactions can cite this turn.
+            recordMessageTurn({
+              conversationId: resolvedSessionId ?? currentSession.sessionId ?? undefined,
+              messageId: currentSession.currentSnapshot.messageId,
+              traceId: currentTurnSpan.spanContext().traceId,
+              attributes: currentTurnAttribution,
+            });
 
             emit(v2('message_start', { messageId: messageState.messageId }));
 
@@ -1502,6 +1819,10 @@ async function _runQueryLoopInner(
               msg.parent_tool_use_id === null || msg.parent_tool_use_id === undefined;
             const msgUsage = (apiMsg as Record<string, unknown> | undefined)?.usage as
               Record<string, number> | undefined;
+            // Provider-reported usage of this turn. Renderer-only synthetic
+            // messages (Codex projection) carry no provider usage.
+            currentTurnUsage = new TurnUsageTracker();
+            currentTurnUsage.seed(msgUsage, { rendererOnly: msg.renderer_only === true });
             const msgInput = msgUsage ? (msgUsage.input_tokens ?? 0) : 0;
             const msgCacheRead = msgUsage ? (msgUsage.cache_read_input_tokens ?? 0) : 0;
             const msgCacheCreation = msgUsage ? (msgUsage.cache_creation_input_tokens ?? 0) : 0;
@@ -1543,6 +1864,7 @@ async function _runQueryLoopInner(
               msg.parent_tool_use_id === null || msg.parent_tool_use_id === undefined;
             if (isParent) {
               const usage = evt.usage as Record<string, number> | undefined;
+              currentTurnUsage?.overlay(usage);
               const input = usage?.input_tokens ?? 0;
               const cacheRead = usage?.cache_read_input_tokens ?? 0;
               const cacheCreation = usage?.cache_creation_input_tokens ?? 0;
@@ -1572,6 +1894,18 @@ async function _runQueryLoopInner(
                   ...compactionFields(),
                 });
               }
+              // Harness streams (Responses, Gemini, adviser replay) have no
+              // message_stop: the parent message_delta is their terminal
+              // per-turn event. The Claude SDK emits its final message_delta
+              // after the last assistant envelope, before message_stop, so
+              // ending here captures completion usage on every runtime;
+              // message_stop and the result handler are idempotent backstops.
+              endCurrentTurnSpan();
+            } else {
+              // Subagent completion usage: the per-subagent turn span records
+              // its own usage; the parent tracker must not absorb it.
+              const parentToolUseId = msg.parent_tool_use_id as string | undefined;
+              activeSubagents.get(parentToolUseId ?? '')?.usageTracker?.overlay(evt.usage);
             }
           } else if (evt?.type === 'content_block_start') {
             const parentToolUseId = msg.parent_tool_use_id as string | undefined;
@@ -1942,6 +2276,11 @@ async function _runQueryLoopInner(
             }
             turnBlockCount++;
             tryFlushMessageEnd(currentSession);
+          } else if (evt?.type === 'message_stop') {
+            // Backstop: the span normally ends at the parent message_delta,
+            // which already carries the complete usage. Claude-SDK-only event;
+            // subagent streams end their own turn spans.
+            if (!msg.parent_tool_use_id) endCurrentTurnSpan();
           }
         } else if (msg.type === 'system') {
           const subtype = (msg as Record<string, unknown>).subtype;
@@ -2211,6 +2550,7 @@ async function _runQueryLoopInner(
                     if (imgId) imageRefs.push({ id: imgId, mediaType: img.mediaType });
                   }
                   if (imageRefs.length === 0) imageRefs = undefined;
+                  if (imageRefs) imagesInConversationHistory.current = true;
                 }
 
                 // Check if this is a subagent tool result
@@ -2479,6 +2819,9 @@ async function _runQueryLoopInner(
           closeUnconfirmedCompaction(finalSession.sessionId ?? resolvedSessionId),
         );
         finalSession.currentSnapshot = null;
+        // An interrupted turn that produced no result must not hide a later
+        // runtime's failure.
+        finalSession.userInterruptRequested = false;
         messageState.clear();
         if (!doneSent) {
           // Use sendOrBuffer to persist to EventStore (not just send) so that
@@ -2544,6 +2887,10 @@ async function _runQueryLoopInner(
               : caughtError
                 ? 'session_error'
                 : 'session_ended',
+            {
+              sessionKey: turnUsageSessionKey,
+              meta: usageMeta(sub.model, sub.attribution),
+            },
           ),
         );
       }
@@ -2565,15 +2912,7 @@ async function _runQueryLoopInner(
       }
       toolSpans.clear();
       // Clean up open turn span
-      if (currentTurnSpan) {
-        const closingTurnSpan = currentTurnSpan;
-        cleanup('turn_span', () => {
-          closingTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-          closingTurnSpan.setStatus({ code: SpanStatusCode.OK });
-          closingTurnSpan.end();
-        });
-        currentTurnSpan = null;
-      }
+      cleanup('turn_span', () => endCurrentTurnSpan());
 
       // Ensure span attributes are set even if the SDK result event never arrived.
       // The result handler (msg.type === 'result') sets these, but sessions that

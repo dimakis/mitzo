@@ -7,6 +7,7 @@ import {
   summarizeTurnStartFrame,
   type TurnInputWriteObserver,
 } from './codex-turn-input-receipt.js';
+import { agentLaunchFailure, agentProcessCommand } from './agent-process-tier.js';
 import { nativeRoutingMessages, type NativeRoutingFailure } from './codex-native-diagnostics.js';
 import {
   validateOpenShellCliEnvironment,
@@ -94,14 +95,28 @@ const hostToolFailureMessages = {
     'This tool is unavailable in the current Mitzo conversation. Check the exposed tools and connection grants. Do not bypass the missing grant with shell networking.',
   tool_ledger_unavailable:
     'Mitzo could not record this tool request safely. No tool was executed. Inspect conversation recovery before retrying.',
+  tool_admission_timeout:
+    'Mitzo could not confirm this tool request in time because the host is busy. No tool was executed. Retry the same request.',
+  tool_admission_exhausted:
+    'Mitzo could not confirm several tool requests in a row because the host is busy. No tool was executed. Do not retry now: tell the user the host is busy and end this turn.',
 } as const;
 
-/** Server-authored classes only: never expose provider arguments or exception text. */
+/** Server-authored classes only: never expose provider arguments or exception text.
+ * `diagnosticId` is a server-generated reference only. */
 export class CodexHostToolRequestError extends Error {
-  constructor(readonly category: keyof typeof hostToolFailureMessages) {
+  constructor(
+    readonly category: keyof typeof hostToolFailureMessages,
+    readonly diagnosticId?: string,
+  ) {
     super(hostToolFailureMessages[category]);
     this.name = 'CodexHostToolRequestError';
   }
+}
+function hostToolFailureText(error: CodexHostToolRequestError): string {
+  return (
+    hostToolFailureMessages[error.category] +
+    (error.diagnosticId ? ` Reference: ${error.diagnosticId}` : '')
+  );
 }
 
 /** The launched app-server reported a Codex version outside the trusted launcher
@@ -518,6 +533,7 @@ export class CodexAppServerClient {
   private initializing?: Promise<void>;
   private initializationFrame?: JsonObject;
   private environmentLaunch?: { create: () => RpcProcess };
+  private readonly launchedExecutable?: string;
   private environmentAttempts = 0;
   private environmentRetryTimer?: ReturnType<typeof setTimeout>;
   private waitingForEnvironment = false;
@@ -539,6 +555,8 @@ export class CodexAppServerClient {
       loginOnly?: boolean;
       /** Trusted same-command fresh process launch, before any model turn. */
       environmentLaunch?: { create: () => RpcProcess };
+      /** The target of an agentProcessCommand launch, to explain a failed start. */
+      launchedExecutable?: string;
       /** Trusted opt-in metadata observer; prepared persistence must succeed before write. */
       observeTurnStartWrite?: TurnInputWriteObserver;
       /** Trusted launcher selection; never read from provider notifications. */
@@ -557,6 +575,7 @@ export class CodexAppServerClient {
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxFrameBytes = options.maxFrameBytes ?? CHAT_MAX_NATIVE_FRAME_BYTES;
     this.environmentLaunch = options.environmentLaunch;
+    this.launchedExecutable = options.launchedExecutable;
     this.bindChild(child);
   }
 
@@ -598,6 +617,14 @@ export class CodexAppServerClient {
             this.close(new CodexTransportError('environment_pending'));
           }
         }, 10_000);
+        return;
+      }
+      const launchFailure =
+        !this.ready && this.launchedExecutable
+          ? agentLaunchFailure(this.launchedExecutable, code)
+          : undefined;
+      if (launchFailure) {
+        this.close(this.processFailure('process_error', launchFailure));
         return;
       }
       this.close(
@@ -814,28 +841,30 @@ export class CodexAppServerClient {
       assertHostCodexRuntimeVersion(isolated ? env : base, executablePath),
     );
     executable?.assertCurrent();
-    return new CodexAppServerClient(
-      spawn(
-        executablePath ?? 'codex',
-        [
-          'app-server',
-          '--stdio',
-          '-c',
-          `forced_login_method="${authentication}"`,
-          ...Object.entries(provider?.configuration ?? { model_provider: 'openai' }).flatMap(
-            ([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`],
-          ),
-          ...(isolated ? ['-c', 'cli_auth_credentials_store="file"'] : []),
-          ...(lifecycle || authentication === 'api'
-            ? Object.entries(codexRuntimeOverrides({})).flatMap(([key, value]) => [
-                '-c',
-                `${key}=${JSON.stringify(value)}`,
-              ])
-            : []),
-        ],
-        { env, stdio: ['pipe', 'pipe', 'pipe'] },
+    const [command, args] = agentProcessCommand(executablePath ?? 'codex', [
+      'app-server',
+      '--stdio',
+      '-c',
+      `forced_login_method="${authentication}"`,
+      ...Object.entries(provider?.configuration ?? { model_provider: 'openai' }).flatMap(
+        ([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`],
       ),
-      { lifecycle, modelProvider: provider?.modelProvider ?? 'openai', apiProvider: provider },
+      ...(isolated ? ['-c', 'cli_auth_credentials_store="file"'] : []),
+      ...(lifecycle || authentication === 'api'
+        ? Object.entries(codexRuntimeOverrides({})).flatMap(([key, value]) => [
+            '-c',
+            `${key}=${JSON.stringify(value)}`,
+          ])
+        : []),
+    ]);
+    return new CodexAppServerClient(
+      spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] }),
+      {
+        lifecycle,
+        modelProvider: provider?.modelProvider ?? 'openai',
+        apiProvider: provider,
+        launchedExecutable: executablePath,
+      },
     );
   }
 
@@ -1166,6 +1195,7 @@ export class CodexAppServerClient {
             const known = error instanceof CodexHostToolRequestError;
             createLogger('codex-app-server-client').warn('Codex host tool request rejected', {
               failureClass: known ? error.category : 'tool_dispatch_failed',
+              ...(known && error.diagnosticId ? { diagnosticId: error.diagnosticId } : {}),
             });
             // JSON-RPC errors are collapsed by Codex into "dynamic tool request
             // failed". A failed tool result preserves our bounded diagnostic.
@@ -1177,7 +1207,7 @@ export class CodexAppServerClient {
                   {
                     type: 'inputText',
                     text: known
-                      ? hostToolFailureMessages[error.category]
+                      ? hostToolFailureText(error)
                       : 'Mitzo could not dispatch this tool request. No external action was confirmed. Inspect current state before retrying.',
                   },
                 ],

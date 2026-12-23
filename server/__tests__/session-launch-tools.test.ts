@@ -1,5 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionLaunchTools } from '../session-launch-tools.js';
+import { installSeatTermGuard } from '../seat-term-guard.js';
+import { installReviewerAutoStart } from '../reviewer-auto-start.js';
+import { PR_WATCH_AUTHOR, SeatStore } from '../seat-store.js';
 
 vi.mock('../agent-library-transport.js', () => ({
   captureAgentLibraryAuthorization: () => ({ auth: { id: 'login' }, assertCurrent: vi.fn() }),
@@ -25,7 +32,10 @@ const host = vi.hoisted(() => {
     { account: accounts.enmaas, harness: 'codex', targetId: 'host-mac-codex', modes },
     { account: accounts.claude, harness: 'claude-sdk', targetId: 'host-mac-vertex', modes },
   ];
-  return { ref, accounts, routes };
+  // Runs during route resolution (an await in production): a test seam for
+  // seat policy changes that race a proposal.
+  const inventoryRead = { hook: undefined as (() => void) | undefined };
+  return { ref, accounts, routes, inventoryRead };
 });
 vi.mock('../account-profiles.js', () => ({
   loadAccountProfiles: () => ({
@@ -38,6 +48,7 @@ vi.mock('../account-profiles.js', () => ({
 }));
 vi.mock('../ordinary-local-codex-entry.js', () => ({
   ordinaryRepositoryRuntimeInventory: (location: string, harness: string) => {
+    host.inventoryRead.hook?.();
     if (location !== 'local') throw Error('unavailable');
     return { result: { routes: host.routes.filter((route) => route.harness === harness) } };
   },
@@ -290,6 +301,20 @@ describe('StartSession proposal tool', () => {
         expect(result.startupBlocker).toBeUndefined();
       },
     );
+    // 17 Dec 2026: worker-proposed Codex reviewer cards (913039d9, 97b4e926)
+    // passed accountReference as SessionAccounts lists it and kept the saved
+    // Claude host, so they could not start until the operator edited them.
+    it.each(['StartSession', 'TelosCreateSession'] as const)(
+      '%s moves an account with its listed accountReference to that engine host',
+      async (tool) => {
+        const { result, saved } = await propose(tool, {
+          account: enMaas,
+          accountReference: host.accounts.enmaas,
+        });
+        expect(saved.runtime.execution).toEqual({ location: 'local', targetId: 'host-mac-codex' });
+        expect(result.startupBlocker).toBeUndefined();
+      },
+    );
     it.each(['StartSession', 'TelosCreateSession'] as const)(
       '%s blocks an agent-supplied host that does not run the account engine',
       async (tool) => {
@@ -407,5 +432,299 @@ describe('StartSession proposal tool', () => {
       f.tools.execute(input, new AbortController().signal, { turnId: 'turn', callId: 'call' }),
     ).rejects.toThrow('revoked');
     expect(f.store.propose).not.toHaveBeenCalled();
+  });
+});
+
+// Dimitri, 10 Dec 2026: "Every CoS should start every agent in auto mode."
+describe('seat-proposed sessions default to Auto', () => {
+  const isActiveMember = vi.fn<(chatId: string) => boolean>();
+  beforeEach(() => {
+    isActiveMember.mockReset();
+    installSeatTermGuard({ isActiveMember } as never);
+  });
+  afterEach(() => installSeatTermGuard(undefined));
+  const unset = { requestId: input.requestId, title: input.title, prompt: input.prompt };
+  const call = { turnId: 'turn', callId: 'call' };
+  const proposedMode = (f: ReturnType<typeof fixture>) =>
+    f.store.propose.mock.calls.at(-1)![0].configuration.mode;
+
+  it('defaults a seat member StartSession proposal without a mode to auto', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(isActiveMember).toHaveBeenCalledWith('source');
+    expect(proposedMode(f)).toBe('auto');
+  });
+
+  it('defaults a seat member TelosCreateSession proposal without a mode to auto', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(
+      { ...unset, itemId: 'selected-slice', expectedRevision: 'a'.repeat(64) },
+      new AbortController().signal,
+      call,
+      'TelosCreateSession',
+    );
+    expect(proposedMode(f)).toBe('auto');
+  });
+
+  it('keeps a mode the seat member chose', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(
+      { ...unset, overrides: { mode: 'agent' } },
+      new AbortController().signal,
+      call,
+    );
+    expect(proposedMode(f)).toBe('agent');
+  });
+
+  it('keeps the saved default for ordinary chats', async () => {
+    isActiveMember.mockReturnValue(false);
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(proposedMode(f)).toBe('agent');
+  });
+
+  it('keeps the saved default when seat membership cannot be read', async () => {
+    isActiveMember.mockImplementation(() => {
+      throw Error('seat store closed');
+    });
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(proposedMode(f)).toBe('agent');
+  });
+});
+
+// Dimitri, 17 Dec 2026: read-only cross-family reviewers proposed by seat
+// workers start without an approval card; everything else keeps the card.
+describe('StartSession reviewer proposals', () => {
+  const MIN = 60_000;
+  const call = { turnId: 'turn', callId: 'call' };
+  const review = { repository: 'dimakis/mitzo', pullRequest: 1650 };
+  const policy = {
+    account: {
+      accountId: 'a',
+      provider: 'openai-codex' as const,
+      profileRevision: '1',
+      model: 'gpt-review',
+    },
+    maxConcurrent: 3,
+    idleMinutes: 20,
+    cardLapseMinutes: 45,
+  };
+  let dir: string;
+  let seats: SeatStore;
+  const start = vi.fn(async (record: unknown) => record);
+  const live: unknown[] = [];
+  const author = { provider: 'anthropic-vertex' };
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'reviewer-proposal-'));
+    seats = new SeatStore(join(dir, 'seats.db'));
+    seats.createSeat({ id: 'mitzo', title: 'Mitzo', telosItemId: '9023449ff7a06d01' });
+    seats.registerWorker({
+      seatId: 'mitzo',
+      chatId: 'source',
+      role: 'PR',
+      requestId: randomUUID(),
+    });
+    seats.append({
+      seatId: 'mitzo',
+      ledger: 'merge_queue',
+      chatId: PR_WATCH_AUTHOR,
+      system: PR_WATCH_AUTHOR,
+      expectedRevision: seats.ledger('mitzo', 'merge_queue').revision,
+      requestId: randomUUID(),
+      source: 'PR Watch',
+      entries: [
+        {
+          key: 'dimakis/mitzo#1650',
+          data: {
+            pr: { repo: 'dimakis/mitzo', number: 1650 },
+            ownerChatId: 'source',
+            authorChatId: 'source',
+          },
+        },
+      ],
+    });
+    live.length = 0;
+    author.provider = 'anthropic-vertex';
+    start.mockClear();
+    installReviewerAutoStart({
+      eligibility: {
+        seats,
+        launches: { liveReviewers: () => live as never },
+        provider: () => author.provider,
+        codexProvider: (provider) => provider === 'openai-codex',
+      },
+      lifecycle: { start } as never,
+      reviewerOf: () => undefined,
+    });
+  });
+  afterEach(() => {
+    installReviewerAutoStart(undefined);
+    seats.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const caller = {
+    requestId: input.requestId,
+    title: 'Review #1650',
+    prompt: 'Check the seat authority change.',
+    // A caller's own runtime choices never reach an auto-started reviewer.
+    overrides: { mode: 'ask', runtime: { account: { accountId: 'claude', model: 'opus' } } },
+    review,
+  };
+
+  it('starts an eligible reviewer at once with the seat reviewer and read-only profile', async () => {
+    seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+    const f = fixture();
+    const result = (await f.tools.execute(
+      caller,
+      new AbortController().signal,
+      call,
+    )) as unknown as {
+      autoStart: { started: boolean; seatId: string };
+    };
+    const proposed = f.store.propose.mock.calls.at(-1)![0];
+    expect(proposed.configuration).toMatchObject({
+      mode: 'auto',
+      runtime: {
+        account: { accountId: 'a', model: 'gpt-review' },
+        accountReference: { accountId: 'a', provider: 'openai-codex', profileRevision: '1' },
+        agentProfile: { kind: 'builtin', profileId: 'mitzo-readonly-reviewer', revision: 1 },
+        execution: { location: 'local', targetId: 'host' },
+      },
+      extraTools: [],
+    });
+    expect(proposed.review).toEqual(review);
+    expect(proposed.reviewerAutoStart).toMatchObject({ seatId: 'mitzo', idleMinutes: 20 });
+    expect(proposed.reviewerAuthSessionId).toBe('login');
+    expect(proposed.lapsesAt).toBeUndefined();
+    expect(proposed.prompt).toMatch(
+      /^Mitzo started you as a read-only reviewer of dimakis\/mitzo#1650/,
+    );
+    expect(proposed.prompt).toContain('recipientConversationId source');
+    expect(proposed.prompt.endsWith(caller.prompt)).toBe(true);
+    expect(start).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: '9fbe6c84-ebac-4223-9f48-617f3ab7075f' }),
+      { id: 'login' },
+    );
+    expect(result.autoStart).toMatchObject({ started: true, seatId: 'mitzo' });
+  });
+
+  it.each([
+    ['auto_start_off', () => {}, 30],
+    [
+      'same_family',
+      () => {
+        // A Codex-authored PR with a Codex seat reviewer.
+        author.provider = 'openai-codex';
+        seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+      },
+      45,
+    ],
+    [
+      // Read-only enforcement is qualified only on Local Mac Codex.
+      'reviewer_route_unqualified',
+      () =>
+        seats.updateSeat('mitzo', {
+          reviewerAutoStart: {
+            ...policy,
+            account: { ...policy.account, accountId: 'claude', provider: 'anthropic-claude' },
+          },
+        }),
+      45,
+    ],
+    [
+      'pr_reviewer_live',
+      () => {
+        seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+        live.push({ review, state: 'running', reviewerAutoStart: { seatId: 'mitzo' } });
+      },
+      45,
+    ],
+  ])(
+    'keeps an ineligible (%s) reviewer an ordinary card that lapses',
+    async (reason, setup, minutes) => {
+      setup();
+      const f = fixture();
+      const before = Date.now();
+      const result = (await f.tools.execute(
+        caller,
+        new AbortController().signal,
+        call,
+      )) as unknown as {
+        autoStart: { started: boolean; reason: string; lapsesInMinutes: number };
+      };
+      const proposed = f.store.propose.mock.calls.at(-1)![0];
+      expect(proposed.configuration.mode).toBe('ask');
+      expect(proposed.configuration.runtime.account.accountId).toBe('claude');
+      expect(proposed.prompt).toBe(caller.prompt);
+      expect(proposed.reviewerAutoStart).toBeUndefined();
+      expect(proposed.review).toEqual(review);
+      expect(proposed.lapsesAt).toBeGreaterThanOrEqual(before + minutes * MIN);
+      expect(start).not.toHaveBeenCalled();
+      expect(result.autoStart).toMatchObject({ started: false, reason, lapsesInMinutes: minutes });
+    },
+  );
+
+  it('keeps a non-seat caller an ordinary card without a lapse', async () => {
+    seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+    seats.removeWorker({ seatId: 'mitzo', chatId: 'source', requestId: randomUUID() });
+    const f = fixture();
+    const result = (await f.tools.execute(
+      caller,
+      new AbortController().signal,
+      call,
+    )) as unknown as {
+      autoStart: { started: boolean; reason: string };
+    };
+    const proposed = f.store.propose.mock.calls.at(-1)![0];
+    expect(proposed.lapsesAt).toBeUndefined();
+    expect(proposed.reviewerAutoStart).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+    expect(result.autoStart).toMatchObject({ started: false, reason: 'not_seat_worker' });
+  });
+
+  // Codex review of b30cbeb4d, finding 2: the route is resolved across an await
+  // from one policy; a policy replaced meanwhile must not start the old account.
+  describe('a seat policy replaced while the route resolves', () => {
+    afterEach(() => {
+      host.inventoryRead.hook = undefined;
+    });
+    const replaceWith = (model: string) =>
+      seats.updateSeat('mitzo', {
+        reviewerAutoStart: { ...policy, account: { ...policy.account, model } },
+      });
+
+    it('resolves again and starts the replacement policy', async () => {
+      seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+      host.inventoryRead.hook = () => {
+        host.inventoryRead.hook = undefined;
+        replaceWith('gpt-replacement');
+      };
+      const f = fixture();
+      await f.tools.execute(caller, new AbortController().signal, call);
+      const proposed = f.store.propose.mock.calls.at(-1)![0];
+      expect(proposed.configuration.runtime.account.model).toBe('gpt-replacement');
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to the card when the policy keeps changing', async () => {
+      seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+      let model = 0;
+      host.inventoryRead.hook = () => replaceWith(`gpt-${++model}`);
+      const f = fixture();
+      const result = (await f.tools.execute(
+        caller,
+        new AbortController().signal,
+        call,
+      )) as unknown as { autoStart: { started: boolean; reason: string } };
+      const proposed = f.store.propose.mock.calls.at(-1)![0];
+      expect(proposed.reviewerAutoStart).toBeUndefined();
+      expect(proposed.configuration.runtime.account.accountId).toBe('claude');
+      expect(start).not.toHaveBeenCalled();
+      expect(result.autoStart).toMatchObject({ started: false, reason: 'policy_changed' });
+    });
   });
 });

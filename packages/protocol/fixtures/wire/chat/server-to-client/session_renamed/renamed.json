@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_renamed",
+  "source": "synthetic",
+  "description": "Session title changed.",
+  "message": {
+    "type": "session_renamed",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 4,
+    "name": "List files"
+  }
+}

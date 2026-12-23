@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "token_update",
+  "source": "synthetic",
+  "description": "Context usage update during a turn.",
+  "message": {
+    "type": "token_update",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 7,
+    "agentContext": 1500,
+    "turnIndex": 1,
+    "sessionTotal": 3600,
+    "sessionTotalStatus": "observed"
+  }
+}

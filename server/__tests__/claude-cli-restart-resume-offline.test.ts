@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -48,7 +48,9 @@ const start = (id: string): Event => [
     },
   },
 ];
-/** First request runs a side-effecting long Bash; later requests answer text. */
+/** First request runs a side-effecting long Bash; later requests answer text,
+ * so a resume that lost the cut call fails its assertions instead of starting
+ * another two-minute command and hanging past the test timeout. */
 async function mockMessagesApi(marker: string) {
   const requests: Array<Array<{ role: string; content: unknown }>> = [];
   const server: Server = createServer((request, response) => {
@@ -62,7 +64,7 @@ async function mockMessagesApi(marker: string) {
       }
       const messages = (JSON.parse(body || '{}') as { messages?: [] }).messages ?? [];
       requests.push(messages);
-      if (!JSON.stringify(messages).includes('toolu_restart'))
+      if (requests.length === 1)
         return stream(response, [
           start('tool'),
           [
@@ -106,6 +108,20 @@ async function mockMessagesApi(marker: string) {
   cleanups.push(() => new Promise((resolve) => server.close(resolve)));
   const port = (server.address() as import('node:net').AddressInfo).port;
   return { url: `http://127.0.0.1:${port}`, requests };
+}
+/** Name the stage that stalled instead of reaching the whole-test timeout. */
+async function within<T>(work: Promise<T>, ms: number, stage: () => string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${stage()} (after ${ms} ms)`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const user = (text: string): SDKUserMessage => ({
   type: 'user',
@@ -189,10 +205,27 @@ it.skipIf(!existsSync(executable))(
     while (!existsSync(marker) && Date.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 100));
     expect(existsSync(marker)).toBe(true);
+    // Claude Code resumes from the conversation it saved, and the Bash marker
+    // does not order that save. Crash only once the cut call is on disk, as
+    // the parity restart scenarios do; a crash before it is a different case.
+    const projects = join(home, 'config', 'projects');
+    const savedCall = () =>
+      existsSync(projects) &&
+      readdirSync(projects, { recursive: true })
+        .map(String)
+        .filter((file) => file.endsWith('.jsonl'))
+        .some((file) => readFileSync(join(projects, file), 'utf8').includes('toolu_restart'));
+    while (!savedCall() && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(savedCall(), 'Claude Code saved the running tool call').toBe(true);
     // The server dies mid tool call: its CLI process group goes with it.
     killGroups();
     firstInput.close();
-    await drained;
+    await within(
+      drained,
+      15_000,
+      () => 'The first query did not end after its CLI process group was killed',
+    );
     expect(sessionId).toBeDefined();
     // The cut turn never produced a result.
     expect(firstResult).toBeUndefined();
@@ -202,10 +235,18 @@ it.skipIf(!existsSync(executable))(
     cleanups.push(() => next.close());
     nextInput.push(user('What happened? Continue.'));
     const seen: SDKMessage[] = [];
-    for await (const event of next) {
-      seen.push(event);
-      if (event.type === 'result') break;
-    }
+    await within(
+      (async () => {
+        for await (const event of next) {
+          seen.push(event);
+          if (event.type === 'result') break;
+        }
+      })(),
+      30_000,
+      () =>
+        `The resumed CLI produced no result; events [${seen.map((e) => e.type).join(', ')}], ` +
+        `${api.requests.length} model requests`,
+    );
 
     expect(seen.at(-1)).toMatchObject({ type: 'result', subtype: 'success', is_error: false });
     // One request ran the tool and one carried the explicit next message: the

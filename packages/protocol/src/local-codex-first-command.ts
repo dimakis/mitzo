@@ -186,6 +186,46 @@ export const LocalCodexFirstCommandReceiptSchema = z.strictObject({
   state: z.enum(['reserved', 'uncertain', 'consumed', 'preparing']),
 });
 export type LocalCodexFirstCommandReceipt = z.infer<typeof LocalCodexFirstCommandReceiptSchema>;
+/** Sanitized provider failure attached to a refused entry or a retained
+ * command observation, so the client can render the reviewed stable code and
+ * message instead of generic unavailable text. Mirrors the ProviderFailure
+ * interface in types.ts; only reviewed categories and limit types parse. */
+export const ProviderFailureWireSchema = z.strictObject({
+  category: z.enum([
+    'overloaded',
+    'rate_limited',
+    'usage_exhausted',
+    'timeout',
+    'transport',
+    'policy',
+    'context',
+    'authentication',
+    'input_modality',
+    'unknown',
+  ]),
+  code: z.string().min(1).max(200).optional(),
+  retryable: z.boolean(),
+  ambiguous: z.boolean(),
+  attempt: z.number().int().nonnegative(),
+  correlationId: z.uuid(),
+  retryAfterMs: z.number().int().nonnegative().optional(),
+  resetsAt: z.number().int().nonnegative().optional(),
+  limitType: z
+    .enum([
+      'five_hour',
+      'seven_day',
+      'seven_day_opus',
+      'seven_day_sonnet',
+      'seven_day_overage_included',
+      'overage',
+      'credits',
+      'spend_limit',
+    ])
+    .optional(),
+  accountLabel: z.string().min(1).max(120).optional(),
+  message: z.string().min(1).max(2048),
+});
+export type ProviderFailureWire = z.infer<typeof ProviderFailureWireSchema>;
 /** A retained receipt observation is not acknowledgement of this submitted request. */
 export const LocalCodexRetainedCommandObservationSchema = z.strictObject({
   ok: z.literal(false),
@@ -194,6 +234,9 @@ export const LocalCodexRetainedCommandObservationSchema = z.strictObject({
   clientMsgId: reference,
   sessionId: reference,
   state: z.enum(['reserved', 'uncertain', 'consumed']),
+  // The first reviewed provider refusal in the preparation chain keeps its
+  // stable code and message instead of the generic unavailable text.
+  providerFailure: ProviderFailureWireSchema.optional(),
 });
 
 /** Generic runtime entry retains the same receipt semantics and route-specific reasons. */
@@ -227,6 +270,7 @@ export const OrdinaryRuntimeEntryFailureSchema = z.strictObject({
   clientMsgId: reference,
   sessionId: reference,
   runtimeFailure: RuntimeFailureSchema,
+  providerFailure: ProviderFailureWireSchema.optional(),
 });
 
 /** Withdrawal is a non-delivery receipt. The old command ID can never execute. */
@@ -237,3 +281,19 @@ export const OrdinaryCommandWithdrawalReceiptSchema = z.strictObject({
   sessionId: reference,
   wireFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 });
+
+/** Terminal settlement of a retained Claude command (failed startup, ended
+ * runtime or restart). Its ID can never execute, so the device retires its copy
+ * and keeps the composer draft. `notice` is the host's sanctioned outcome text.
+ * not_delivered proves the agent never received it; unknown means it may have. */
+export const OrdinarySdkSettledCommandSchema = z.strictObject({
+  ok: z.literal(false),
+  code: z.literal('command_settled'),
+  settlement: z.enum(['not_delivered', 'unknown']),
+  error: z.string().min(1).max(2048),
+  clientMsgId: reference,
+  sessionId: reference,
+  /** The classified startup failure, when this request observed it directly. */
+  runtimeFailure: RuntimeFailureSchema.optional(),
+});
+export type OrdinarySdkSettledCommand = z.infer<typeof OrdinarySdkSettledCommandSchema>;

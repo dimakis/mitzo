@@ -7,9 +7,27 @@ import { deliverRetainedSessionEvent } from '../query-loop.js';
 import { EventStore } from '../event-store.js';
 import { reportRetainedRuntimeFailure } from '../retained-runtime-failure.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
+import { DiskSpaceFloorError } from '../disk-guard.js';
 import { NativeExecutionPolicyChangedError } from '../codex-native-execution-policy.js';
 import { RuntimeFailureSchema, runtimeFailureMessage } from '@mitzo/protocol';
 import { replayError, recordAcceptedReplaySession } from '../public-replay-error.js';
+it('retains a free-space floor refusal as a named, restorable diagnostic', () => {
+  const store = new EventStore(':memory:');
+  try {
+    store.upsertSession({ sessionId: 'disk-chat', cwd: '/offline/task' });
+    const error = Error('Workspace claim failed', {
+      cause: new DiskSpaceFloorError('workspace', 19 * 1024 ** 3, 20 * 1024 ** 3),
+    });
+    reportRetainedRuntimeFailure({ store, sessionId: 'disk-chat', error });
+    const event = store.getLatestEvent('disk-chat', 'error')!;
+    const failure = RuntimeFailureSchema.parse(event.payload.runtimeFailure);
+    expect(failure.runtimeFailureCode).toBe('disk_space_below_floor');
+    expect(event.payload.error).toBe(runtimeFailureMessage(failure));
+    expect(event.payload.error).toContain('Not enough disk space');
+  } finally {
+    store.close();
+  }
+});
 it('retains a policy diagnostic that the strict client protocol can restore', () => {
   const store = new EventStore(':memory:');
   try {

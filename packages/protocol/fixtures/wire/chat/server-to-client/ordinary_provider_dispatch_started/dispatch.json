@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "ordinary_provider_dispatch_started",
+  "source": "synthetic",
+  "description": "The provider accepted the command.",
+  "message": {
+    "type": "ordinary_provider_dispatch_started",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 21,
+    "messageId": "user-msg-fixture-1"
+  }
+}

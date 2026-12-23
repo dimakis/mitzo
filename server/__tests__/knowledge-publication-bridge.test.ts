@@ -547,6 +547,38 @@ it('prewarms the published snapshot without replacing command-time freshness rec
   expect(s.adapt).toHaveBeenCalledOnce();
 });
 
+it('skips warmup re-verification of an unchanged snapshot but never a command selection', async () => {
+  const s = await setup({ optionalPaths: ['context/'] });
+  s.fetcher.mockImplementation(async () => Response.json({ current: s.selection }));
+  const signal = new AbortController().signal;
+  const first = await s.bridge.prewarm(signal);
+  expect(s.adapt).toHaveBeenCalledOnce();
+  // Tamper with the published source: an unchanged snapshot is not re-hashed by
+  // warmup (it grants nothing), so the next warmup does no verification work...
+  await writeFile(join(s.directory, 'context.json'), '{"tampered":true}');
+  await expect(s.bridge.prewarm(signal)).resolves.toEqual(first);
+  expect(s.adapt).toHaveBeenCalledOnce();
+  // ...while every command selection verifies the publication completely.
+  await expect(s.bridge.reconcile(signal)).rejects.toThrow('Publication context changed');
+  // A changed snapshot is verified and converted by warmup again: a tampered
+  // one is rejected for its content, a valid one is converted.
+  await addPublished(s, 'context/2.md');
+  await expect(s.bridge.prewarm(signal)).rejects.toThrow('Publication context changed');
+  expect(s.adapt).toHaveBeenCalledOnce();
+  await writeFile(join(s.directory, 'context.json'), '{}');
+  const changed = JSON.parse(await readFile(join(s.directory, 'manifest.json'), 'utf8'));
+  s.fetcher.mockImplementation(async () =>
+    Response.json({
+      current: { ...s.selection, manifestSha256: hash(JSON.stringify(changed)) },
+    }),
+  );
+  await expect(s.bridge.prewarm(signal)).resolves.toHaveProperty(
+    'sourceCommit',
+    s.selection.revision,
+  );
+  expect(s.adapt).toHaveBeenCalledTimes(2);
+});
+
 it('classifies every publication failure stage with a bounded, credential-free code', async () => {
   const s = await setup();
   const signal = new AbortController().signal;

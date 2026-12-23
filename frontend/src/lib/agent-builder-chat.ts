@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { chatStorage } from './large-chat-storage';
 import {
   AgentLibrarySourceContentSchema,
@@ -85,7 +86,7 @@ export async function openAgentBuilderChat(
   if (prior?.sessionId) {
     let hidden: boolean;
     try {
-      const response = await apiFetch(`/api/sessions/${encodeURIComponent(prior.sessionId)}/meta`);
+      const response = await apiFetch(sessionRoutes.meta(prior.sessionId));
       if (!response.ok) throw Error('Conversation visibility unavailable');
       const meta: unknown = await response.json();
       if (

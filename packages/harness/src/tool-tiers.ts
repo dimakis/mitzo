@@ -19,6 +19,10 @@ const READ_ONLY_TOOLS = new Set([
   // Shell gws reads approved by Mitzo's broker (server/gws-broker.ts).
   'GwsRead',
   'mcp__mitzo-connections__GoogleWorkspaceRead',
+  'PrStatus',
+  'mcp__mitzo-connections__PrStatus',
+  'SessionAccounts',
+  'mcp__mitzo-connections__SessionAccounts',
   'ListConnections',
   'RequestConnectionAccess',
   'mcp__mitzo-connections__ListConnections',
@@ -47,6 +51,10 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
   'mcp__mitzo-connections__SchedulePrompt': 'standard',
   'mcp__mitzo-connections__SessionTimers': 'standard',
   'mcp__mitzo-connections__SendSessionMessage': 'standard',
+  PrStatus: 'safe',
+  'mcp__mitzo-connections__PrStatus': 'safe',
+  SessionAccounts: 'safe',
+  'mcp__mitzo-connections__SessionAccounts': 'safe',
   'mcp__mitzo-connections__SaveKnowledgeDraft': 'standard',
   Glob: 'safe',
   Grep: 'safe',
@@ -65,7 +73,6 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
   mcp__telos__TelosReadArtifact: 'safe',
 
   TodoWrite: 'standard',
-  Task: 'unknown',
 
   Write: 'standard',
   Edit: 'standard',
@@ -75,6 +82,12 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
 
   Bash: 'elevated',
   Shell: 'elevated',
+  // Sub-agents add no authority of their own: every tool a sub-agent calls
+  // passes this session's handler. Auto admits them; Agent still cards.
+  // Monitor stays untiered: its command does not pass the Bash/Shell worktree
+  // and sandbox-flag guards, so a person still reviews it.
+  Agent: 'elevated',
+  Task: 'elevated',
 };
 
 let activeTiers: Record<string, ToolTier> = { ...DEFAULT_TOOL_TIERS };

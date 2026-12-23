@@ -192,7 +192,10 @@ export function useConversationPresentation(options: ConversationPresentationOpt
         epoch.current === generation &&
         readId.current === identity &&
         !abort.signal.aborted;
-      publish({ ...(background ? {} : { loading: true }), error: null });
+      // Background observation keeps the last known state until its own result
+      // arrives. Clearing loading/error here would toggle header status on every
+      // poll tick and shift the layout around it.
+      if (!background) publish({ loading: true, error: null });
       try {
         let projection: CollaborationProjection,
           hasMoreEvents = false;
@@ -245,9 +248,26 @@ export function useConversationPresentation(options: ConversationPresentationOpt
   const refresh = useCallback(async () => {
     return (await read(false))?.view;
   }, [read]);
-  const observeTranscript = useCallback(async () => {
-    return (await read(false, true))?.view;
-  }, [read]);
+  // Several pollers (live progress, retained-send checks) observe the same
+  // transcript. Join an in-flight observation instead of aborting and
+  // restarting it; each settled observation lets the next tick read afresh.
+  const observation = useRef<{
+    owner: object;
+    promise: Promise<CollaborationView | undefined>;
+  } | null>(null);
+  const observeTranscript = useCallback((): Promise<CollaborationView | undefined> => {
+    if (observation.current?.owner === owner) return observation.current.promise;
+    const entry = {
+      owner,
+      promise: read(false, true).then((result) => result?.view),
+    };
+    observation.current = entry;
+    const settle = () => {
+      if (observation.current === entry) observation.current = null;
+    };
+    entry.promise.then(settle, settle);
+    return entry.promise;
+  }, [read, owner]);
   const refreshEvents = useCallback(async () => {
     await read(true);
   }, [read]);

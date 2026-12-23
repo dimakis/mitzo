@@ -5,8 +5,8 @@ import type { EventStore } from './event-store.js';
 import type { RepositoryWorkspaces, RepositoryWorkspace } from './repository-workspaces.js';
 import type { LocalRemovalPreview } from './session-removal.js';
 
-/** Retirement preserves bytes under the existing workspace owner. A linked
- * worktree has external Git custody and is explicitly retained for review. */
+/** Retirement runs under the existing workspace owner for independent clones and
+ * linked worktrees alike, keeping only a Git bundle/patch snapshot. */
 export function createLocalSessionRemoval(deps: {
   events: Pick<EventStore, 'getSession'>;
   workspaces(): RepositoryWorkspaces;
@@ -34,12 +34,12 @@ export function createLocalSessionRemoval(deps: {
   };
   const preview = (id: string): LocalRemovalPreview => {
     const record = owned(id);
-    return !record?.taskIdentity || record.taskIdentity.linkedGit
+    return !record?.taskIdentity
       ? retained()
       : {
           action: 'retire',
           reason:
-            'The owned checkout will be preserved and retired after the runtime stops. Its verified archive and original files remain retained; this does not reclaim their disk space.',
+            'After the runtime stops, unpushed commits and uncommitted changes are kept as a verified Git bundle and patch, caches are dropped, and the checkout is deleted to reclaim its disk space.',
         };
   };
   return {
@@ -63,6 +63,7 @@ export function createLocalSessionRemoval(deps: {
       if (preview(id).action === 'retain') return;
       const record = owned(id)!;
       await deps.workspaces().retireTask(record.id, record.binding, {
+        reason: 'chat-removal',
         assertCurrent: async (current) => {
           assertCurrent();
           if (

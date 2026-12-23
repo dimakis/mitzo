@@ -18,6 +18,9 @@ export interface MitzoNotification {
   title: string;
   body: string;
   sessionId?: string;
+  /** Another chat this item concerns, for seat relation only (for example the
+   * chat that requested a stopped chat). Never a navigation target or authority. */
+  relatedSessionId?: string;
   permId?: string;
   request?: PermissionRequest;
   inboxFilename?: string;
@@ -27,6 +30,12 @@ export interface MitzoNotification {
   resolution: NotificationResolution | null;
   resolvedAt: number | null;
   archivedAt?: number | null;
+  /**
+   * A question whose live card expired (or was lost at restart) before anyone
+   * answered it. It grants nothing and cannot be answered here, but it stays in
+   * Needs you, pointing at its chat, until the operator dismisses (archives) it.
+   */
+  unanswered?: true;
   inbox?: {
     agent: string;
     tags: string[];
@@ -90,4 +99,23 @@ export interface NotificationFeed {
   total: number;
   preferences: NotificationPreferences;
   delivery: { configured: boolean; registeredDevices: number };
+}
+
+/**
+ * The interactive in-place decision request (Today's Needs you), the same one
+ * Inbox sends: `{sessionId, decision}`. The respond route accepts `requestId`
+ * only together with `nativeAction` and `reviewed`, which belong to the native
+ * push-action path, so this request never sends them. Server route tests
+ * import this builder to prove the real route accepts exactly what the UI sends.
+ */
+export type InteractiveRespondDecision = 'once' | 'deny';
+export function interactiveRespondRequest(
+  notificationId: string,
+  sessionId: string,
+  decision: InteractiveRespondDecision,
+): { path: string; body: { sessionId: string; decision: InteractiveRespondDecision } } {
+  return {
+    path: `/api/notifications/${encodeURIComponent(notificationId)}/respond`,
+    body: { sessionId, decision },
+  };
 }

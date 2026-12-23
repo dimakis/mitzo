@@ -15,7 +15,7 @@ const pr = {
 };
 const report = {
   user: { login: 'reviewer' },
-  body: `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`,
+  body: `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`,
   state: 'COMMENTED',
   commit_id: head,
   submitted_at: '2026-10-28T18:00:00Z',
@@ -24,9 +24,23 @@ const withFindings = (summary: string, recommendation = 'merge', newBlocking = 0
   report.body
     .replace('LGTM — no issues found.', summary)
     .replace('`merge`', `\`${recommendation}\``)
-    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`) +
-  '- Non-blocking follow-ups: 1\n\n### `server/x.ts`\n- **missing_tests** `[follow-up]`\n';
+    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`)
+    .replace('- Non-blocking follow-ups: 0', '- Non-blocking follow-ups: 1') +
+  '\n### `server/x.ts`\n- **missing_tests** `[follow-up]`\n';
 const followUpOnly = ['Found **1** issue(s).', 'Found **2** issue(s) (1 warning).'];
+const followUps = '- Non-blocking follow-ups: 0\n';
+const deferred = '- Repeated/deferred findings: 0\n';
+// Clean LGTM header, but an open, missing, reformatted or duplicated count.
+const openOrMalformedCounts = [
+  report.body.replace(followUps, '- Non-blocking follow-ups: 2\n'),
+  report.body.replace(deferred, '- Repeated/deferred findings: 1\n'),
+  report.body.replace(followUps, '- Non-blocking follow-ups: 2 (style)\n'),
+  report.body.replace(followUps, '**Non-blocking follow-ups:** 2\n'),
+  report.body.replace(followUps, ''),
+  report.body.replace(deferred, ''),
+  report.body + followUps,
+  report.body + '\n> **Non-blocking follow-ups:** 3\n',
+];
 const stillBlocked = [
   withFindings('Found **1** issue(s).', 'merge', 1),
   withFindings('Found **1** issue(s) (1 critical).'),
@@ -211,16 +225,16 @@ it.each([
   expect(result.every((r: ReturnType<typeof JSON.parse>) => r.decision !== 'merged')).toBe(true);
   expect(f.calls.filter((r) => r.startsWith('PUT'))).toHaveLength(0);
 });
-it.each(followUpOnly)(
-  'lands a merge verdict whose only findings are follow-ups: %s',
-  async (summary) => {
+// Every finding, including non-blocking follow-ups, must be fixed before merge
+// (Dimitri, 5 Dec 2026; mirrors dimakis/mgmt#383).
+it.each([...followUpOnly.map((summary) => withFindings(summary)), ...openOrMalformedCounts])(
+  'never lands a verdict with open follow-ups or missing/malformed counts %#',
+  async (body) => {
     const f = fixture();
-    f.data['GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews'] = [
-      { ...report, body: withFindings(summary) },
-    ];
-    expect(
-      (await reconcile(f.github, f.config)).map((r: ReturnType<typeof JSON.parse>) => r.decision),
-    ).toEqual(['merged']);
+    f.data['GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews'] = [{ ...report, body }];
+    const result = await reconcile(f.github, f.config);
+    expect(result.every((r: ReturnType<typeof JSON.parse>) => r.decision !== 'merged')).toBe(true);
+    expect(f.calls.filter((r) => r.startsWith('PUT'))).toHaveLength(0);
   },
 );
 it.each(stillBlocked)('never lands blocked or forged follow-up reports %#', async (body) => {
