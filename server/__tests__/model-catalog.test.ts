@@ -21,6 +21,25 @@ it('reads the requested 6.2 models from the pinned CLI metadata with their reaso
     expect(model.defaultReasoningEffort).toBe('low');
   }
 });
+it('reads Astra 6.3 from the pinned 0.178.0 CLI metadata with its persistent reasoning choice', async () => {
+  const evidence = JSON.parse(
+    readFileSync(
+      new URL('../../implementation-evidence/codex-runtime-0.178.0.json', import.meta.url),
+      'utf8',
+    ),
+  );
+  const request = vi.fn().mockResolvedValue(evidence.catalog);
+  const models = await readCodexModels({ request });
+  expect(models).toEqual([
+    {
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3-Astra',
+      reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+      defaultReasoningEffort: 'low',
+    },
+  ]);
+  expect(evidence.catalog.data[0]).toMatchObject({ isDefault: true, hidden: false });
+});
 it('retains only an approved sign-in diagnostic and clears it after recovery', async () => {
   const key = 'sign-in-diagnostic';
   const diagnosticId = '566e4644-cd56-4b29-938b-586d69c850ef';

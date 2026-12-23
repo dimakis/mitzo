@@ -1474,7 +1474,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../__tests__/existing-local-repository-workspaces.test.ts',
   '../__tests__/fixtures/admitted-mac-service-chat.ts',
   '../__tests__/fixtures/canonical-review-completion.ts',
-  '../__tests__/fixtures/codex-native-permission-protocol-0.171.0.json',
+  '../__tests__/fixtures/codex-native-permission-protocol-0.178.0.json',
   '../__tests__/fixtures/codex-refresh-auth.ts',
   '../__tests__/fixtures/collaboration-application-review.ts',
   '../__tests__/fixtures/collaboration-navigation.ts',
