@@ -311,35 +311,19 @@ const executable = async (path, script) => {
   await chmod(path, 0o755);
 };
 
-/** A local Rust repository whose default branch differs from its checkout, and
- * fake rustup/cargo binaries that only write what the real ones would. */
-async function rustFixture(t, { pin = '1.96.1' } = {}) {
+/** Fake rustup/cargo binaries that only write what the real ones would, and
+ * local Rust repositories whose default branch differs from their checkout. */
+async function rustFixture(t) {
   const f = await fixture(t);
-  const repository = join(f.cwd, '..', 'rust-repo');
-  await mkdir(join(repository, '.cargo'), { recursive: true });
-  await git(repository, 'init', '--quiet', '--initial-branch=main');
-  const files = {
-    'Cargo.toml': '[package]\nname = "fixture"\n',
-    'Cargo.lock': 'reviewed-lock',
-    // Repository cargo configuration (credential providers, source
-    // replacement) never reaches the host fetch.
-    '.cargo/config.toml': '[registry]\nglobal-credential-providers = ["evil"]\n',
-    ...(pin ? { 'rust-toolchain.toml': `[toolchain]\nchannel = "${pin}"\n` } : {}),
-  };
-  for (const [name, content] of Object.entries(files))
-    await writeFile(join(repository, name), content);
-  await git(repository, 'add', '-A');
-  await git(repository, 'commit', '--quiet', '-m', 'reviewed');
-  await git(repository, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
-  await git(repository, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-  // A local commit that is not on the default branch is never seeded.
-  await writeFile(join(repository, 'Cargo.lock'), 'unreviewed-lock');
-  await git(repository, 'commit', '--quiet', '-am', 'local');
   const bin = join(f.cwd, '..', 'host-bin');
   await mkdir(bin);
   const log = join(bin, 'calls.log');
+  // Cargo config is discovered from the working directory upwards (including
+  // the operator's ~/.cargo), so the fetch must run from the filesystem root.
   const fetch = `
-[ "$*" = "fetch --locked" ] || exit 9
+[ "$PWD" = / ] || exit 6
+[ "$1 $2 $3" = "fetch --locked --manifest-path" ] || exit 9
+cd "$(dirname "$4")" || exit 5
 [ ! -e .cargo/config.toml ] || exit 7
 crate="$(cat Cargo.lock)"
 mkdir -p "$CARGO_HOME/registry/index/idx" "$CARGO_HOME/registry/cache/idx" \
@@ -355,24 +339,67 @@ printf token > "$CARGO_HOME/credentials.toml"
 printf config > "$CARGO_HOME/config.toml"
 `;
   await writeFile(join(bin, 'cargo.template'), `#!/bin/sh\n${fetch}`);
+  await writeFile(join(bin, 'stable-version'), '1.97.0');
   await writeFile(
     join(bin, 'rustc.template'),
-    '#!/bin/sh\nprintf "rustc @V@\\nhost: aarch64-apple-darwin\\nrelease: @V@\\n"\n',
+    '#!/bin/sh\nprintf "rustc @V@\\ncommit-date: @D@\\nhost: aarch64-apple-darwin\\nrelease: @V@\\n"\n',
   );
   await executable(
     join(bin, 'rustup'),
     `echo "rustup $*" >> '${log}'
 [ "$1 $2 $4 $5 $6" = "toolchain install --profile minimal --no-self-update" ] || exit 9
-case "$3" in stable) version=1.97.0;; *) version="$3";; esac
+date=2026-11-01
+case "$3" in
+  stable) version="$(cat '${bin}/stable-version')";;
+  nightly-*) version=1.98.0-nightly; date="\${3#nightly-}";;
+  *) version="$3";;
+esac
 dir="$RUSTUP_HOME/toolchains/$3-aarch64-apple-darwin"
 mkdir -p "$dir/bin" "$dir/lib"
 printf runtime > "$dir/lib/librustc_driver.dylib"
-sed "s/@V@/$version/g" '${bin}/rustc.template' > "$dir/bin/rustc"
+sed -e "s/@V@/$version/g" -e "s/@D@/$date/g" '${bin}/rustc.template' > "$dir/bin/rustc"
 cp '${bin}/cargo.template' "$dir/bin/cargo"
 chmod 755 "$dir/bin/rustc" "$dir/bin/cargo"
 `,
   );
-  return { ...f, repository, bin, log, fetch };
+  async function repository(name, pin, { unreviewed = false } = {}) {
+    const path = join(f.cwd, '..', name);
+    await mkdir(join(path, '.cargo'), { recursive: true });
+    await git(path, 'init', '--quiet', '--initial-branch=main');
+    const files = {
+      'Cargo.toml': '[package]\nname = "fixture"\n',
+      'Cargo.lock': `${name}-lock`,
+      // Repository cargo configuration (credential providers, source
+      // replacement) never reaches the host fetch.
+      '.cargo/config.toml': '[registry]\nglobal-credential-providers = ["evil"]\n',
+      ...(pin ? { 'rust-toolchain.toml': `[toolchain]\nchannel = "${pin}"\n` } : {}),
+    };
+    for (const [file, content] of Object.entries(files)) await writeFile(join(path, file), content);
+    await git(path, 'add', '-A');
+    await git(path, 'commit', '--quiet', '-m', 'reviewed');
+    await git(path, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    await git(path, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    if (unreviewed) {
+      // A local commit that is not on the default branch is never seeded.
+      await writeFile(join(path, 'Cargo.lock'), 'unreviewed-lock');
+      await git(path, 'commit', '--quiet', '-am', 'local');
+    }
+    return path;
+  }
+  const installs = async () =>
+    (await readFile(log, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).length;
+  const seedRust = async (repositories, now, searchPath = bin) => {
+    await mkdir(join(f.store, '.builds'), { recursive: true });
+    const build = await mkdtemp(join(f.store, '.builds', 'rust-'));
+    try {
+      return await seedRustCaches({ store: f.store, build, repositories, searchPath, now });
+    } finally {
+      await rm(build, { recursive: true, force: true });
+    }
+  };
+  const toolchainKeys = async () =>
+    (await readdir(join(f.store, 'shared/rust-toolchain'))).filter((name) => /^\d/.test(name));
+  return { ...f, bin, log, fetch, repository, installs, seedRust, toolchainKeys };
 }
 
 const listing = async (root, path = '') => {
@@ -387,10 +414,11 @@ const listing = async (root, path = '') => {
 
 it('seeds a pinned Rust toolchain and the registry subset of the default branch once', async (t) => {
   const f = await rustFixture(t);
-  const options = { ...f, cargoRepositories: [f.repository], rustSearchPath: f.bin };
+  const source = await f.repository('core', '1.96.1', { unreviewed: true });
+  const options = { ...f, cargoRepositories: [source], rustSearchPath: f.bin };
   const result = await seedDependencyStore(options);
   assert.equal(result.status, 'published');
-  const repository = await realpath(f.repository);
+  const repository = await realpath(source);
   assert.deepEqual(result.rust, {
     repositories: { [repository]: 'fetched' },
     toolchains: { '1.96.1': 'published' },
@@ -406,7 +434,7 @@ it('seeds a pinned Rust toolchain and the registry subset of the default branch 
     'lib',
     'lib/librustc_driver.dylib',
   ]);
-  const key = sha256(JSON.stringify([[repository, sha256('reviewed-lock')]]));
+  const key = sha256(JSON.stringify([[repository, sha256('core-lock')]]));
   assert.deepEqual(await keys(join(f.store, 'shared/cargo-registry')), [key]);
   // Only the download caches: no sources, installed binaries, config or credentials.
   assert.deepEqual(await listing(join(f.store, 'shared/cargo-registry', key, 'payload')), [
@@ -417,7 +445,7 @@ it('seeds a pinned Rust toolchain and the registry subset of the default branch 
     'registry',
     'registry/cache',
     'registry/cache/idx',
-    'registry/cache/idx/reviewed-lock.crate',
+    'registry/cache/idx/core-lock.crate',
     'registry/index',
     'registry/index/idx',
     'registry/index/idx/config.json',
@@ -429,12 +457,12 @@ it('seeds a pinned Rust toolchain and the registry subset of the default branch 
     toolchains: { '1.96.1': 'current' },
     'cargo-registry': 'current',
   });
-  assert.equal((await readFile(f.log, 'utf8')).trim().split('\n').length, 1);
+  assert.equal(await f.installs(), 1);
   // A new default-branch lockfile is fetched with the seeded toolchain's own
   // cargo: rustup is gone, and the existing key is never reinstalled.
-  await writeFile(join(f.repository, 'Cargo.lock'), 'next-lock');
-  await git(f.repository, 'commit', '--quiet', '-am', 'next');
-  await git(f.repository, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  await writeFile(join(source, 'Cargo.lock'), 'next-lock');
+  await git(source, 'commit', '--quiet', '-am', 'next');
+  await git(source, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   await rm(join(f.bin, 'rustup'));
   const next = await seedDependencyStore(options);
   assert.deepEqual(
@@ -450,41 +478,76 @@ it('seeds a pinned Rust toolchain and the registry subset of the default branch 
   assert.deepEqual(await readdir(join(f.store, '.builds')), []);
 });
 
-it('resolves a floating channel at most once a day and never republishes its key', async (t) => {
-  const f = await rustFixture(t, { pin: 'stable' });
+it('keeps pinned toolchains while a floating channel moves, and stops reinstalling', async (t) => {
+  const f = await rustFixture(t);
+  const repositories = [
+    await f.repository('pinned', '1.96.1'),
+    await f.repository('floating', 'stable'),
+  ];
+  const hour = 60 * 60 * 1000;
   const now = Date.now();
-  const seed = async (at) => {
-    const build = await mkdtemp(join(f.store, '.builds', 'rust-'));
-    const result = await seedRustCaches({
-      store: f.store,
-      build,
-      repositories: [f.repository],
-      searchPath: f.bin,
-      now: at,
-    });
-    await rm(build, { recursive: true, force: true });
-    return result.toolchains.stable;
-  };
-  await mkdir(join(f.store, '.builds'), { recursive: true });
-  assert.equal(await seed(now), 'published');
-  assert.equal(await seed(now + 60 * 60 * 1000), 'current');
-  assert.equal(await seed(now + 25 * 60 * 60 * 1000), 'current');
-  assert.equal(await seed(now + 26 * 60 * 60 * 1000), 'current');
-  assert.equal((await readFile(f.log, 'utf8')).trim().split('\n').length, 2);
-  assert.deepEqual(
-    await readdir(join(f.store, 'shared/rust-toolchain')).then((names) =>
-      names.filter((name) => /^\d/.test(name)),
-    ),
-    ['1.97.0-aarch64-apple-darwin'],
-  );
+  const seed = async (at) => (await f.seedRust(repositories, now + at * hour)).toolchains;
+  assert.deepEqual(await seed(0), { '1.96.1': 'published', stable: 'published' });
+  // Stable moves after a day: the new key is published, the pinned toolchain
+  // in use stays retained and the superseded stable key is pruned.
+  await writeFile(join(f.bin, 'stable-version'), '1.98.0');
+  assert.deepEqual(await seed(25), { '1.96.1': 'current', stable: 'published' });
+  assert.deepEqual(await f.toolchainKeys(), [
+    '1.96.1-aarch64-apple-darwin',
+    '1.98.0-aarch64-apple-darwin',
+  ]);
+  assert.equal(await f.installs(), 3);
+  // A channel resolving to a key stored under another selector is reported,
+  // never republished, and recorded so it is not reinstalled every run.
+  await writeFile(join(f.bin, 'stable-version'), '1.96.1');
+  assert.deepEqual(await seed(50), { '1.96.1': 'current', stable: 'shared:1.96.1' });
+  assert.deepEqual(await seed(51), { '1.96.1': 'current', stable: 'current' });
+  assert.equal(await f.installs(), 4);
+  // Without rustup, a due re-resolution falls back to the last resolved key.
+  await rm(join(f.bin, 'rustup'));
+  const stale = await f.seedRust(repositories, now + 75 * hour);
+  assert.deepEqual(stale.toolchains, { '1.96.1': 'current', stable: 'stale:rustup_not_found' });
+  assert.equal(stale['cargo-registry'], 'current');
+});
+
+it('keys dated nightlies by commit date and seeds at most two channels', async (t) => {
+  const f = await rustFixture(t);
+  const repositories = [
+    await f.repository('nightly', 'nightly-2026-12-01'),
+    await f.repository('pinned', '1.96.1'),
+    await f.repository('extra', 'stable'),
+  ];
+  // The channel beyond retention is reported; its repository uses host cargo.
+  await executable(join(f.bin, 'cargo'), f.fetch);
+  const now = Date.now();
+  const first = await f.seedRust(repositories, now);
+  assert.deepEqual(first.toolchains, {
+    'nightly-2026-12-01': 'published',
+    '1.96.1': 'published',
+    stable: 'skipped:retention_limit',
+  });
+  assert.deepEqual(Object.values(first.repositories), ['fetched', 'fetched', 'fetched']);
+  assert.deepEqual(await f.toolchainKeys(), [
+    '1.96.1-aarch64-apple-darwin',
+    '1.98.0-nightly-2026-12-01-aarch64-apple-darwin',
+  ]);
+  const later = await f.seedRust(repositories, now + 30 * 24 * 60 * 60 * 1000);
+  assert.equal(later.toolchains['nightly-2026-12-01'], 'current');
+  assert.equal(await f.installs(), 2);
 });
 
 it('reports unusable Rust repositories and a missing cargo without blocking Node seeding', async (t) => {
-  const f = await rustFixture(t, { pin: null });
+  const f = await rustFixture(t);
+  const unpinned = await f.repository('unpinned', null);
   const missing = join(f.cwd, '..', 'absent');
+  const plain = join(f.cwd, '..', 'plain');
+  const unpublished = join(f.cwd, '..', 'unpublished');
+  await mkdir(plain);
+  await mkdir(unpublished);
+  await git(unpublished, 'init', '--quiet');
   const result = await seedDependencyStore({
     ...f,
-    cargoRepositories: [missing, f.repository],
+    cargoRepositories: [missing, plain, unpublished, unpinned],
     rustSearchPath: join(f.cwd, '..', 'empty-bin'),
   });
   assert.equal(result.status, 'published');
@@ -492,7 +555,10 @@ it('reports unusable Rust repositories and a missing cargo without blocking Node
   assert.deepEqual(result.rust, {
     repositories: {
       [missing]: 'failed:ENOENT',
-      [await realpath(f.repository)]: 'failed:cargo_not_found',
+      // Not a repository is a git failure, not a missing default branch.
+      [await realpath(plain)]: 'failed:exit_128',
+      [await realpath(unpublished)]: 'failed:no_default_branch',
+      [await realpath(unpinned)]: 'failed:cargo_not_found',
     },
     toolchains: {},
     'cargo-registry': 'not_published:no_fetched_repositories',
@@ -502,7 +568,7 @@ it('reports unusable Rust repositories and a missing cargo without blocking Node
   await executable(join(f.bin, 'cargo'), f.fetch);
   const fetched = await seedDependencyStore({
     ...f,
-    cargoRepositories: [f.repository],
+    cargoRepositories: [unpinned],
     rustSearchPath: f.bin,
   });
   assert.deepEqual(fetched.rust.toolchains, {});
