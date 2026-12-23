@@ -131,6 +131,17 @@ export type SeatRole = 'term' | 'former_term' | 'worker';
 export type SeatWorkerResumeCause = 'activity' | 'report';
 export type LedgerRevisions = Record<StoredSeatLedgerName, number>;
 
+/** A chat retirement effect of a Workers write (seat_worker_effects). */
+export interface SeatWorkerEffect {
+  id: number;
+  seatId: string;
+  revision: number;
+  chatId: string;
+  kind: 'retire' | 'reopen';
+  writtenBy: string;
+  attempts: number;
+}
+
 export interface AppendReceipt {
   /** unchanged: every entry matched the current rows, so no revision was written. */
   status: 'appended' | 'replayed' | 'unchanged';
@@ -439,7 +450,72 @@ export class SeatStore {
         row TEXT, resumed_at INTEGER, resumed_by TEXT
       );
       CREATE INDEX IF NOT EXISTS seat_worker_lineage_to ON seat_worker_lineage(to_chat_id);
+      -- A chat that consented to work for a seat: the operator registered it
+      -- (or approved its binding), rotation made it a successor, or it reported
+      -- its own Workers row. Only such a chat is retired when its row is
+      -- closed; a term cannot retire an arbitrary chat by adding and closing it.
+      CREATE TABLE IF NOT EXISTS seat_worker_vouches (
+        seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL,
+        via TEXT NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, chat_id)
+      );
+      -- Chat retirement effects of Workers writes, recorded in the write's own
+      -- transaction so none is lost across a restart: 'retire' when the term or
+      -- operator closes another chat's row, 'reopen' when it re-adds one.
+      CREATE TABLE IF NOT EXISTS seat_worker_effects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, seat_id TEXT NOT NULL REFERENCES seats(id),
+        revision INTEGER NOT NULL, chat_id TEXT NOT NULL, kind TEXT NOT NULL,
+        written_by TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL,
+        code TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER,
+        settled_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS seat_worker_effects_state ON seat_worker_effects(state, id);
     `);
+    // Vouches for workers registered before vouches were recorded: operator
+    // and rotation writes, own reports and approved worker bindings that are
+    // still in the history (once; compaction may already have pruned some).
+    if (!this.db.prepare("SELECT 1 FROM seat_meta WHERE key='worker_vouches_backfilled'").get())
+      this.db.transaction(() => {
+        const vouch = this.db.prepare(
+          'INSERT OR IGNORE INTO seat_worker_vouches (seat_id, chat_id, via, at) VALUES (?,?,?,?)',
+        );
+        for (const row of this.db
+          .prepare(
+            "SELECT seat_id, updated_by, updated_at, entries FROM seat_ledger_writes WHERE ledger='workers'",
+          )
+          .all() as Array<{
+          seat_id: string;
+          updated_by: string;
+          updated_at: number;
+          entries: string;
+        }>)
+          for (const entry of JSON.parse(row.entries) as Array<{ key: string; op: string }>) {
+            if (entry.op !== 'upsert') continue;
+            const via =
+              row.updated_by === OPERATOR_AUTHOR
+                ? 'operator'
+                : row.updated_by === ROTATION_AUTHOR
+                  ? 'rotation'
+                  : row.updated_by === entry.key
+                    ? 'self'
+                    : null;
+            if (via) vouch.run(row.seat_id, entry.key, via, row.updated_at);
+          }
+        for (const row of this.db
+          .prepare(
+            "SELECT seat_id, chat_id, decided_at, requested_at FROM seat_binding_requests WHERE role='worker' AND status IN ('approved','already_bound')",
+          )
+          .all() as Array<{
+          seat_id: string;
+          chat_id: string;
+          decided_at: number | null;
+          requested_at: number;
+        }>)
+          vouch.run(row.seat_id, row.chat_id, 'binding', row.decided_at ?? row.requested_at);
+        this.db
+          .prepare("INSERT INTO seat_meta (key, value) VALUES ('worker_vouches_backfilled', ?)")
+          .run(String(this.now()));
+      })();
     // Backfill durable join history from terms and every workers write so far.
     this.db.exec(
       'INSERT OR IGNORE INTO seat_chat_history (seat_id, chat_id, joined_at) SELECT seat_id, chat_id, started_at FROM seat_terms',
@@ -851,6 +927,124 @@ export class SeatStore {
         'INSERT INTO seat_worker_starts (seat_id, chat_id, started_at) VALUES (?,?,?) ON CONFLICT(seat_id, chat_id) DO UPDATE SET started_at=excluded.started_at',
       )
       .run(seatId, chatId, at);
+  }
+
+  /**
+   * Record a Workers write's consent and chat retirement effect (in the
+   * write's transaction). An upsert by the operator, rotation or the chat
+   * itself vouches for the chat. Closing another chat's row (term or
+   * operator) queues its retirement; the reconciler retires it only when it
+   * was vouched for. Re-adding a vouched chat (term or operator) queues a
+   * reopen of a seat retirement. Host writers (retention, rotation) keep their
+   * own lineage, and a chat's own write never retires or reopens it.
+   */
+  private noteWorkerEffect(
+    seatId: string,
+    revision: number,
+    entry: { key: string; op: 'upsert' | 'close' },
+    writer: { chatId: string; operator?: boolean; system?: string },
+    at: number,
+    created = false,
+  ) {
+    const self = entry.key === writer.chatId;
+    if (entry.op === 'upsert') {
+      const via = writer.operator
+        ? 'operator'
+        : writer.system === ROTATION_AUTHOR
+          ? 'rotation'
+          : self && !writer.system
+            ? 'self'
+            : null;
+      if (via)
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO seat_worker_vouches (seat_id, chat_id, via, at) VALUES (?,?,?,?)',
+          )
+          .run(seatId, entry.key, via, at);
+      if (!created || self || writer.system) return;
+    } else if (self || writer.system) return;
+    this.db
+      .prepare(
+        `INSERT INTO seat_worker_effects (seat_id, revision, chat_id, kind, written_by, at, state)
+         VALUES (?,?,?,?,?,?,'pending')`,
+      )
+      .run(
+        seatId,
+        revision,
+        entry.key,
+        entry.op === 'close' ? 'retire' : 'reopen',
+        writer.chatId,
+        at,
+      );
+  }
+
+  /** Whether this chat consented to work for the seat (see seat_worker_vouches). */
+  workerVouched(seatId: string, chatId: string): boolean {
+    return !!this.db
+      .prepare('SELECT 1 FROM seat_worker_vouches WHERE seat_id=? AND chat_id=?')
+      .get(seatId, chatId);
+  }
+
+  /** Chat retirement effects of Workers writes still to apply, oldest first. */
+  pendingWorkerEffects(now: number): SeatWorkerEffect[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT id, seat_id, revision, chat_id, kind, written_by, attempts FROM seat_worker_effects
+            WHERE state='pending' AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY id`,
+        )
+        .all(now) as Array<{
+        id: number;
+        seat_id: string;
+        revision: number;
+        chat_id: string;
+        kind: 'retire' | 'reopen';
+        written_by: string;
+        attempts: number;
+      }>
+    ).map((row) => ({
+      id: row.id,
+      seatId: row.seat_id,
+      revision: row.revision,
+      chatId: row.chat_id,
+      kind: row.kind,
+      writtenBy: row.written_by,
+      attempts: row.attempts,
+    }));
+  }
+
+  /** The earliest retry of a pending effect, or null when none waits. */
+  nextWorkerEffectAttempt(): number | null {
+    const row = this.db
+      .prepare(
+        "SELECT MIN(next_attempt_at) AS at FROM seat_worker_effects WHERE state='pending' AND next_attempt_at IS NOT NULL",
+      )
+      .get() as { at: number | null };
+    return row.at;
+  }
+
+  /** Settle an effect (done/skipped/abandoned), or count a failed attempt
+   * and keep it pending until `retryAt`. */
+  settleWorkerEffect(
+    id: number,
+    outcome:
+      | { state: 'done' | 'skipped' | 'abandoned'; code: string }
+      | { state: 'retry'; code: string; retryAt: number },
+  ) {
+    if (outcome.state === 'retry')
+      this.db
+        .prepare(
+          "UPDATE seat_worker_effects SET attempts=attempts+1, code=?, next_attempt_at=? WHERE id=? AND state='pending'",
+        )
+        .run(outcome.code, outcome.retryAt, id);
+    else
+      this.db
+        .prepare(
+          `UPDATE seat_worker_effects SET state=?, code=?, settled_at=?,
+             attempts=attempts+(CASE WHEN ?='abandoned' THEN 1 ELSE 0 END)
+           WHERE id=? AND state='pending'`,
+        )
+        .run(outcome.state, outcome.code, this.now(), outcome.state, id);
   }
 
   private recordJoin(seatId: string, chatId: string, at: number) {
@@ -1487,6 +1681,8 @@ export class SeatStore {
           this.db.prepare('DELETE FROM seat_rotation_authority WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seat_checkins WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seat_worker_starts WHERE seat_id=?').run(id);
+          this.db.prepare('DELETE FROM seat_worker_vouches WHERE seat_id=?').run(id);
+          this.db.prepare('DELETE FROM seat_worker_effects WHERE seat_id=?').run(id);
           // Compaction outcomes are status, not history (a seat with compacted
           // writes has terms, so it never reaches here).
           this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
@@ -2400,9 +2596,12 @@ export class SeatStore {
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
         for (const entry of changed)
-          if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
-          else {
+          if (entry.op === 'close') {
+            if (ledger === 'workers') this.noteWorkerEffect(seat.id, revision, entry, input, at);
+            remove.run(seat.id, ledger, entry.key);
+          } else {
             if (ledger === 'workers') {
+              this.noteWorkerEffect(seat.id, revision, entry, input, at, !existing(entry.key));
               this.recordJoin(seat.id, entry.key, at);
               this.recordWorkerStart(seat.id, entry.key, at);
             }

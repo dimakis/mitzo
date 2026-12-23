@@ -464,8 +464,34 @@ export class SessionMetadataStore {
     if (!db) throw Error('session_store_closed');
     return (
       db
-        .prepare('UPDATE sessions SET retired_at=?, retired_by=? WHERE session_id=?')
+        .prepare(
+          // Reopen also forgets which Watches the retirement stopped.
+          retired
+            ? 'UPDATE sessions SET retired_at=?, retired_by=? WHERE session_id=?'
+            : 'UPDATE sessions SET retired_at=?, retired_by=?, retired_watches=NULL WHERE session_id=?',
+        )
         .run(retired?.at ?? null, retired?.by ?? null, sessionId).changes > 0
+    );
+  }
+
+  /** The PR Watches a retirement stopped (cleared by Reopen). */
+  retiredWatches(sessionId: string): string[] {
+    const db = this.db;
+    if (!db) throw Error('session_store_closed');
+    const row = db
+      .prepare('SELECT retired_watches FROM sessions WHERE session_id=?')
+      .get(sessionId) as { retired_watches: string | null } | undefined;
+    if (!row?.retired_watches) return [];
+    const ids: unknown = JSON.parse(row.retired_watches);
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+  }
+
+  setRetiredWatches(sessionId: string, ids: string[]): void {
+    const db = this.db;
+    if (!db) throw Error('session_store_closed');
+    db.prepare('UPDATE sessions SET retired_watches=? WHERE session_id=?').run(
+      ids.length ? JSON.stringify(ids) : null,
+      sessionId,
     );
   }
 

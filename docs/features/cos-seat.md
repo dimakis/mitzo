@@ -1171,35 +1171,53 @@ idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
   retirement, `report` when the worker appends its own row, which that write
   reopens itself.
 - **Retired when the term or operator closes its row.** A Workers row the
-  seat term or the operator closes (not retention, the feed or rotation)
-  retires that chat unless it is still a term or worker of any seat
-  (`seat-closed-workers.ts`, on the coalesced seat sync; the first pass after
-  start only sets its cursor). The operator's **Retire conversation** (chat
-  menu) does the same. Retired (`SessionRetirement` on session metadata, the
-  single fence): active timers it receives or sent pause (marked; Reopen
-  resumes exactly those, from now; a user's own pause stays), pending prompts
-  to or from it are cancelled, PR wakes are recorded blocked
+  seat term or the operator closes (not retention, the feed or rotation, and
+  not the chat's own close) retires that chat, but only a chat that consented
+  to work for the seat: the operator registered it or approved its binding,
+  rotation made it a successor, it reported its own row, or a term of that
+  seat launched it (`seat_worker_vouches`). A term adding and closing a row
+  for any other chat (the operator's own, another seat's former term, a
+  mistyped ID) retires nothing (logged `seat_worker_not_vouched`). A chat that
+  is still a term or worker of any seat is left alone. Each effect is recorded
+  in the Workers write's own transaction (`seat_worker_effects`), so a close
+  survives a restart and history from before effects were recorded is never
+  replayed; `seat-closed-workers.ts` applies them on the coalesced seat sync.
+  A retirement with a failed step is not success: it stays pending and is
+  retried with backoff (30 s doubling to 10 min, also across restarts), then
+  abandoned after 8 attempts (logged `seat_worker_retire_abandoned`); a chat
+  that no longer exists is logged once and dropped. The term (or operator)
+  re-adding a chat the seat retired reopens it; a chat the operator retired
+  stays retired until the operator reopens it. The operator's **Retire
+  conversation** (chat menu) retires any chat. Retired (`SessionRetirement` on
+  session metadata, the single fence): active timers it receives or sent pause
+  (marked; Reopen resumes exactly those, from now; a user's own pause stays),
+  pending prompts to or from it are cancelled, PR wakes are recorded blocked
   (`conversation_unavailable`), timers, SendSessionMessage and AgentCommunication
   (both directions, `recipient_retired`/`sender_retired`) refuse it, its PR
   Watches stop reversibly and a push from it registers none
-  (`conversation_retired`). A turn already running finishes ("finishing");
-  commands already admitted to a native Codex queue still run. Once idle, the
-  composer (mobile and desktop) is replaced by a Reopen banner (while a turn
-  finishes the composer, and Stop, stay), and Chats hides it behind **Show
-  retired**. The retire and reopen routes need operator authentication (not
-  the agent's internal token). **Reopen** (banner or menu) clears the fence and
-  resumes its paused timers with a fresh check (a timer whose last check is
-  still uncertain stays paused, reported as `heldTimers`); it does not restart
-  Watches, since another chat may own those PRs now, and a stopped Watch stays
-  stopped even if the chat pushes again: the receipt's `stoppedWatches` says
-  how many to restart. If the prompt queue is not running, Retire reports
-  `prompt_queue_unavailable` rather than apparent success. The seat-close pass
-  advances a seat's cursor only after reading it, retries a failed retirement
-  on the next pass (a chat that no longer exists is logged once and dropped),
-  and reads a seat created after start from its first revision; a seat present
-  at start never replays its history, even when its first read failed. Reassign a closed worker's PRs first (the Workers row of their new
-  owner moves their Watch); a closed owner's Merge queue rows otherwise pass
-  to a live watcher or show as watch-lost.
+  (`conversation_retired`). Once idle, the composer (mobile and desktop) is
+  replaced by a Reopen banner (while a turn finishes the composer, and Stop,
+  stay), and Chats hides it behind **Show retired**. The retire and reopen
+  routes need operator authentication (not the agent's internal token). A
+  retirement whose steps did not all finish shows them in an alert with
+  **Retry retirement** (retiring again repeats the steps), never as success.
+  **Reopen** (banner or menu) clears the fence and resumes its paused timers
+  with a fresh check; a timer whose last check is still uncertain, or whose
+  other chat is still retired, stays paused (`heldTimers`; the latter resumes
+  when that chat reopens). It does not restart Watches, since another chat may
+  own those PRs now, and a stopped Watch stays stopped even if the chat pushes
+  again: the receipt's `stoppedWatches` counts the Watches this retirement
+  stopped that are still stopped (not ones paused before). If the prompt queue
+  is not running, Retire reports `prompt_queue_unavailable`.
+- **Retiring a running worker does not stop its turn.** The fence admits
+  nothing new, but a turn already running finishes, and commands already
+  admitted to a native Codex queue still run: it may still push, comment or
+  complete a merge it had started. The receipt says `whileRunning` and the log
+  `retired_while_running` (warn). This is the landing-owner risk: when the
+  closed worker holds a landing turn or owns PRs, first reassign its PRs (the
+  Workers row of their new owner moves their Watch) and let it finish or Stop
+  it, then close its row; a closed owner's Merge queue rows otherwise pass to
+  a live watcher or show as watch-lost.
 - **Read-only after a rotation.** Only a rotated worker (lineage with a
   successor) refuses user sends: "This chat was a <seat> worker and was
   rotated. Continue in its successor". Its Ledger appends are refused (`role:

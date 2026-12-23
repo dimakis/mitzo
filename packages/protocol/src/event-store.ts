@@ -3810,6 +3810,10 @@ export class EventStore {
       db.exec('ALTER TABLE sessions ADD COLUMN retired_by TEXT');
       this.log.info('migrated sessions table: added retired_at, retired_by');
     }
+    if (!columnNames.has('retired_watches')) {
+      db.exec('ALTER TABLE sessions ADD COLUMN retired_watches TEXT');
+      this.log.info('migrated sessions table: added retired_watches');
+    }
   }
 
   private migrateAttentionTracking(db: Database.Database): void {
@@ -9634,6 +9638,15 @@ export class EventStore {
   /** Retire a chat, or Reopen it with null (see SessionRetirement). */
   setSessionRetirement(sessionId: string, retired: SessionRetirement | null): boolean {
     return this.sessionMetadata.setRetirement(sessionId, retired);
+  }
+
+  /** The PR Watches retirement stopped (Reopen reports those still stopped). */
+  retiredWatches(sessionId: string): string[] {
+    return this.sessionMetadata.retiredWatches(sessionId);
+  }
+
+  setRetiredWatches(sessionId: string, ids: string[]): void {
+    this.sessionMetadata.setRetiredWatches(sessionId, ids);
   }
 
   getSessionLearningPolicy(id: string) {

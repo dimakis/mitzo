@@ -101,6 +101,24 @@ describe('task routes', () => {
     expect(res.status).toBe(401);
   });
 
+  it('chat Retire and Reopen refuse the internal agent token (operator login only)', async () => {
+    // Reopen lifts the fence that stops a retired worker: an agent holding
+    // the internal token must not retire or reopen chats.
+    const { INTERNAL_TOKEN } = await import('../internal-token.js');
+    for (const action of ['retire', 'reopen']) {
+      const res = await request(app)
+        .post(`/api/sessions/retire-route-chat/${action}`)
+        .set('x-internal-token', INTERNAL_TOKEN);
+      expect(res.status).toBe(403);
+      expect(res.body.error).toMatch(/Interactive operator authentication/);
+      // The operator's login passes both middlewares and reaches the handler.
+      const operator = await request(app)
+        .post(`/api/sessions/retire-route-chat/${action}`)
+        .set('Cookie', authCookie);
+      expect([401, 403]).not.toContain(operator.status);
+    }
+  });
+
   it('POST /api/tasks — unauthenticated returns 401', async () => {
     const res = await request(app).post('/api/tasks').send({ title: 'Test' });
     expect(res.status).toBe(401);

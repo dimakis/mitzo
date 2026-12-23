@@ -5287,11 +5287,39 @@ app.delete('/api/sessions', (_req, res) => {
 export const chatRetirement = createChatRetirement({
   events: eventStore,
   prompts: () => peekSessionPrompts()?.store ?? null,
-  stopWatches: (id) => prMonitorController.stopConversation(id, 'stopped'),
-  stoppedWatches: (id) =>
-    eventStore.prMonitor
-      .list('ordinary:user', id)
-      .filter((view) => view.subscription.lifecycle === 'paused' && !view.supersededBy).length,
+  watches: {
+    // What a reversible stop pauses: not already paused, and not finished.
+    running: (id) =>
+      eventStore.prMonitor
+        .list('ordinary:user', id)
+        .filter(
+          (view) =>
+            !['paused', 'removed', 'merged', 'closed'].includes(view.subscription.lifecycle),
+        )
+        .map((view) => view.subscription.id),
+    stop: (id) => prMonitorController.stopConversation(id, 'stopped'),
+    stillStopped: (id, ids) =>
+      eventStore.prMonitor
+        .list('ordinary:user', id)
+        .filter(
+          (view) =>
+            ids.includes(view.subscription.id) &&
+            view.subscription.lifecycle === 'paused' &&
+            !view.supersededBy,
+        ).length,
+  },
+  // A turn already running is not interrupted; the receipt and log say so.
+  isBusy: (id) => {
+    const session = registry.findBySessionId(id)?.session;
+    if (!session) return false;
+    return (
+      !!session.currentSnapshot ||
+      !!getCodexRuntime(session)
+        ?.queue()
+        .some((command) => command.status === 'running') ||
+      !!getResponsesRuntime(session)?.isRunning()
+    );
+  },
   changed: () => {
     sseRegistry.broadcast('sessions_changed', {});
     sseRegistry.broadcast('seats_changed', {});
@@ -6399,10 +6427,13 @@ seatPrFeedRef.current = createSeatPrFeed({
 let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
 const seatClosedWorkers = createSeatClosedWorkerRetirement({
   seats: seatStore,
-  // A chat no longer known (deleted or never registered) is final: 'gone'.
-  retire: (chatId) =>
-    chatRetirement.retire(chatId, 'seat').status === 'unavailable' ? 'gone' : 'retired',
+  // A chat no longer known (deleted or never registered) is final: 'gone'. A
+  // retirement with a failed step throws, so it is retried (never 'retired').
+  retire: (chatId) => chatRetirement.retireForSeat(chatId),
+  reopen: (chatId) => chatRetirement.reopenForSeat(chatId).status,
+  launchedBy: (chatId) => launchRequester(sessionLaunchController.launches.store, chatId),
 });
+let seatWorkerEffectRetryTimer: ReturnType<typeof setTimeout> | undefined;
 const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
   seatFeedSyncTimer = setTimeout(() => {
@@ -6410,7 +6441,17 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
     // A worker row the term or operator closed retires that chat (first, so
     // its stopped Watches release their Merge queue rows below).
     try {
-      seatClosedWorkers.reconcile();
+      const { retryAt } = seatClosedWorkers.reconcile();
+      // A failed retirement is retried at its backoff even without a new write.
+      if (retryAt !== null && !seatWorkerEffectRetryTimer)
+        seatWorkerEffectRetryTimer = setTimeout(
+          () => {
+            seatWorkerEffectRetryTimer = undefined;
+            scheduleSeatFeedSync(0);
+          },
+          Math.max(retryAt - Date.now(), 1000),
+        );
+      seatWorkerEffectRetryTimer?.unref?.();
     } catch (error) {
       log.error('Closed seat workers could not be reconciled', {
         stage: 'seat_worker_close',

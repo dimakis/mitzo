@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { SessionRetirement } from '@mitzo/protocol';
-import { setSessionRetired } from '../lib/retire-session';
+import { describeRetirementFailures, setSessionRetired } from '../lib/retire-session';
 
 /**
  * Shown in place of the composer in a retired, idle chat: it accepts no
@@ -29,7 +29,12 @@ export function RetiredChatBanner({
           setBusy(true);
           setError('');
           try {
-            await setSessionRetired(sessionId, false);
+            const result = await setSessionRetired(sessionId, false);
+            // Reopened, but a step did not finish: say so, never apparent success.
+            if (result.failures.length)
+              setError(
+                `Reopened, but not every step finished: ${describeRetirementFailures(result.failures)}.`,
+              );
           } catch (cause) {
             setError(cause instanceof Error ? cause.message : 'Reopen failed');
           } finally {

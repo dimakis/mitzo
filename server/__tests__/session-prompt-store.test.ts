@@ -165,6 +165,27 @@ it('holds a retired timer whose last check is still dispatching instead of resum
   expect(f.store.get(timer.id).status).toBe('paused');
 });
 
+it('keeps a timer paused on Reopen while its other chat is still retired, until that chat reopens', () => {
+  const f = fixture();
+  const retired = new Set<string>();
+  f.store.setRetirementFence((id) => retired.has(id));
+  // The term's check-in to the worker: both ends retired.
+  const timer = f.store.create(f.input, auth, 'agent', 'term', 1000);
+  retired.add('worker');
+  expect(f.store.retireSession('worker', 800_000)).toEqual([timer.id]);
+  retired.add('term');
+  expect(f.store.retireSession('term', 800_000)).toEqual([]);
+  retired.delete('worker');
+  // The term is still retired: resuming would only fail at the next claim.
+  expect(f.store.reopenSession('worker', 900_000)).toEqual({ resumed: [], held: [timer.id] });
+  expect(f.store.get(timer.id)).toMatchObject({ status: 'paused', nextRunAt: null });
+  expect(f.store.due(9_000_000)).toEqual([]);
+  // Reopening the term resumes it: it stayed marked.
+  retired.delete('term');
+  expect(f.store.reopenSession('term', 1_000_000)).toEqual({ resumed: [timer.id], held: [] });
+  expect(f.store.get(timer.id)).toMatchObject({ status: 'active', nextRunAt: 1_600_000 });
+});
+
 it('coalesces overdue intervals into one stable pending delivery and fences edits and cancellation', () => {
   const { store, input } = fixture();
   const timer = store.create(input, auth, 'user', null, 0);

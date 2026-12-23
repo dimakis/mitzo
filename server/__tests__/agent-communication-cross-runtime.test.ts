@@ -1054,7 +1054,15 @@ it('refuses new messages to and from a retired chat but keeps its retained recei
   expect(await f.execute(input)).toMatchObject({ status: 'queued' });
   await expect(
     f.execute({ ...input, requestId: randomUUID(), text: 'After retirement.' }),
-  ).rejects.toMatchObject({ code: 'recipient_retired', stage: 'ownership' });
+  ).rejects.toMatchObject({
+    code: 'recipient_retired',
+    stage: 'ownership',
+    // Correct for the term too: it never tells the term to report to itself.
+    message: expect.stringContaining('The seat term re-adding it as a worker'),
+  });
+  await expect(
+    f.execute({ ...input, requestId: randomUUID(), text: 'After retirement.' }),
+  ).rejects.toMatchObject({ message: expect.not.stringContaining('report to the seat term') });
   const listed = (await f.execute({ operation: 'list', offset: 0 })) as {
     chats: Array<{ conversationId: string }>;
   };

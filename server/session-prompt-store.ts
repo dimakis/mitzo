@@ -227,7 +227,9 @@ export class SessionPromptStore {
   /** Reopen: resume the timers retirement paused, from now (no catch-up
    * burst). The caller clears the retirement first. A timer whose last check
    * is still dispatching or uncertain stays paused (`held`): its receipt must
-   * be settled first, as a user resume requires. */
+   * be settled first, as a user resume requires. A timer whose other chat
+   * (recipient or sender) is still retired stays paused and marked (`held`):
+   * reopening that chat resumes it. */
   reopenSession(sessionId: string, now = Date.now()): { resumed: string[]; held: string[] } {
     return this.db
       .transaction(() => {
@@ -237,6 +239,14 @@ export class SessionPromptStore {
           if (timer.sessionId !== sessionId && timer.sourceSessionId !== sessionId) continue;
           const envelope = this.envelope(timer.id);
           if (!envelope.pausedByRetirement) continue;
+          // Its other chat is still retired: resuming would only fail at the
+          // next claim. It stays marked and paused, so reopening that chat
+          // resumes it.
+          const other = timer.sessionId === sessionId ? timer.sourceSessionId : timer.sessionId;
+          if (other && other !== sessionId && this.isRetired(other)) {
+            held.push(timer.id);
+            continue;
+          }
           delete envelope.pausedByRetirement;
           const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
           if (previous && ['dispatching', 'uncertain'].includes(previous.state)) {

@@ -380,7 +380,9 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'ownership',
             conversationId === owners.conversationId
               ? 'This chat is retired. Nothing was sent. Stop work; the operator can reopen it.'
-              : 'The recipient chat is retired and accepts no messages. Nothing was sent; report to the seat term instead.',
+              : meta.retired.by === 'seat'
+                ? 'The recipient chat was retired when its seat closed its worker row, and accepts no messages. Nothing was sent. The seat term re-adding it as a worker, or the operator reopening it, brings it back.'
+                : 'The recipient chat was retired by the operator and accepts no messages. Nothing was sent. Only the operator can reopen it.',
           );
         const binding = owners.events.getSessionRuntimeBinding(conversationId);
         const liveOwner =
