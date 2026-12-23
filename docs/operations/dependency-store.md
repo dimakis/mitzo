@@ -197,9 +197,10 @@ turn waits at most 15 seconds and provisioning then continues for later
 launches. It runs once per workspace: later calls find the copies present, and
 an incomplete result (store miss or failure) is retried after 10 minutes. The
 host server reads the store and writes only into the workspace (no symlinked
-`.mitzo-devtools` component, no clone over a populated directory). It adds
-`.mitzo-devtools/` to the repository's `info/exclude` (the common Git directory
-of a linked worktree); tracked files are not changed. Without a seeded entry the
+`.mitzo-devtools` component, no clone over a populated directory), plus one
+line: it adds `.mitzo-devtools/` to the repository's existing `info/exclude`
+(the common Git directory of a linked worktree, only when it holds `HEAD` and an
+`info` directory); tracked files are not changed. Without a seeded entry the
 task still gets an empty, persistent `cargo-home` and `npm-cache`. Failures are
 logged (`workspace build caches`, with each kind's `hit`, `present`, `miss`,
 `ambiguous_pin` or `invalid:`/`failed:` reason) and the task runs without that
