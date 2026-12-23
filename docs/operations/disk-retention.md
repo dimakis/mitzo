@@ -147,7 +147,7 @@ a queue without recovery, or an unfinished tool call other than a reviewed
 built-in read (`isIntrinsicRecoveryRead`) stays `native_work_unsettled`. The check
 reads native state only: recovery flags, queued commands and tool receipts are
 kept, so a restored task still asks for the recovery acknowledgement before any
-queued command runs. Explicit chat removal uses the same check.
+queued command runs, after reconciling any uncertain effects behind that recovery. Explicit chat removal uses the same check.
 
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage, including a workspace that could not be
