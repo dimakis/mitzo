@@ -458,8 +458,62 @@ it('verifies a stopped repository task without acknowledging recovery or releasi
   };
   expect(() => f.store.assertRepositoryTaskStopped(record as never)).not.toThrow();
   f.store.enqueue('conversation', binding, { id: 'pending', prompt: 'Continue' });
-  expect(() => f.store.assertRepositoryTaskStopped(record as never)).toThrow();
+  expect(() => f.store.assertRepositoryTaskStopped(record as never)).toThrow(
+    expect.not.objectContaining({ code: expect.anything() }),
+  );
   expect(f.store.commandStatus('conversation', binding, 'pending')).toBe('queued');
+});
+
+it('retires a recovery-fenced task only while its queue waits for operator acknowledgement, without changing native history', () => {
+  const record = { conversationId: 'conversation', binding, directory: '/original' };
+  const stopped = (store: CodexConversationStore) => () =>
+    store.assertRepositoryTaskStopped(record as never);
+  // Startup recovery: interrupted history plus a queue that cannot dispatch.
+  const f = fixture();
+  f.store.finish('conversation', binding, 'original', 'completed', 'turn');
+  f.store.enqueue('conversation', binding, { id: 'pending', prompt: 'Continue' });
+  f.store.recoverAtStartup();
+  expect(stopped(f.store)).not.toThrow();
+  // Restoration rechecks the same read-only fence; resumption still needs the ACK.
+  expect(stopped(f.store)).not.toThrow();
+  expect(f.store.read('conversation', binding).recovery).toBe(1);
+  expect(f.store.commandStatus('conversation', binding, 'pending')).toBe('queued');
+  expect(() => f.store.claimNext('conversation', binding)).toThrow(/explicit acknowledgement/);
+
+  // A recovery that can be released without an operator stays refused, with its own code.
+  const db = new Database(f.path);
+  try {
+    db.prepare('UPDATE codex_conversations SET automatic_recovery=1').run();
+    expect(stopped(f.store)).toThrow(
+      expect.objectContaining({ code: 'native_recovery_unacknowledged' }),
+    );
+    db.prepare('UPDATE codex_conversations SET automatic_recovery=0').run();
+    db.prepare(
+      "INSERT INTO codex_capacity_recoveries(conversation_id,data) VALUES ('conversation','{}')",
+    ).run();
+    expect(stopped(f.store)).toThrow(
+      expect.objectContaining({ code: 'native_recovery_unacknowledged' }),
+    );
+  } finally {
+    db.close();
+  }
+
+  // Unsettled tool receipts: reviewed reads have no effect; anything else stays fenced.
+  const read = fixture();
+  read.store.claimTool('conversation', binding, 'original', 'list-call', {
+    turnId: 'turn',
+    toolName: 'ListConnections',
+    requestHash: 'b'.repeat(64),
+  });
+  expect(stopped(read.store)).toThrow(); // still running
+  read.store.recoverAtStartup();
+  expect(stopped(read.store)).not.toThrow();
+  const effect = fixture({ result: false });
+  effect.store.recoverAtStartup();
+  expect(stopped(effect.store)).toThrow(expect.not.objectContaining({ code: expect.anything() }));
+  expect(() =>
+    read.store.assertRepositoryTaskStopped({ ...record, directory: '/elsewhere' } as never),
+  ).toThrow();
 });
 
 it.each([false, true])(

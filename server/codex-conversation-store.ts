@@ -5771,7 +5771,11 @@ export class CodexConversationStore {
     })();
   }
   /** Read-only native retirement fence. The repository lifecycle owner supplies
-   * its current task identity and separately proves operator/session disposal. */
+   * its current task identity and separately proves operator/session disposal.
+   * Recovery qualifies only while it holds the queue: claimNext refuses every
+   * command until acknowledgeRecovery, which only an operator action reaches
+   * when automatic and capacity recovery are absent. Native history, recovery
+   * flags and tool receipts are never changed here. */
   assertRepositoryTaskStopped(
     record: Readonly<
       Pick<
@@ -5785,22 +5789,39 @@ export class CodexConversationStore {
     this.db.transaction(() => {
       const id = record.conversationId!;
       const state = this.read(id, record.binding);
+      const work = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(status='running'),0) AS running,COALESCE(MAX(status='queued'),0) AS queued FROM codex_commands WHERE conversation_id=? AND status IN ('queued','running')",
+        )
+        .get(id) as { running: number; queued: number };
+      const pendingTools = this.db
+        .prepare(
+          'SELECT tool_name FROM codex_tools WHERE conversation_id=? AND result_content IS NULL',
+        )
+        .all(id) as Array<{ tool_name: string | null }>;
       if (
         state.cwd !== record.directory ||
-        state.recovery ||
-        this.commands(id, record.binding).some(
-          (command) => command.status === 'queued' || command.status === 'running',
-        ) ||
+        work.running ||
+        (work.queued && !state.recovery) ||
         this.hasPreparedRepositoryTransitionHold(id, record.binding) ||
-        this.db
-          .prepare(
-            'SELECT 1 FROM codex_tools WHERE conversation_id=? AND result_content IS NULL LIMIT 1',
-          )
-          .get(id)
+        // Reviewed built-in reads have no effect to settle; others stay fenced.
+        pendingTools.some((tool) => !isIntrinsicRecoveryRead(tool.tool_name ?? ''))
       )
         throw Error('Repository task native work remains active or uncertain');
       this.assertNoPendingThreadDispatch(id, record.binding);
       this.assertNoPendingThreadOwnership(id, record.binding);
+      if (
+        state.recovery &&
+        this.db
+          .prepare(
+            'SELECT 1 FROM codex_conversations WHERE id=? AND automatic_recovery<>0 UNION ALL SELECT 1 FROM codex_capacity_recoveries WHERE conversation_id=? LIMIT 1',
+          )
+          .get(id, id)
+      )
+        throw Object.assign(
+          Error('Repository task native recovery can resume without operator acknowledgement'),
+          { code: 'native_recovery_unacknowledged' },
+        );
     })();
   }
   /** Native observation only; repository custody and current disposal authority

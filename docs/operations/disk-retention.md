@@ -149,6 +149,20 @@ It can retire once its native owner proves there is no pending work. A refusal b
 the task owner names the check, for example `session_active`,
 `execution_not_terminal`, `workspace_referenced` or `native_work_unsettled`.
 
+A Codex chat left in recovery can retire. Every restart marks a chat with queued
+or running commands for recovery, and only an operator acknowledgement clears
+it, so abandoned chats kept it indefinitely. While recovery is set, no queued
+command dispatches until the operator acknowledges it (`claimNext` refuses). So
+recovery and its held queue no longer block retirement. Recovery that could
+resume without the operator (automatic transport recovery or a capacity recovery
+episode) is refused as `native_recovery_unacknowledged`. A running command, a cwd
+change, a repository transition hold, a pending provider dispatch or ownership,
+a queue without recovery, or an unfinished tool call other than a reviewed
+built-in read (`isIntrinsicRecoveryRead`) stays `native_work_unsettled`. The check
+reads native state only: recovery flags, queued commands and tool receipts are
+kept, so a restored task still asks for the recovery acknowledgement before any
+queued command runs. Explicit chat removal uses the same check.
+
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage, including a workspace that could not be
 read at all (`inspection-failed`). A drop that found no cache has outcome
