@@ -115,6 +115,10 @@ import {
   workspaceRuntimePrivateFiles,
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
+import {
+  provisionWorkspaceBuildCaches,
+  workspaceBuildCacheEnvironment,
+} from './workspace-build-caches.js';
 
 /** Force SRT's glob branch so it cannot follow the final selector pointer.
  * macOS Seatbelt sees the pointer's physical directory entry for unlink/create,
@@ -368,6 +372,9 @@ function createSdkBoundary(
       const writableRoots = runtimeOnly
         ? ['/']
         : [...new Set([gitWorkRoot, scratch, accountDirectory])];
+      // Launches without an awaited provision (chat.ts awaits it for turns)
+      // start it here for the next launch. Bounded, read-only store access.
+      if (!runtimeOnly) void provisionWorkspaceBuildCaches(gitWorkRoot, { waitMs: 0 });
       for (const root of writableRoots) if (root !== '/') validatePath(root);
       for (const root of writableRoots)
         if (root !== '/' && (root !== accountDirectory || existsSync(root)))
@@ -490,6 +497,9 @@ function createSdkBoundary(
               XDG_CACHE_HOME: join(scratch, 'cache'),
               npm_config_cache: join(scratch, 'npm'),
               PIP_CACHE_DIR: join(scratch, 'pip'),
+              // Persistent workspace build caches replace the wiped scratch npm
+              // cache and give Cargo/rustup a home (workspace-build-caches.ts).
+              ...workspaceBuildCacheEnvironment(gitWorkRoot, options.env?.PATH ?? ''),
             }
           : {}),
       };
