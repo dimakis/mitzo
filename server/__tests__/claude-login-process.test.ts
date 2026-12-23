@@ -103,6 +103,26 @@ it('cancels a waiting native login and waits for process exit', async () => {
   await login.cancel();
   expect(await login.completion).toMatchObject({ ok: false });
 });
+// Claude Code 2.1.354 keeps "Sign in at:" as its own string (no trailing space)
+// and words the browser fallback "If your browser didn't open, visit".
+it.each([
+  ['Sign in at:\n', 'label line, link on the next line'],
+  ['Sign in at:\r\n', 'label line with CRLF'],
+  ["If your browser didn't open, visit:\n", 'reworded fallback with a colon'],
+  ["If your browser didn't open, visit ", 'reworded fallback without a colon'],
+])('reads the sign-in link after the native label %j (%s)', async (label) => {
+  const f = fixture(
+    `process.stdout.write(${JSON.stringify(label + url + '\n')});setInterval(() => {},1000)`,
+  );
+  const login = await createClaudeLoginProcess(f.root, new AbortController().signal, {
+    executable: f.executable,
+  });
+  try {
+    expect(login.url).toBe(url);
+  } finally {
+    await login.cancel();
+  }
+});
 it('accepts the native terminal fallback and strips formatting split across chunks', async () => {
   const f = fixture(`
     if (!process.stdin.isTTY) process.exit(9);

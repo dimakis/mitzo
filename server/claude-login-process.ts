@@ -192,8 +192,12 @@ export async function createClaudeLoginProcess(
     if (bytes > 32_768) return fail(Error('Native login output exceeded its bound'));
     if (urlFound) return;
     buffer += chunk.toString('utf8');
+    // Claude Code 2.1.322 wrote "Sign in at: <url>"; 2.1.354 keeps "Sign in at:"
+    // as its own string and rewords the fallback to "If your browser didn't open,
+    // visit". Accept either label, an optional colon and the link on the same or
+    // the next line. loginUrl still validates the complete authorization URL.
     const match =
-      /(?:If the browser didn't open, visit: |Sign in at: )(https:\/\/[^\s]+)\r?\n/.exec(
+      /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t]*(?:\r?\n[ \t]*)?(https:\/\/[^\s]+)\r?\n/.exec(
         nativeLoginText(buffer),
       );
     if (match) {
