@@ -498,6 +498,17 @@ it('retires a recovery-fenced task only while its queue waits for operator ackno
     db.close();
   }
 
+  // Recovery held only by uncertain effects (no queue) retires too; resumption
+  // still has to reconcile those effects before any command can dispatch.
+  const ambiguous = fixture();
+  ambiguous.store.finish('conversation', binding, 'original', 'interrupted', 'turn', true);
+  ambiguous.store.recoverAtStartup();
+  expect(ambiguous.store.read('conversation', binding).recovery).toBe(1);
+  expect(stopped(ambiguous.store)).not.toThrow();
+  ambiguous.store.enqueue('conversation', binding, { id: 'later', prompt: 'Continue' });
+  expect(() => ambiguous.store.claimNext('conversation', binding)).toThrow();
+  expect(ambiguous.store.commandStatus('conversation', binding, 'later')).toBe('queued');
+
   // Unsettled tool receipts: reviewed reads have no effect; anything else stays fenced.
   const read = fixture();
   read.store.claimTool('conversation', binding, 'original', 'list-call', {

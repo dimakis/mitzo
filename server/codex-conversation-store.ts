@@ -5772,10 +5772,12 @@ export class CodexConversationStore {
   }
   /** Read-only native retirement fence. The repository lifecycle owner supplies
    * its current task identity and separately proves operator/session disposal.
-   * Recovery qualifies only while it holds the queue: claimNext refuses every
-   * command until acknowledgeRecovery, which only an operator action reaches
-   * when automatic and capacity recovery are absent. Native history, recovery
-   * flags and tool receipts are never changed here. */
+   * Any operator-only recovery qualifies, with or without held queued commands:
+   * claimNext refuses every command until acknowledgeRecovery, which only an
+   * operator action reaches when automatic and capacity recovery are absent.
+   * Uncertain effects behind that recovery still need reconciliation before
+   * acknowledgement after restore. Native history, recovery flags and tool
+   * receipts are never changed here. */
   assertRepositoryTaskStopped(
     record: Readonly<
       Pick<
