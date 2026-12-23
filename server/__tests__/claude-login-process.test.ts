@@ -69,7 +69,7 @@ it.each(['\u0007', '\u001b\\', '\u009c'])(
 it('joins a hard-wrapped native link and describes a cut link only by parameter names', () => {
   const lines = url.match(/.{1,80}/g)!;
   const following = lines.slice(1).join('\r\n') + '\r\nPaste code here if prompted > ';
-  expect(nativeLoginLink(lines[0], '', following)).toBe(url);
+  expect(nativeLoginLink(lines[0], '', following)).toEqual({ url, closed: true });
   let failure: unknown;
   try {
     nativeLoginLink(lines[0], '', 'Paste code here if prompted > ');
@@ -86,10 +86,40 @@ it('joins a hard-wrapped native link and describes a cut link only by parameter 
   });
   expect(JSON.stringify(inner)).not.toMatch(/synthetic-client|platform/);
 });
-it('reads a native link hard-wrapped across lines', async () => {
-  const wrapped = url.match(/.{1,80}/g)!.join('\n');
+it('never treats a wrapped link as closed while its last line may still be arriving', () => {
+  // Wrap so that state begins on a complete line and ends on the last line.
+  const cut = url.indexOf('state=') + 'state=st'.length;
+  const lines = [url.slice(0, 80), url.slice(80, cut), url.slice(cut)];
+  // Chunk boundary inside the last line: its fragment is not yet part of the URL,
+  // and a candidate that validates with a truncated state must stay unclosed.
+  const partial = nativeLoginLink(lines[0], '', `${lines[1]}\r\n${lines[2].slice(0, 2)}`);
+  expect(partial.closed).toBe(false);
+  expect(partial.url).not.toBe(url);
+  // Chunk boundary between the last two lines: still unclosed.
+  expect(nativeLoginLink(lines[0], '', `${lines[1]}\r\n`).closed).toBe(false);
+  // Once a blank line or the prompt arrives, the complete link is closed.
+  expect(nativeLoginLink(lines[0], '', `${lines[1]}\r\n${lines[2]}\r\n\r\n`)).toEqual({
+    url,
+    closed: true,
+  });
+  expect(
+    nativeLoginLink(lines[0], '', `${lines[1]}\r\n${lines[2]}\r\nPaste code here if prompted > `),
+  ).toEqual({ url, closed: true });
+  // A single-line link with nothing after it is valid but not closed.
+  expect(nativeLoginLink(url, '', '')).toEqual({ url, closed: false });
+});
+it.each([
+  ['in one write', 0],
+  ['split inside its last line', 50],
+])('reads a native link hard-wrapped across lines %s', async (_label, delay) => {
+  const cut = url.indexOf('state=') + 'state=st'.length;
+  const wrapped = [url.slice(0, 80), url.slice(80, cut), url.slice(cut)].join('\n');
+  const output = 'Sign in at:\n' + wrapped + '\n\nPaste code here if prompted > ';
+  const split = output.indexOf('state=st') + 'state=st'.length + 2;
   const f = fixture(
-    `process.stdout.write(${JSON.stringify('Sign in at:\n' + wrapped + '\n\nPaste code here if prompted > ')});setInterval(() => {},1000)`,
+    `process.stdout.write(${JSON.stringify(output.slice(0, split))});` +
+      `setTimeout(() => process.stdout.write(${JSON.stringify(output.slice(split))}), ${delay});` +
+      'setInterval(() => {},1000)',
   );
   const login = await createClaudeLoginProcess(f.root, new AbortController().signal, {
     executable: f.executable,
@@ -103,8 +133,8 @@ it('reads a native link hard-wrapped across lines', async () => {
 it('follows the hyperlink target when the visible native link is shortened', () => {
   const shortened = url.slice(0, 80) + '…';
   const raw = `Sign in at:\n\u001b]8;;${url}\u0007${shortened}\u001b]8;;\u0007\n`;
-  expect(nativeLoginLink(shortened, raw)).toBe(url);
-  expect(nativeLoginLink(url, raw)).toBe(url);
+  expect(nativeLoginLink(shortened, raw).url).toBe(url);
+  expect(nativeLoginLink(url, raw).url).toBe(url);
 });
 it.each([
   [

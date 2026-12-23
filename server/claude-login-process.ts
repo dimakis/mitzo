@@ -187,34 +187,46 @@ const OSC8_TARGET =
 /** Characters a wrapped URL line may contain: URL characters only, no spaces. */
 const URL_CONTINUATION = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
 /** The visible link may be shortened or hard-wrapped by the native renderer.
- * Try the visible link, then the link joined with the URL-only lines that
- * follow it, then each hyperlink target a terminal user would follow. Every
- * candidate passes the full validation; report the visible link's failed
- * check if none does. */
-export function nativeLoginLink(visible: string, raw: string, following = '') {
+ * Only complete lines count: a trailing fragment without a newline may still be
+ * growing. `closed` means the link cannot continue (a complete non-URL line, or
+ * a fragment containing a non-URL character such as the prompt's space); an
+ * unclosed link may still gain a wrapped tail, so callers wait before using it.
+ * Candidates, each fully validated: the link joined with its complete URL-only
+ * continuation lines, the first line alone, then each hyperlink target a
+ * terminal user would follow. Reports the first line's failed check if none
+ * validates. */
+export function nativeLoginLink(
+  visible: string,
+  raw: string,
+  following = '',
+): { url: string; closed: boolean } {
+  const lines = following.split('\n');
+  const fragment = lines.pop()!.replace(/\r+$/, '');
   const continuation: string[] = [];
-  for (const line of following.split('\n')) {
+  let closed = false;
+  for (const line of lines) {
     const part = line.replace(/\r+$/, '').trim();
-    if (!URL_CONTINUATION.test(part)) break;
+    if (!URL_CONTINUATION.test(part)) {
+      closed = true;
+      break;
+    }
     continuation.push(part);
   }
-  try {
-    return loginUrl(visible);
-  } catch (visibleFailure) {
-    const candidates = [
-      ...(continuation.length ? [visible + continuation.join('')] : []),
-      ...[...raw.matchAll(OSC8_TARGET)].map(([, target]) => target),
-    ];
-    for (const candidate of candidates) {
-      if (candidate === visible) continue;
-      try {
-        return loginUrl(candidate);
-      } catch {
-        // The visible link's failure remains the reported cause.
-      }
+  if (!closed && fragment && !URL_CONTINUATION.test(fragment.trim())) closed = true;
+  const candidates = [
+    ...(continuation.length ? [visible + continuation.join('')] : []),
+    visible,
+    ...[...raw.matchAll(OSC8_TARGET)].map(([, target]) => target),
+  ];
+  let visibleFailure: unknown;
+  for (const candidate of candidates) {
+    try {
+      return { url: loginUrl(candidate), closed };
+    } catch (cause) {
+      if (candidate === visible) visibleFailure ??= cause;
     }
-    throw visibleFailure;
   }
+  throw visibleFailure;
 }
 
 /** Wrap the documented native command; no token exchange or credential parsing in Mitzo. */
@@ -302,10 +314,26 @@ export async function createClaudeLoginProcess(
   startupTimer.unref();
   child.on('error', fail);
   child.stdin.on('error', fail);
+  // A valid link that could still gain a wrapped tail is published only after
+  // a short quiet period; any further output re-evaluates it first.
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  const publish = (url: string) => {
+    clearTimeout(settle);
+    try {
+      assertCurrent();
+    } catch (cause) {
+      return fail(cause);
+    }
+    urlFound = true;
+    buffer = '';
+    clearTimeout(startupTimer);
+    ready(url);
+  };
   child.stdout.on('data', (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > 32_768) return fail(Error('Native login output exceeded its bound'));
     if (urlFound) return;
+    clearTimeout(settle);
     buffer += chunk.toString('utf8');
     // Claude Code 2.1.322 wrote "Sign in at: <url>"; 2.1.354 keeps "Sign in at:"
     // as its own string and rewords the fallback to "If your browser didn't open,
@@ -322,14 +350,18 @@ export async function createClaudeLoginProcess(
       } catch (cause) {
         return fail(cause);
       }
+      let link: { url: string; closed: boolean };
       try {
-        const url = nativeLoginLink(match[1], buffer, text.slice(match.index + match[0].length));
-        urlFound = true;
-        buffer = '';
-        clearTimeout(startupTimer);
-        ready(url);
+        link = nativeLoginLink(match[1], buffer, text.slice(match.index + match[0].length));
       } catch (cause) {
         linkFailure = cause;
+        return;
+      }
+      linkFailure = undefined;
+      if (link.closed) publish(link.url);
+      else {
+        settle = setTimeout(() => publish(link.url), 300);
+        settle.unref();
       }
     }
   });
@@ -341,6 +373,7 @@ export async function createClaudeLoginProcess(
   child.once('close', (code, termination) => {
     clearTimeout(killTimer);
     clearTimeout(startupTimer);
+    clearTimeout(settle);
     clearTimeout(escalation);
     signal.removeEventListener('abort', abort);
     buffer = '';
