@@ -625,6 +625,24 @@ function gitMetadataRoots(
   };
 }
 
+/** Caller variables a sandboxed command receives. Everything else, including
+ * credentials, is dropped. Workspace build-cache locations
+ * (server/workspace-build-caches.ts) are task paths, not secrets. */
+const FORWARDED_VARIABLES = new Set([
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'CARGO_HOME',
+  'npm_config_cache',
+  'RUSTUP_TOOLCHAIN',
+]);
+export function forwardedCommandEnvironment(source: Record<string, string>) {
+  const env: Record<string, string> = { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' };
+  for (const [name, value] of Object.entries(source))
+    if (FORWARDED_VARIABLES.has(name) || /^MITZO_REPO_[A-Z0-9_]+$/.test(name)) env[name] = value;
+  return env;
+}
+
 /** One SRT process owns one immutable policy; no singleton policy is shared between chats.
  * Native execution stays disabled in the model runtime. This host tool never falls back
  * to unsandboxed execution when SRT, kernel support, or its dependencies are unavailable.
@@ -834,11 +852,7 @@ async function runSandboxedCommand(
       payload.privateNativeFileProgram = { programPath, requestPath };
     }
     await writeFile(settings, JSON.stringify(payload), { mode: 0o600 });
-    const env: Record<string, string> = { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' };
-    for (const [name, value] of Object.entries(options.env)) {
-      if (['PATH', 'LANG', 'LC_ALL'].includes(name) || /^MITZO_REPO_[A-Z0-9_]+$/.test(name))
-        env[name] = value;
-    }
+    const env = forwardedCommandEnvironment(options.env);
     Object.assign(env, {
       HOME: home,
       TMPDIR: scratch,

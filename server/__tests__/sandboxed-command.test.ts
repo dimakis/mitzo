@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { createServer } from 'node:http';
-import { executeSandboxedCommand } from '../sandboxed-command.js';
+import { executeSandboxedCommand, forwardedCommandEnvironment } from '../sandboxed-command.js';
 
 let root: string;
 let cwd: string;
@@ -51,6 +51,26 @@ it('does not execute an already cancelled request', async () => {
   const abort = new AbortController();
   abort.abort();
   await expect(run('touch should-not-exist', { signal: abort.signal })).rejects.toThrow();
+});
+
+it('forwards workspace build-cache locations and drops credentials', () => {
+  expect(
+    forwardedCommandEnvironment({
+      PATH: '/usr/bin:/bin:/ws/.mitzo-devtools/rust-toolchains/k/bin',
+      CARGO_HOME: '/ws/.mitzo-devtools/cargo-home',
+      npm_config_cache: '/ws/.mitzo-devtools/npm-cache',
+      RUSTUP_TOOLCHAIN: '/ws/.mitzo-devtools/rust-toolchains/k',
+      MITZO_REPO_MITZO: '/ws',
+      SECRET_TOKEN: 'never-inherit',
+      HOME: '/Users/operator',
+    }),
+  ).toEqual({
+    PATH: '/usr/bin:/bin:/ws/.mitzo-devtools/rust-toolchains/k/bin',
+    CARGO_HOME: '/ws/.mitzo-devtools/cargo-home',
+    npm_config_cache: '/ws/.mitzo-devtools/npm-cache',
+    RUSTUP_TOOLCHAIN: '/ws/.mitzo-devtools/rust-toolchains/k',
+    MITZO_REPO_MITZO: '/ws',
+  });
 });
 
 it('fails closed when a sandbox dependency would degrade isolation', async () => {
@@ -124,11 +144,22 @@ describe.runIf(process.env.MITZO_SANDBOX_INTEGRATION === '1')('OS sandbox', () =
     expect(output.content).not.toContain('unapproved-task-content');
   }, 20000);
   it('writes inside workspace, scrubs credentials and removes its private home', async () => {
-    const result = await run('printf ok > result; printf "%s|%s" "$SECRET_TOKEN" "$HOME"');
+    const cargoHome = join(cwd, '.mitzo-devtools', 'cargo-home');
+    const result = await run(
+      'printf ok > result; printf "%s|%s|%s" "$SECRET_TOKEN" "$CARGO_HOME" "$HOME"',
+      {
+        env: {
+          PATH: '/usr/bin:/bin:/opt/homebrew/bin',
+          SECRET_TOKEN: 'never-inherit',
+          CARGO_HOME: cargoHome,
+        },
+      },
+    );
     expect(result.isError).toBe(false);
     expect(await readFile(join(cwd, 'result'), 'utf8')).toBe('ok');
-    expect(result.content).toMatch(/^\|/);
-    await expect(stat(result.content.slice(1))).rejects.toThrow();
+    // The per-call HOME is private, but the workspace's Cargo home persists.
+    expect(result.content).toMatch(new RegExp(`^\\|${cargoHome}\\|`));
+    await expect(stat(result.content.split('|')[2])).rejects.toThrow();
   }, 20000);
   it('denies writes outside workspace and reads of credential files', async () => {
     const outside = await run(`printf bad > '${root}/outside'`);
