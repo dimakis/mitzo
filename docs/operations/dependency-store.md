@@ -175,6 +175,101 @@ against the checksum in `Cargo.lock` (git dependencies are pinned by commit).
 The toolchain comes from rustup's own verified download. The consuming task
 setup decides how it uses these copies.
 
+### Workspace build caches (every agent runtime)
+
+Every agent task workspace gets private copy-on-write clones of
+`cargo-registry`, `npm-cache` and `rust-toolchain`, whatever it builds and
+without `setup:dev`: `.mitzo-devtools/cargo-home`, `.mitzo-devtools/npm-cache`
+and `.mitzo-devtools/rust-toolchains/<key>`.
+
+The registry and npm cache use the newest entry. A Rust toolchain is provided
+only for one exact pin: the channel in `rust-toolchain.toml` or `rust-toolchain`
+at the workspace root, its immediate subdirectories or `.repository-tasks/*`,
+matched exactly against an entry's selector. `RUSTUP_TOOLCHAIN` overrides the
+host default and every directory override, and the seeded toolchains use
+rustup's minimal profile. So there is no toolchain without a pin (`unpinned`),
+for a pin with no seeded entry (`miss`), for conflicting pins (`ambiguous_pin`),
+or for a pin file it cannot use exactly (`unsupported_pin`): a `path`
+toolchain, `components`, `targets` or `profile`, an unusual channel, or an
+unreadable file. Removing the pin withdraws the toolchain.
+
+Only Mitzo task workspaces are provisioned: direct children of a repository's
+`.claude/worktrees`, `.cursor/worktrees` or `.claude/repository-tasks`, or of
+the ordinary task root. Those are the roots disk retention reclaims. A
+repository checkout itself (`BASE_REPO`, a chosen `cwd`, a home directory) is
+left alone (`ineligible`), so unisolated chats never share one cache.
+
+`server/workspace-build-caches.ts` provisions the workspace root, the writable
+root the runtime grants (the checkout that holds the command's directory). It
+runs before the SDK query of a turn, before a native Codex thread starts or
+resumes, and before each bounded TaskExecution/host Bash command. The host only
+reads: if the copies are current it does nothing. Otherwise it runs
+`scripts/lib/workspace-build-caches.mjs` as a bounded sandboxed command that
+can write only that workspace, with no network and the private provider roots
+denied. The host process never creates, renames or deletes paths inside a
+directory the task can change. It reads task-writable files (pins, `.git`,
+`selection.json`) only through a descriptor opened with `O_NOFOLLOW` and
+`O_NONBLOCK`, so a planted link or FIFO is refused rather than followed or
+waited on. `.mitzo-devtools/` is added to Git's
+`info/exclude`, never to tracked files. For a self-contained checkout the
+sandboxed side writes `.git/info/exclude`. For a linked worktree the host
+appends it to the common Git directory's exclude file, the only host write, and
+only after checking that the `.git` file names an admin directory under
+`<common>/worktrees/`, outside the workspace, whose `gitdir` points back.
+
+A turn waits at most 15 seconds, and stops waiting when the turn or command is
+cancelled. Provisioning then continues and later launches join it. An
+incomplete result (store miss or failure) is retried after 10 minutes. A miss
+leaves the host's own `~/.cargo` in effect (no empty `CARGO_HOME`, which would
+hide its configuration), while an empty, persistent `npm-cache` still replaces
+a per-launch npm cache. The server logs:
+
+- `workspace build caches` (info) with each kind's `hit`, `present`, `miss` or
+  toolchain reason. It is a warning with code `workspace_build_cache_failed`
+  when a clone is `invalid:` or `failed:`.
+- `Workspace build caches unavailable` (warn, `workspace_build_cache_failed`,
+  with the cause and `failedStage`: `devtools`, `cargo`, `npm`,
+  `rust-toolchain`, `sandbox` or `host`) when provisioning itself fails. A
+  sandbox failure keeps the child's message or a bounded tail of its output.
+- `Workspace build caches not ready; continuing without them`
+  (`workspace_build_cache_pending`) when a turn stops waiting.
+
+The task always runs, with or without the caches.
+`MITZO_WORKSPACE_BUILD_CACHES=off` switches provisioning off. Vitest sets it so
+tests never clone the real store.
+
+Commands then receive, in every runtime, including checkouts nested under
+`.repository-tasks`:
+
+- `CARGO_HOME` and `npm_config_cache`: the workspace copies. The SDK launch uses
+  them instead of its per-launch scratch npm cache. The bounded executor's
+  per-call `HOME` stays private, but these persist.
+- `RUSTUP_TOOLCHAIN`: the selected toolchain directory, with its `bin` appended
+  to `PATH`. It is appended, never prepended, because the directory is
+  task-writable and must not shadow programs a sandbox launcher resolves, such
+  as `env` or the shell. Host rustup proxies accept a path in `RUSTUP_TOOLCHAIN`
+  without writing to `RUSTUP_HOME`.
+
+The SDK launch receives them in its protected launch environment, native Codex
+in `shell_environment_policy.set`, and the bounded executor through its
+variable allowlist. None of them is a credential. Tasks never gain write access
+to the store, and build output such as `target/` stays per checkout. `setup:dev`
+keeps its own store-seeded npm cache under `.mitzo-devtools/cache` (keyed by
+installation identity) as described above. Agent instructions tell agents to
+use these variables, and not to set `CARGO_HOME`, `RUSTUP_HOME` or an npm cache
+elsewhere or install private toolchains. They also say that the provided
+toolchain is minimal: for `rustfmt`, `clippy` or another component, run that
+command with `RUSTUP_TOOLCHAIN` unset so the host's rustup resolves it.
+
+To check a live task:
+
+- Its workspace holds `.mitzo-devtools/cargo-home`, `npm-cache` and, for a
+  seeded pin, `rust-toolchains/<key>` with `selection.json`.
+- `echo $CARGO_HOME $npm_config_cache $RUSTUP_TOOLCHAIN` in an agent command
+  prints those paths.
+- The server log has a `workspace build caches` line for the workspace's first
+  provisioning.
+
 ### Playwright browsers
 
 Playwright fixes its browser directory before a config file loads, so the

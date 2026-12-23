@@ -115,6 +115,7 @@ import {
   workspaceRuntimePrivateFiles,
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
+import { workspaceBuildCacheEnvironment } from './workspace-build-caches.js';
 
 /** Force SRT's glob branch so it cannot follow the final selector pointer.
  * macOS Seatbelt sees the pointer's physical directory entry for unlink/create,
@@ -490,6 +491,10 @@ function createSdkBoundary(
               XDG_CACHE_HOME: join(scratch, 'cache'),
               npm_config_cache: join(scratch, 'npm'),
               PIP_CACHE_DIR: join(scratch, 'pip'),
+              // Persistent workspace build caches (provisioned by chat.ts before
+              // the turn) replace the wiped scratch npm cache and give Cargo and
+              // rustup a home. Only what already exists is passed.
+              ...workspaceBuildCacheEnvironment(gitWorkRoot, options.env?.PATH ?? ''),
             }
           : {}),
       };

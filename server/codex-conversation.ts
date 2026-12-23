@@ -214,6 +214,11 @@ export interface CodexStartupConfigObservation {
  * Base roots exclude retained upstream grants. Its fence expires with that call. */
 export type { NativeBaseReadScope } from './native-base-read-scope.js';
 import type { NativeBaseReadScope } from './native-base-read-scope.js';
+import {
+  buildCacheRoot,
+  provisionWorkspaceBuildCaches,
+  workspaceBuildCacheEnvironment,
+} from './workspace-build-caches.js';
 
 export interface CodexConversationOptions {
   /** Installed only by the qualified Local Mac composition. */
@@ -1246,6 +1251,7 @@ export class CodexConversation {
     const state = this.opts.store.read(this.opts.conversationId, this.binding);
     this.opts.store.assertNoPendingThreadDispatch(this.opts.conversationId, this.binding);
     this.paused = !!state.recovery;
+    await this.prepareBuildCaches();
     const configResponse = z.object({ config: z.unknown() }).parse(
       await this.client.request('config/read', {
         cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2303,6 +2309,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2390,26 +2397,36 @@ export class CodexConversation {
           ? codexNativePermissionProfiles(this.opts.nativeExecution)
           : {}),
       };
-      const hostGithub = this.opts.nativeExecution ? this.opts.hostGithubCredential?.() : undefined;
+      const policy = this.opts.nativeExecution;
+      const hostGithub = policy ? this.opts.hostGithubCredential?.() : undefined;
+      const environment: Record<string, string> = {};
       if (hostGithub) {
         // Applied after Codex's inherited-variable filtering, which otherwise
         // drops *TOKEN* names; the sandbox profile and network fence still apply.
-        const environment = hostGithubCommandEnvironment(hostGithub);
+        Object.assign(environment, hostGithubCommandEnvironment(hostGithub));
         // The shared read front only when this profile can read but not write it.
-        const policy = this.opts.nativeExecution!;
         const reads = githubReadAgentLaunch();
         if (
           reads &&
           githubReadShimAdmissible(reads.binDirectory, {
-            readableRoots: policy.readableRoots,
-            deniedRoots: policy.deniedRoots,
-            workspaceRoots: policy.workspaceRoots,
-            temporaryRoots: policy.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
+            readableRoots: policy!.readableRoots,
+            deniedRoots: policy!.deniedRoots,
+            workspaceRoots: policy!.workspaceRoots,
+            temporaryRoots: policy!.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
           })
         )
           Object.assign(environment, reads.environment(process.env.PATH));
-        config['shell_environment_policy.set'] = environment;
       }
+      // Native commands share the workspace build caches (workspace-build-caches.ts).
+      if (policy)
+        Object.assign(
+          environment,
+          workspaceBuildCacheEnvironment(
+            buildCacheRoot(policy.cwd, policy.workspaceRoots),
+            environment.PATH ?? process.env.PATH ?? '',
+          ),
+        );
+      if (Object.keys(environment).length) config['shell_environment_policy.set'] = environment;
       return {
         ...config,
         ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
@@ -2427,6 +2444,13 @@ export class CodexConversation {
       ...this.opts.runtimeConfig,
       ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
     };
+  }
+
+  /** Provision before the thread starts, so its first native command sees the caches. */
+  private async prepareBuildCaches() {
+    const policy = this.opts.nativeExecution;
+    if (policy && !this.opts.runtimeConfig)
+      await provisionWorkspaceBuildCaches(buildCacheRoot(policy.cwd, policy.workspaceRoots));
   }
 
   private assertNativeExecutionOwner() {
@@ -2511,6 +2535,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,

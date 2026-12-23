@@ -22,7 +22,7 @@ import * as runtimeDiagnostics from '../codex-runtime-diagnostics.js';
 import * as turnUsageTelemetry from '../turn-usage-telemetry.js';
 import { codexRuntimeDiagnostic } from '../codex-runtime-diagnostics.js';
 import { codexRolloverHistory, codexRolloverSources } from '../codex-rollover-context.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1718,6 +1718,54 @@ describe('host GitHub login for native commands', () => {
     } as Partial<CodexConversationOptions>);
     expect(Object.keys(config)).not.toContain('shell_environment_policy.set');
     expect(config.default_permissions).toBe('mitzo-native-auto');
+  });
+
+  it('gives native commands the workspace build caches, with or without the host login', async () => {
+    vi.stubEnv('PATH', '/usr/bin:/bin');
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-codex-caches-')));
+    try {
+      const devtools = join(workspace, '.mitzo-devtools');
+      const toolchain = join(devtools, 'rust-toolchains', 'k'.repeat(64));
+      for (const path of [join(devtools, 'cargo-home'), join(devtools, 'npm-cache')])
+        mkdirSync(path, { recursive: true });
+      mkdirSync(join(toolchain, 'bin'), { recursive: true });
+      writeFileSync(
+        join(devtools, 'rust-toolchains', 'selection.json'),
+        JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
+      );
+      // A nested task checkout uses the caches of the workspace that holds it.
+      const nested = join(workspace, '.repository-tasks', 'mitzo-core');
+      mkdirSync(nested, { recursive: true });
+      const owner = {
+        ...nativeOwner(),
+        nativeExecution: codexNativeExecutionPolicy({
+          bindingRevision: 'owner-v1',
+          mode: 'auto',
+          cwd: nested,
+          readableRoots: ['/'],
+          writableRoots: [workspace],
+          deniedRoots: ['/private/auth'],
+        }),
+      };
+      const caches = {
+        CARGO_HOME: join(devtools, 'cargo-home'),
+        npm_config_cache: join(devtools, 'npm-cache'),
+        RUSTUP_TOOLCHAIN: toolchain,
+        PATH: `/usr/bin:/bin:${join(toolchain, 'bin')}`,
+      };
+      const without = await start({ ...owner, hostGithubCredential: () => undefined });
+      expect(without.config['shell_environment_policy.set']).toEqual(caches);
+      const withLogin = await start({
+        ...owner,
+        hostGithubCredential: () => ({ token: 'gho_fixtureLogin', gh: '/fixture/gh' }),
+      });
+      expect(withLogin.config['shell_environment_policy.set']).toMatchObject({
+        ...caches,
+        GH_TOKEN: 'gho_fixtureLogin',
+      });
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('never resolves the host login for non-native threads', async () => {
