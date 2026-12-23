@@ -97,6 +97,8 @@ it('never treats a wrapped link as closed while its last line may still be arriv
   expect(partial.url).not.toBe(url);
   // Chunk boundary between the last two lines: still unclosed.
   expect(nativeLoginLink(lines[0], '', `${lines[1]}\r\n`).closed).toBe(false);
+  // Only the indentation of the next wrapped line has arrived: still unclosed.
+  expect(nativeLoginLink(lines[0], '', `${lines[1]}\r\n  \t`).closed).toBe(false);
   // Once a blank line or the prompt arrives, the complete link is closed.
   expect(nativeLoginLink(lines[0], '', `${lines[1]}\r\n${lines[2]}\r\n\r\n`)).toEqual({
     url,

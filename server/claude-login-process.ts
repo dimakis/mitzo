@@ -212,7 +212,8 @@ export function nativeLoginLink(
     }
     continuation.push(part);
   }
-  if (!closed && fragment && !URL_CONTINUATION.test(fragment.trim())) closed = true;
+  const tail = fragment.trim();
+  if (!closed && tail && !URL_CONTINUATION.test(tail)) closed = true;
   const candidates = [
     ...(continuation.length ? [visible + continuation.join('')] : []),
     visible,
