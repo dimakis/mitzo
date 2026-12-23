@@ -56,18 +56,50 @@ const LOGIN_OBSERVED_HOSTS = /(?:^|\.)(?:claude\.com|claude\.ai|anthropic\.com)$
 export function claudeLoginUrlDiagnostic(cause: unknown): {
   urlCheck?: string;
   urlObserved?: string;
+  urlLength?: number;
+  urlQueryKeys?: string[];
+  urlLinkShape?: string;
+  urlFollowingShape?: string[];
+  urlContinuationLines?: number;
+  urlClosed?: boolean;
 } {
   for (let depth = 0; depth < 5 && cause instanceof Error; depth++, cause = cause.cause) {
     if (cause.message !== 'Native login URL unsupported') continue;
-    const { check, observed } = cause as Error & { check?: unknown; observed?: unknown };
+    const detail = cause as Error & Record<string, unknown>;
+    const { check, observed } = detail;
     if (typeof check !== 'string' || !LOGIN_URL_CHECKS.has(check)) return {};
+    // Re-derive every logged field from its fixed vocabulary or content-free form.
+    const shape = (value: unknown) =>
+      typeof value === 'string' ? loginTextShape(value, 1, 200)[0] : undefined;
+    const keys = Array.isArray(detail.queryKeys)
+      ? detail.queryKeys
+          .slice(0, 16)
+          .map((key) =>
+            typeof key === 'string' && KNOWN_LOGIN_QUERY_KEYS.has(key) ? key : '<other>',
+          )
+      : undefined;
+    const following = Array.isArray(detail.followingShape)
+      ? detail.followingShape.slice(0, 6).map((line) => shape(line) ?? '')
+      : undefined;
+    let shown: string | undefined;
     try {
       if (typeof observed === 'string' && LOGIN_OBSERVED_HOSTS.test(new URL(observed).hostname))
-        return { urlCheck: check, urlObserved: observed };
+        shown = observed;
     } catch {
       // An unparsable observation is classified only.
     }
-    return { urlCheck: check };
+    return {
+      urlCheck: check,
+      ...(shown === undefined ? {} : { urlObserved: shown }),
+      ...(Number.isInteger(detail.length) ? { urlLength: detail.length as number } : {}),
+      ...(keys ? { urlQueryKeys: keys } : {}),
+      ...(shape(detail.linkShape) === undefined ? {} : { urlLinkShape: shape(detail.linkShape) }),
+      ...(following ? { urlFollowingShape: following } : {}),
+      ...(Number.isInteger(detail.continuationLines)
+        ? { urlContinuationLines: detail.continuationLines as number }
+        : {}),
+      ...(typeof detail.closed === 'boolean' ? { urlClosed: detail.closed } : {}),
+    };
   }
   return {};
 }
@@ -139,11 +171,17 @@ export function loginTextShape(text: string, maxLines = 6, maxWidth = 120): stri
     .split('\n')
     .slice(0, maxLines)
     .map((line) =>
-      line
-        .replace(/\r+$/, '')
-        .slice(0, maxWidth)
-        .replace(/[A-Za-z0-9]/g, 'a')
-        .replace(/\s/g, '_'),
+      [...line.replace(/\r+$/, '').slice(0, maxWidth)]
+        .map((char) =>
+          /[A-Za-z0-9]/.test(char)
+            ? 'a'
+            : /\s/.test(char)
+              ? '_'
+              : /[-._~:/?#[\]@!$&'()*+,;=%|>…─-╿]/.test(char)
+                ? char
+                : '?',
+        )
+        .join(''),
     );
 }
 /** Names the failed check. Only public endpoint parts are ever retained as
@@ -381,10 +419,12 @@ export async function createClaudeLoginProcess(
     // Claude Code 2.1.322 wrote "Sign in at: <url>"; 2.1.354 keeps "Sign in at:"
     // as its own string and rewords the fallback to "If your browser didn't open,
     // visit". Accept either label, an optional colon and the link on the same or
-    // the next line. loginUrl still validates the complete authorization URL.
+    // the next line. CI showed 2.1.354 wrapping the link near 80 columns; box
+    // framing around the label and link lines is tolerated as a hypothesis, not
+    // recorded output. loginUrl still validates the complete authorization URL.
     const text = nativeLoginText(buffer);
     const match =
-      /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t]*(?:\r*\n[ \t]*)?(https:\/\/[^\s]+)\r*\n/.exec(
+      /(?:If (?:the|your) browser didn't open, visit|Sign in at):?[ \t│┃║|]*(?:\r*\n[ \t│┃║|]*)?(https:\/\/[^\s│┃║|]+)[ \t│┃║|]*\r*\n/.exec(
         text,
       );
     if (match) {

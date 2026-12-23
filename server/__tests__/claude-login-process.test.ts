@@ -99,6 +99,27 @@ it('joins a link wrapped inside box borders', () => {
     closed: true,
   });
 });
+// Box framing is a hypothesis for the 2.1.354 renderer, not recorded output.
+it('reads a fully box-framed, wrapped native link end to end', async () => {
+  const lines = url.match(/.{1,76}/g)!;
+  const frame = (line: string) => `│ ${line.padEnd(76)} │`;
+  const output =
+    frame('Sign in at:') +
+    '\n' +
+    lines.map(frame).join('\n') +
+    '\n' +
+    frame('') +
+    '\nPaste code here > ';
+  const f = fixture(`process.stdout.write(${JSON.stringify(output)});setInterval(() => {},1000)`);
+  const login = await createClaudeLoginProcess(f.root, new AbortController().signal, {
+    executable: f.executable,
+  });
+  try {
+    expect(login.url).toBe(url);
+  } finally {
+    await login.cancel();
+  }
+});
 it('describes an unjoined boxed wrap by structure only', () => {
   const opaque = 'z-sAkxNeViPL5HyTVzHGy3lvbRTY63a2AGZ4e8eK';
   const first = `https://claude.com/cai/oauth/authorize?${opaque}`;
@@ -204,23 +225,42 @@ it.each([
   },
 );
 it('logs only the fixed URL check and a reviewed-domain endpoint for a rejected sign-in link', () => {
-  const diagnose = (value: string) => {
+  const diagnose = (value: string, following = '') => {
     try {
-      nativeLoginLink(value, value);
+      nativeLoginLink(value, value, following);
     } catch (cause) {
-      return claudeLoginUrlDiagnostic(new Error('Claude account sign-in failed', { cause }));
+      const logged = claudeLoginUrlDiagnostic(
+        new Error('Claude account sign-in failed', { cause }),
+      );
+      expect(JSON.stringify(logged)).not.toMatch(
+        /synthetic-client|challenge=|state=|Paste|Veuillez/,
+      );
+      return logged;
     }
     throw Error('expected rejection');
   };
-  expect(diagnose(url.replace('&state=state', ''))).toEqual({ urlCheck: 'state' });
-  expect(diagnose(url.replace('claude.com/cai/oauth', 'claude.com/other/oauth'))).toEqual({
+  expect(diagnose(url.replace('&state=state', ''))).toMatchObject({
+    urlCheck: 'state',
+    urlLength: url.length - '&state=state'.length,
+    urlContinuationLines: 0,
+    urlClosed: false,
+  });
+  expect(diagnose(url.replace('claude.com/cai/oauth', 'claude.com/other/oauth'))).toMatchObject({
     urlCheck: 'endpoint',
     urlObserved: 'https://claude.com/other/oauth/authorize',
   });
   // An endpoint or redirect outside the reviewed domains is classified, not logged.
-  expect(diagnose(url.replace('platform.claude.com%2Foauth', 'example.com%2Foauth'))).toEqual({
-    urlCheck: 'redirect_uri',
+  const foreign = diagnose(url.replace('platform.claude.com%2Foauth', 'example.com%2Foauth'));
+  expect(foreign.urlCheck).toBe('redirect_uri');
+  expect(foreign).not.toHaveProperty('urlObserved');
+  // Shape is content-free: letters/digits masked, other non-URL text replaced.
+  const shaped = diagnose(url.slice(0, 79), '│ Veuillez continuer é │\r\nPaste code > ');
+  expect(shaped).toMatchObject({
+    urlQueryKeys: ['code', 'client_id', '<other>'],
+    urlFollowingShape: ['│_aaaaaaaa_aaaaaaaaa_?_│', 'aaaaa_aaaa_>_'],
+    urlClosed: true,
   });
+  expect(shaped.urlLinkShape).toMatch(/^aaaaa:\/\/aaaaaa\.aaa\/aaa\/aaaaa\/aaaaaaaaa\?/);
   expect(claudeLoginUrlDiagnostic(new Error('Native login exited (1)'))).toEqual({});
   expect(
     claudeLoginUrlDiagnostic(
