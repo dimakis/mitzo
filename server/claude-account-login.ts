@@ -11,7 +11,6 @@ import {
 import {
   createClaudeLoginProcess,
   claudeLoginFailureReason,
-  claudeLoginUrlDiagnostic,
   verifyClaudeLoginIdentity,
   type ClaudeNativeLogin,
 } from './claude-login-process.js';
@@ -265,7 +264,6 @@ export class ClaudeAccountLogin {
       stage: 'claude_account_login',
       code: errorCode,
       failureReason: claudeLoginFailureReason(cause),
-      ...claudeLoginUrlDiagnostic(cause),
       requestId: row.requestId,
       diagnosticId,
     });

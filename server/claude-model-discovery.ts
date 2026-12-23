@@ -16,8 +16,6 @@ const NativeModels = z
   .array(
     z.object({
       value: z.string().min(1),
-      /** Exact model an alias resolves to (Agent SDK 0.3.354+). */
-      resolvedModel: z.string().min(1).optional(),
       displayName: z.string().min(1),
       description: z.string().optional(),
       supportsEffort: z.boolean().optional(),
@@ -26,12 +24,9 @@ const NativeModels = z
   )
   .min(1);
 
-/** Native aliases may put their version in the description instead of the short
- * label. Newer SDKs also report the exact model an alias resolves to; it is used
- * only when it belongs to the alias's own family. */
+/** Native aliases may put their version in the description instead of the short label. */
 export function claudeModelLabel(model: {
   value: string;
-  resolvedModel?: string;
   displayName: string;
   description?: string;
 }): string {
@@ -41,11 +36,7 @@ export function claudeModelLabel(model: {
   const described = /^(?:Claude\s+)?(Opus|Sonnet|Haiku)\s+(\d+\.\d+)\b/i.exec(
     model.description ?? '',
   );
-  const exactId = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?:[.@[-]|$)/i;
-  const resolved = model.resolvedModel ? exactId.exec(model.resolvedModel) : null;
-  const exact =
-    exactId.exec(model.value) ??
-    (resolved && (!family || family.toLowerCase() === resolved[1].toLowerCase()) ? resolved : null);
+  const exact = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?:[.@[-]|$)/i.exec(model.value);
   const identity = exact
     ? [exact[1], `${exact[2]}.${exact[3]}`]
     : described && (!family || family.toLowerCase() === described[1].toLowerCase())

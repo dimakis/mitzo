@@ -6,9 +6,7 @@ let child;
 try {
   child = pty.spawn(process.argv[2], ['auth', 'login', '--claudeai'], {
     name: 'dumb',
-    // Wide enough that a renderer wrapping to the terminal width never splits
-    // the long authorization URL across lines.
-    cols: 1024,
+    cols: 120,
     rows: 30,
     cwd: process.cwd(),
     env: { ...process.env, TERM: 'dumb', NO_COLOR: '1' },
