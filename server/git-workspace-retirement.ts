@@ -10,6 +10,7 @@ import {
   readdir,
   realpath,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -394,6 +395,25 @@ export interface GitInspectionOptions {
   allowWorktrees?: ReadonlySet<string>;
 }
 
+/** The first directory listed in `objects/info/alternates` that does not
+ * exist. Objects borrowed from it are gone, so Git reports them as bad. */
+async function findMissingAlternate(commonDir: string): Promise<string | undefined> {
+  const objects = join(commonDir, 'objects');
+  const list = await readFile(join(objects, 'info', 'alternates'), 'utf8').catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    },
+  );
+  for (const raw of list.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const path = resolve(objects, line);
+    if (!(await stat(path).catch(() => undefined))?.isDirectory()) return path;
+  }
+  return undefined;
+}
+
 /** Read-only inspection. Never writes to the repository (optional locks off). */
 export async function inspectGitWorkspace(
   directory: string,
@@ -430,6 +450,13 @@ export async function inspectGitWorkspace(
     return refusal(base, 'external_git_directory', 'Workspace Git directory is external');
   if (kind === 'linked' && (await exists(join(gitDir, 'locked'))))
     return refusal(base, 'worktree_locked', 'Locked worktrees are retained');
+  const missingAlternate = await findMissingAlternate(commonDir);
+  if (missingAlternate)
+    return refusal(
+      { ...base, kind, gitDirectory: gitDir, commonDirectory: commonDir },
+      'alternates_missing',
+      `Object alternates point at a missing directory: ${missingAlternate}`,
+    );
 
   const configKeys = new Set(
     (
@@ -439,7 +466,11 @@ export async function inspectGitWorkspace(
       .filter(Boolean)
       .map((key) => key.toLowerCase()),
   );
-  if (configKeys.has('extensions.worktreeconfig'))
+  // Git exits 128 listing per-worktree config when the worktree has none.
+  if (
+    configKeys.has('extensions.worktreeconfig') &&
+    (await exists(join(gitDir, 'config.worktree')))
+  )
     for (const key of (
       await git(directory, ['config', '--worktree', '--list', '--name-only'], { allowExit: [1] })
     ).stdout.split('\n'))

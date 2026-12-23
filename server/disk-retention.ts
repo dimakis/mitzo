@@ -100,7 +100,7 @@ export interface RetentionDecision {
   /** Checkouts in a chat's directory that were refused while others retired. */
   retained?: RetainedCheckout[];
   freedBytes?: number;
-  error?: { code: string; stage: string };
+  error?: { code: string; stage: string; message?: string };
 }
 interface RetainedCheckout {
   path: string;
@@ -360,11 +360,17 @@ async function appendRetiredNote(directory: string, line: string): Promise<void>
   }
 }
 
+const MAX_ERROR_MESSAGE = 200;
+
+/** A failure's code and stage, with the first line of its message (capped) so
+ * an unexpected error stays diagnosable from the decision record. */
 function failure(error: unknown, stage: string) {
   const code = (error as { code?: unknown })?.code;
+  const message = error instanceof Error ? error.message.split('\n')[0].trim() : '';
   return {
     code: typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'retention_failed',
     stage,
+    ...(message ? { message: message.slice(0, MAX_ERROR_MESSAGE) } : {}),
   };
 }
 

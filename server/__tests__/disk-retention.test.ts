@@ -599,7 +599,11 @@ describe('retention sweep', () => {
           directory: path,
           reason: 'idle-build-output',
           outcome: 'failed',
-          error: { code: 'EACCES', stage: 'drop-caches' },
+          error: {
+            code: 'EACCES',
+            stage: 'drop-caches',
+            message: expect.stringContaining('EACCES'),
+          },
         }),
       );
       expect(await exists(join(path, 'README.md'))).toBe(true);
@@ -673,7 +677,11 @@ describe('retention sweep', () => {
       expect.objectContaining({
         directory: broken,
         outcome: 'unchanged',
-        error: { code: 'git_command_failed', stage: 'inspect' },
+        error: {
+          code: 'git_command_failed',
+          stage: 'inspect',
+          message: expect.stringContaining('bad object'),
+        },
       }),
     );
     for (const [index, checkout] of [nested, broken].entries()) {
@@ -720,7 +728,7 @@ describe('retention sweep', () => {
       expect.objectContaining({
         directory: missing,
         reason: 'inspection-failed',
-        error: { code: 'ENOENT', stage: 'inspect' },
+        error: { code: 'ENOENT', stage: 'inspect', message: expect.stringContaining('ENOENT') },
       }),
     );
     expect(log.info).toHaveBeenCalledWith(
@@ -894,32 +902,50 @@ describe('retention sweep', () => {
     }
   });
 
-  it('keeps a workspace whose owner became live before the effect', async () => {
+  it('keeps a workspace whose owner became live before the effect, recording why', async () => {
     const f = await fixture();
     const idle = await f.workspace('idle', 30);
+    const uncoded = await f.workspace('uncoded', 30);
+    const target = (directory: string): RetentionTarget => ({
+      directory,
+      bucket: 'worktrees',
+      owner: 'stopped',
+      ownerReason: 'ended',
+      closed: true,
+      retirement: 'direct',
+    });
+    const log = { info: vi.fn(), warn: vi.fn() };
     const report = await runRetentionSweep({
-      targets: [
-        {
-          directory: idle,
-          bucket: 'worktrees',
-          owner: 'stopped',
-          ownerReason: 'ended',
-          closed: true,
-          retirement: 'direct',
-        },
-      ],
+      targets: [target(idle), target(uncoded)],
       policy,
       snapshotRoot: f.snapshots,
-      assertStillEligible: async () => {
-        throw Object.assign(new Error('owner resumed'), { code: 'owner_live' });
+      log,
+      assertStillEligible: async ({ directory }) => {
+        if (directory === idle)
+          throw Object.assign(new Error('owner resumed'), { code: 'owner_live' });
+        // An error without a code keeps its (first line, capped) message.
+        throw new Error(`unexpected ${'x'.repeat(300)}\nsecond line`);
       },
     });
     expect(report.decisions[0]).toMatchObject({
       action: 'retire',
       outcome: 'failed',
-      error: { code: 'owner_live' },
+      error: { code: 'owner_live', message: 'owner resumed' },
     });
-    expect(await exists(join(idle, 'node_modules'))).toBe(true);
+    const message = `unexpected ${'x'.repeat(300)}`.slice(0, 200);
+    expect(report.decisions[1]).toMatchObject({
+      outcome: 'failed',
+      error: { code: 'retention_failed', stage: 'retire', message },
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      'disk retention decision failed',
+      expect.objectContaining({
+        directory: uncoded,
+        error: { code: 'retention_failed', stage: 'retire', message },
+      }),
+    );
+    for (const directory of [idle, uncoded])
+      expect(await exists(join(directory, 'node_modules'))).toBe(true);
   });
 
   it('prunes retention snapshots beyond the snapshot retention period', async () => {
