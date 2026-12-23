@@ -94,7 +94,13 @@ export function notificationRouter(center: NotificationCenter): Router {
     .object({
       itemId: z.string().min(1).max(400),
       fingerprint: z.string().min(1).max(64),
-      title: z.string().min(1).max(500),
+      // Audit copy only (the list reads titles from the rows): a long question
+      // is truncated, never refused.
+      title: z
+        .string()
+        .min(1)
+        .max(64_000)
+        .transform((title) => title.slice(0, 240)),
     })
     .strict();
   const actor = (locals: Record<string, unknown>) => {

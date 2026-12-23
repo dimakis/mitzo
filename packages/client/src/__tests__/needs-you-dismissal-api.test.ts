@@ -8,6 +8,9 @@ it('dismisses and restores through the hide-only routes, reporting refusals and 
   const fetch = vi.fn(async (_url: string, _init?: RequestInit) => json({ ok: true }));
   const api = new NeedsYouDismissalApiClient(fetch);
   const item = { itemId: 'permission:p1', fingerprint: 'row', title: 'Run tests?' };
+  expect(await api.dismiss({ ...item, title: 'q'.repeat(2000) })).toEqual({ ok: true });
+  expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body)).title).toHaveLength(240);
+  fetch.mockClear();
   expect(await api.dismiss(item)).toEqual({ ok: true });
   expect(fetch.mock.calls[0]![0]).toBe('/api/notifications/needs-you/dismiss');
   expect(JSON.parse(String(fetch.mock.calls[0]![1]?.body))).toEqual(item);

@@ -70,11 +70,14 @@ describe('Needs you Dismiss', () => {
           .code,
       ).toBe('not_dismissable');
       expect(needs()).toEqual([id]);
+      // A long question's full text is accepted and kept as a 240-character
+      // audit copy, never refused.
       const dismissed = await request(s.app)
         .post('/api/notifications/needs-you/dismiss')
         .set(auth)
-        .send(body);
+        .send({ ...body, title: 'q'.repeat(2000) });
       expect(dismissed.status).toBe(200);
+      expect(s.store.needsYouDismissals()[0]?.title).toHaveLength(240);
       // Hidden from Needs you and the badge, but nothing was decided.
       expect(needs()).toEqual([]);
       expect(s.store.needsAttentionCount()).toBe(0);

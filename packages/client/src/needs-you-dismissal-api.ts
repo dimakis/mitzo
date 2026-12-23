@@ -27,8 +27,10 @@ export class NeedsYouDismissalApiClient {
     return ListSchema.parse(await response.json()).items;
   }
 
+  /** The title is the server's audit copy (240 characters kept), so a long
+   * question's full text is trimmed before sending. */
   dismiss(item: { itemId: string; fingerprint: string; title: string }) {
-    return this.post('dismiss', item);
+    return this.post('dismiss', { ...item, title: item.title.slice(0, 240) });
   }
 
   restore(itemId: string) {
