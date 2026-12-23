@@ -6,7 +6,8 @@
     <string>com.mitzo.dependency-store</string>
     <!-- Seeds the deployed release's own commit into the host dependency store
          and prunes it. A run that finds the release already seeded only
-         applies retention. It never fetches or runs undeployed code. -->
+         applies retention. It never fetches or runs undeployed code; configured
+         Rust repositories add crate and toolchain downloads only. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
