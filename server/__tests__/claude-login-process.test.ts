@@ -81,10 +81,43 @@ it('joins a hard-wrapped native link and describes a cut link only by parameter 
     check: 'redirect_uri',
     length: 80,
     ellipsis: false,
-    // The 80-character cut lands inside response_type.
-    queryKeys: ['code', 'client_id', 'resp'],
+    // The 80-character cut lands inside response_type; a partial or unknown
+    // name may be an opaque value and is never reported.
+    queryKeys: ['code', 'client_id', '<other>'],
+    linkShape: lines[0].replace(/[A-Za-z0-9]/g, 'a'),
+    followingShape: ['aaaaa_aaaa_aaaa_aa_aaaaaaaa_>_'],
+    continuationLines: 0,
+    closed: true,
   });
-  expect(JSON.stringify(inner)).not.toMatch(/synthetic-client|platform/);
+  expect(JSON.stringify(inner)).not.toMatch(/synthetic-client|platform|Paste/);
+});
+it('joins a link wrapped inside box borders', () => {
+  const [first, ...rest] = url.match(/.{1,79}/g)!;
+  const boxed = rest.map((line) => `│ ${line.padEnd(79)} │`).join('\r\n');
+  expect(nativeLoginLink(first, '', `${boxed}\r\n│${' '.repeat(81)}│\r\n`)).toEqual({
+    url,
+    closed: true,
+  });
+});
+it('describes an unjoined boxed wrap by structure only', () => {
+  const opaque = 'z-sAkxNeViPL5HyTVzHGy3lvbRTY63a2AGZ4e8eK';
+  const first = `https://claude.com/cai/oauth/authorize?${opaque}`;
+  let failure: unknown;
+  try {
+    nativeLoginLink(first, '', `│ xxxx&state=abc then │\r\n\r\n`);
+  } catch (cause) {
+    failure = cause;
+  }
+  const inner = (failure as Error & { cause: Record<string, unknown> }).cause;
+  expect(inner).toMatchObject({
+    check: 'redirect_uri',
+    length: 79,
+    queryKeys: ['<other>'],
+    followingShape: ['│_aaaa&aaaaa=aaa_aaaa_│', '', ''],
+    continuationLines: 0,
+  });
+  expect(JSON.stringify(inner)).not.toContain(opaque);
+  expect(JSON.stringify(inner)).not.toContain('state=abc');
 });
 it('never treats a wrapped link as closed while its last line may still be arriving', () => {
   // Wrap so that state begins on a complete line and ends on the last line.

@@ -116,10 +116,40 @@ function custody(path: string, directory: boolean) {
 export function nativeLoginText(raw: string) {
   return terminalOutputText(raw);
 }
+/** OAuth parameter names a native authorization link is expected to carry.
+ * Any other name is reported only as `<other>`: it may be an opaque value. */
+const KNOWN_LOGIN_QUERY_KEYS = new Set([
+  'code',
+  'client_id',
+  'response_type',
+  'redirect_uri',
+  'scope',
+  'code_challenge',
+  'code_challenge_method',
+  'state',
+  'login_hint',
+  'login_method',
+  'orgUUID',
+]);
+/** Structure without content: letters and digits become `a`, whitespace `_`,
+ * URL punctuation is kept and any other character (such as a box border) is
+ * shown as itself. */
+export function loginTextShape(text: string, maxLines = 6, maxWidth = 120): string[] {
+  return text
+    .split('\n')
+    .slice(0, maxLines)
+    .map((line) =>
+      line
+        .replace(/\r+$/, '')
+        .slice(0, maxWidth)
+        .replace(/[A-Za-z0-9]/g, 'a')
+        .replace(/\s/g, '_'),
+    );
+}
 /** Names the failed check. Only public endpoint parts are ever retained as
  * `observed`; state, challenge and other query values are never included. The
- * link's parameter names (never their values), length and a trailing ellipsis
- * describe its shape, so a shortened or wrapped link is recognisable. */
+ * link's known parameter names (never their values), length and a trailing
+ * ellipsis describe its shape, so a shortened or wrapped link is recognisable. */
 function unsupportedLoginUrl(
   check: string,
   observed?: string,
@@ -137,7 +167,7 @@ function unsupportedLoginUrl(
               ? {
                   queryKeys: [...link.url.searchParams.keys()]
                     .slice(0, 16)
-                    .map((key) => key.replace(/[^\w.-]/g, '?').slice(0, 40)),
+                    .map((key) => (KNOWN_LOGIN_QUERY_KEYS.has(key) ? key : '<other>')),
                 }
               : {}),
           }
@@ -200,19 +230,21 @@ export function nativeLoginLink(
   raw: string,
   following = '',
 ): { url: string; closed: boolean } {
+  // Box borders and padding around a wrapped line are never URL characters.
+  const unframe = (line: string) => line.replace(/\r+$/, '').replace(/^[\s│┃║|]+|[\s│┃║|]+$/g, '');
   const lines = following.split('\n');
-  const fragment = lines.pop()!.replace(/\r+$/, '');
+  const fragment = lines.pop()!;
   const continuation: string[] = [];
   let closed = false;
   for (const line of lines) {
-    const part = line.replace(/\r+$/, '').trim();
+    const part = unframe(line);
     if (!URL_CONTINUATION.test(part)) {
       closed = true;
       break;
     }
     continuation.push(part);
   }
-  const tail = fragment.trim();
+  const tail = unframe(fragment);
   if (!closed && tail && !URL_CONTINUATION.test(tail)) closed = true;
   const candidates = [
     ...(continuation.length ? [visible + continuation.join('')] : []),
@@ -227,6 +259,16 @@ export function nativeLoginLink(
       if (candidate === visible) visibleFailure ??= cause;
     }
   }
+  // Content-free layout of the link line and what follows, so an unrecognised
+  // wrap or decoration can be diagnosed from the retained cause.
+  const inner = (visibleFailure as Error | undefined)?.cause;
+  if (inner instanceof Error)
+    Object.assign(inner, {
+      linkShape: loginTextShape(visible, 1)[0],
+      followingShape: loginTextShape(following),
+      continuationLines: continuation.length,
+      closed,
+    });
   throw visibleFailure;
 }
 
