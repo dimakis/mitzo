@@ -155,7 +155,9 @@ async function sourceIdentity(path: string, expected: WorkspaceRetirementOwner['
     info.dev !== expected.dev ||
     info.ino !== expected.ino
   )
-    throw Error('Workspace identity changed');
+    throw Object.assign(Error('Workspace identity changed'), {
+      code: 'workspace_identity_changed',
+    });
 }
 /** Open editor handles may still write into the retained original tree. Keep
  * those bytes and refuse automatic restoration of an older archive snapshot. */

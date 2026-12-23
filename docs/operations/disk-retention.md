@@ -233,9 +233,11 @@ the existing stopped-owner authority checks. `restoreTask` restores independent
 tasks from the snapshot. A task's recorded root identity is its device and
 inode numbers. macOS renumbers APFS volumes at each restart, so a device number
 recorded before a restart is re-pinned when the inode, canonical path and parent
-volume still match; a replaced directory (new inode) is still refused. A refusal
+volume still match; a replaced directory (new inode) is still refused with
+`workspace_identity_changed`. A refusal
 before the first archive attempt puts the record back as it was, and an expired
-lease that never started an attempt is resumable rather than uncertain.
+lease that never started an attempt is resumable rather than uncertain, and the
+sweep retires it again.
 Session worktrees, unowned directories and checkouts in
 ordinary chats are retired by the sweep into
 `<private>/repository-sources/retention-snapshots`.

@@ -1792,8 +1792,15 @@ export class RepositoryWorkspaces {
         if (receipt?.state === 'archiving' && !receipt.archiveAttempts?.length)
           try {
             this.save(beforeLease, JSON.stringify(record));
-          } catch {
-            // Owner changed meanwhile; the expired lease stays resumable.
+          } catch (cleanup: unknown) {
+            // The original refusal stays the error; an unreleased lease expires
+            // and is resumable, so record the cleanup failure and go on.
+            log.warn('retirement lease not released', {
+              workspaceId: id,
+              code: 'retirement_lease_release_failed',
+              error:
+                cleanup instanceof Error ? cleanup.message.split('\n')[0].slice(0, 200) : 'unknown',
+            });
           }
         throw error;
       };
@@ -2055,7 +2062,10 @@ export class RepositoryWorkspaces {
     const exists = this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id);
     if (!exists) return undefined;
     const record = this.getHostRecord(id);
-    const retiring = !!record.retirement && record.retirement.disposition !== 'restored';
+    const retiring =
+      !!record.retirement &&
+      record.retirement.disposition !== 'restored' &&
+      !unusedRetirementLease(record.retirement);
     return record.state === 'claimed' &&
       !record.sandbox &&
       !!record.taskIdentity &&

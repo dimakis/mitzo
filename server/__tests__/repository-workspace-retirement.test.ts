@@ -459,6 +459,8 @@ it('resumes a retirement left archiving with nothing captured by an earlier refu
   expect(f.service.lifecycleClaims()).toContainEqual(
     expect.objectContaining({ id: f.id, state: 'resumable' }),
   );
+  // The sweep retires only what retirableTask returns.
+  expect(f.service.retirableTask(f.id)?.id).toBe(f.id);
   await f.service.retireTask(f.id, binding, authority);
   expect(f.service.get(f.id).retirement!.receipt).toMatchObject({
     state: 'retired',
@@ -471,7 +473,10 @@ it('still refuses a replaced directory and leaves no retirement lease behind', a
   const moved = join(root!, 'original-tree');
   await rename(f.path, moved);
   await cp(moved, f.path, { recursive: true });
-  await expect(f.service.retireTask(f.id, binding, authority)).rejects.toThrow(/identity changed/i);
+  await expect(f.service.retireTask(f.id, binding, authority)).rejects.toMatchObject({
+    code: 'workspace_identity_changed',
+    message: expect.stringMatching(/identity changed/i),
+  });
   expect(f.service.get(f.id).retirement).toBeUndefined();
   for (const path of [moved, f.path])
     expect(await readFile(join(path, 'work.txt'), 'utf8')).toBe('private source');
