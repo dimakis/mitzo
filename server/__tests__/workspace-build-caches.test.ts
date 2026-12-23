@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   chmod,
   lstat,
@@ -38,7 +38,8 @@ afterEach(async () => {
 });
 
 const key = (c: string) => c.repeat(64);
-const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+// Rust toolchain store keys are `<version>-<host triple>`, selected by channel.
+const toolchainKey = (version: string) => `${version}-aarch64-apple-darwin`;
 
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-build-caches-')));
@@ -78,15 +79,15 @@ describe('workspace build caches', () => {
     await f.publish('npm-cache', key('b'), { '_cacache/tarball': 'tarball' });
     await f.publish(
       'rust-toolchain',
-      key('c'),
+      toolchainKey('1.95.0'),
       { 'bin/cargo': 'cargo-1.95', 'bin/rustc': 'rustc-1.95' },
-      { selector: digest('1.95.0'), now: 1 },
+      { selector: '1.95.0', now: 1 },
     );
     await f.publish(
       'rust-toolchain',
-      key('d'),
+      toolchainKey('1.96.0'),
       { 'bin/cargo': 'cargo-1.96', 'bin/rustc': 'rustc-1.96' },
-      { selector: digest('1.96.0'), now: 2 },
+      { selector: '1.96.0', now: 2 },
     );
     // Agents clone Rust repositories into nested task checkouts.
     const nested = join(f.workspace, '.repository-tasks', 'mitzo-core');
@@ -99,7 +100,7 @@ describe('workspace build caches', () => {
       kinds: { 'cargo-registry': 'hit', 'npm-cache': 'hit', 'rust-toolchain': 'hit' },
     });
     const devtools = join(f.workspace, '.mitzo-devtools');
-    const toolchain = join(devtools, 'rust-toolchains', key('c'));
+    const toolchain = join(devtools, 'rust-toolchains', toolchainKey('1.95.0'));
     expect(workspaceBuildCacheEnvironment(f.workspace, '/usr/bin:/bin')).toEqual({
       CARGO_HOME: join(devtools, 'cargo-home'),
       npm_config_cache: join(devtools, 'npm-cache'),
@@ -114,10 +115,9 @@ describe('workspace build caches', () => {
     // The task may write its private copy; the store and that copy stay separate.
     await writeFile(join(devtools, 'cargo-home/registry/index/crate'), 'task-update');
     const second = await provisionWorkspaceBuildCaches(f.workspace, { store: f.store });
-    expect(second.kinds).toEqual({
-      'cargo-registry': 'present',
-      'npm-cache': 'present',
-      'rust-toolchain': 'present',
+    expect(second).toEqual({
+      status: 'ready',
+      kinds: { 'cargo-registry': 'present', 'npm-cache': 'present', 'rust-toolchain': 'present' },
     });
     expect(await readFile(join(devtools, 'cargo-home/registry/index/crate'), 'utf8')).toBe(
       'task-update',
@@ -134,19 +134,19 @@ describe('workspace build caches', () => {
 
   it('uses the newest toolchain without a pin and none for an unseeded pin', async () => {
     const f = await fixture();
-    for (const [entry, channel, now] of [
-      ['c', '1.95.0', 1],
-      ['d', '1.96.0', 2],
+    for (const [channel, now] of [
+      ['1.95.0', 1],
+      ['1.96.0', 2],
     ] as const)
       await f.publish(
         'rust-toolchain',
-        key(entry),
+        toolchainKey(channel),
         { 'bin/cargo': channel },
-        { selector: digest(channel), now },
+        { selector: channel, now },
       );
     await provisionWorkspaceBuildCaches(f.workspace, { store: f.store });
     expect(workspaceBuildCacheEnvironment(f.workspace, '/bin').RUSTUP_TOOLCHAIN).toBe(
-      join(f.workspace, '.mitzo-devtools', 'rust-toolchains', key('d')),
+      join(f.workspace, '.mitzo-devtools', 'rust-toolchains', toolchainKey('1.96.0')),
     );
 
     const pinned = join(f.root, 'pinned');
@@ -154,7 +154,7 @@ describe('workspace build caches', () => {
     await writeFile(join(pinned, 'rust-toolchain'), 'nightly-2026-01-01\n');
     // RUSTUP_TOOLCHAIN would override the repository's pin: provide none.
     const result = await provisionWorkspaceBuildCaches(pinned, { store: f.store });
-    expect(result.kinds?.['rust-toolchain']).toBe('miss');
+    expect(result).toMatchObject({ status: 'ready', kinds: { 'rust-toolchain': 'miss' } });
     expect(workspaceBuildCacheEnvironment(pinned, '/bin')).not.toHaveProperty('RUSTUP_TOOLCHAIN');
   });
 
