@@ -532,11 +532,30 @@ npm run deploy:ios
 
 The iOS app runs the web assets bundled into its TestFlight build. Deploying
 the server does not update it. (A browser tab reloads to the current release
-on its own.) When the app's build is an ancestor of the server's release
-commit (`GET /api/version/client?sha=…`, using the server's Git checkout), the
-phone's Today and other collection pages show **App update available**. The
-notice names the installed and current builds and points to the iOS TestFlight
-operator action (`scripts/operator-actions/ios-testflight.sh`). A build Git
+on its own.)
+
+The phone's Today and other collection pages show **App update available** only
+when the server's release has app changes the installed build lacks. The server
+decides (`GET /api/version/client?sha=…`, using its Git checkout): the app's
+build must be an ancestor of the release commit, and something that goes into
+the app must differ between the two:
+
+- `frontend/` (web and native iOS sources), `packages/client`,
+  `packages/protocol` and `content/quotes/catalog.json`;
+- the version of a package the frontend installs, read from
+  `package-lock.json`.
+
+Tests, docs, server code (including the server-only modules of
+`packages/protocol`), server dependencies and build or release tooling outside
+these paths don't count. The list is in `server/app-build-inputs.ts`; a new
+source the app imports from elsewhere in the repository belongs there. Because
+this runs on the server, a server deploy is enough to change what installed
+apps are told.
+
+The notice asks to install from TestFlight once the new version is there: a
+newer source does not mean a build has been uploaded. Uploading is the iOS
+TestFlight operator action (`scripts/operator-actions/ios-testflight.sh`).
+**Dismiss** is remembered on the device for that server release. A build Git
 can't place (unknown, newer or diverged) shows nothing. Chats never show the
 notice.
 

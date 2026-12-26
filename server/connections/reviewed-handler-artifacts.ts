@@ -2045,6 +2045,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../api-tool-router.ts',
   '../api-tool-runtime.ts',
   '../api-tool-template.ts',
+  '../app-build-inputs.ts',
   '../app.ts',
   '../approved-url-fetch.ts',
   '../auth-check-tracing.ts',
