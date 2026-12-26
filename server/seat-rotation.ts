@@ -10,6 +10,7 @@ import {
   SEAT_WORKER_ROTATIONS_IN_FLIGHT,
   seatHandoverId,
   STORED_SEAT_LEDGERS,
+  SEAT_CLAUDE_WORKER_COMPACTIONS,
   type NeedsYouItem,
   type SeatRecord,
   type SeatWorkerFlushOutcome,
@@ -48,8 +49,11 @@ export const SEAT_PR_WATCH_MOVE_GRACE_MS = 30 * 60_000;
 
 /** What Mitzo can observe about the term chat, without reading its transcript. */
 export interface SeatTermObservation {
-  /** Context use (0..1); null when not reported. */
+  /** Context use (0..1) of the limit the meters show: where the chat's runtime
+   * compacts, else the model window; null when not reported. */
   context: number | null;
+  /** The chat runs on the Claude SDK (its first compaction rotates a worker). */
+  claude?: boolean;
   /** A compaction has happened in this chat since the term started. */
   compacted: boolean;
   /** Completed compactions since the term (or worker generation) started;
@@ -161,6 +165,9 @@ export type SeatWorkerFlushState =
   'absent' | 'pending' | 'running' | 'settled' | 'failed' | 'uncertain' | 'refused';
 
 export interface SeatWorkerRotationPorts {
+  /** When automatic worker rotation was first switched on. Earlier compactions
+   * never count, so switching it on does not rotate every compacted worker. */
+  activatedAt?: number;
   /** What a successor would continue (no transcript is read). */
   facts(chatId: string): {
     chatExists: boolean;
@@ -290,7 +297,8 @@ export function derivedUuid(seed: string) {
  *
  * - Stuck: SEAT_STUCK_ROTATION_MS after the turn became stuck, regardless of
  *   anything else. The stuck turn is never retried.
- * - Context at the seat's threshold (65% by default), or a compaction already happened: at the next check-in
+ * - Context at the seat's threshold (65% by default) of the point where the
+ *   chat's runtime compacts, or a compaction already happened: at the next check-in
  *   boundary (the term idle), once the term has run SEAT_MIN_TERM_MS. From the
  *   compaction guard (85%) the minimum term length no longer holds it back.
  */
@@ -298,8 +306,15 @@ export function derivedUuid(seed: string) {
 export interface WorkerRotationOptions {
   /** A called landing holds the context trigger up to the guard. */
   landing: boolean;
-  /** Completed compactions in one generation that make it due (seat policy). */
+  /** Completed compactions in one generation that make it due (`workerCompactionLimit`). */
   compactionLimit: number;
+}
+
+export function workerCompactionLimit(
+  seat: Pick<SeatRecord, 'workerRotation'>,
+  observation: Pick<SeatTermObservation, 'claude'> | null,
+): number {
+  return observation?.claude ? SEAT_CLAUDE_WORKER_COMPACTIONS : seat.workerRotation.compactions;
 }
 
 export function rotationDue(input: {
@@ -375,7 +390,7 @@ function automaticRotationDue(input: {
       ? `context ${Math.round(context * 100)}% (rule: ${Math.round(threshold * 100)}%)`
       : limit === undefined
         ? 'a context compaction happened'
-        : `${o.compactions} compactions in this generation (rule: ${limit})`;
+        : `${o.compactions} compaction${o.compactions === 1 ? '' : 's'} in this generation (rule: ${limit})`;
   if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
   // A called landing keeps its worker until the guard; a compaction has already
   // lost landing detail, so it rotates anyway (the handover carries `landing`).
@@ -757,6 +772,11 @@ export class SeatRotationService {
   }
 
   /** The worker's observation (for the meters, even when ineligible) and its due state. */
+  /** Compactions count from here: the generation's start, or the activation. */
+  private workerCompactionsSince(generationStartedAt: number): number {
+    return Math.max(generationStartedAt, this.ports.workers?.activatedAt ?? 0);
+  }
+
   private assessWorker(
     seat: SeatRecord,
     chatId: string,
@@ -768,7 +788,7 @@ export class SeatRotationService {
     const facts = this.ports.workers?.facts(chatId);
     // A chat that is gone is never observed (its read would fail every tick).
     if (facts && !facts.chatExists) return { observation: null, due: null };
-    const observation = this.observe(chatId, generation.startedAt);
+    const observation = this.observe(chatId, this.workerCompactionsSince(generation.startedAt));
     if (!facts) return { observation, due: null };
     const latest = seats.latestWorkerRotation(chatId);
     const eligibility = workerEligibility({
@@ -788,7 +808,7 @@ export class SeatRotationService {
         termStartedAt: generation.startedAt,
         now: this.now(),
         policy,
-        worker: { landing, compactionLimit: seat.workerRotation.compactions },
+        worker: { landing, compactionLimit: workerCompactionLimit(seat, observation) },
       }),
     };
   }
@@ -1664,7 +1684,10 @@ export class SeatRotationService {
       const assessed =
         mode === 'off' || !this.ports.workers
           ? {
-              observation: this.observe(chatId, seats.workerGeneration(seat.id, chatId).startedAt),
+              observation: this.observe(
+                chatId,
+                this.workerCompactionsSince(seats.workerGeneration(seat.id, chatId).startedAt),
+              ),
               due: undefined,
             }
           : this.assessWorker(seat, chatId, landing, {
@@ -1676,6 +1699,7 @@ export class SeatRotationService {
         chatId,
         context: assessed.observation?.context ?? null,
         compactions: assessed.observation?.compactions ?? null,
+        compactionLimit: workerCompactionLimit(seat, assessed.observation),
         trigger: due?.trigger ?? null,
         reason: due && due.reason !== 'not due' ? due.reason : null,
         waiting: due === null ? 'ineligible' : (due?.waiting ?? null),

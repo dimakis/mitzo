@@ -73,8 +73,8 @@ export function seatTermLaunchConfig(
 /**
  * Observe the term without reading its transcript.
  *
- * - context: the latest reported usage over the current model limits (the same
- *   reading the context meters show).
+ * - context: the latest reported usage over the point where the chat's runtime
+ *   compacts, else the model limits (the same reading the context meters show).
  * - compacted: a completed context compaction since the term started.
  * - compactions: how many completed since then (null when not reported).
  * - stuck: the turn's execution is not terminal and no live runtime can finish
@@ -104,6 +104,7 @@ export function observeSeatTerm(
     (!live && events.hasUncertainOrdinaryCommand(chatId));
   return {
     context,
+    claude: events.getSessionRuntimeBinding(chatId)?.harness.implementation === 'claude-sdk',
     compacted,
     compactions,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
@@ -133,6 +134,8 @@ export function seatWorkerHeld(
  * marking it abandoned (not removal, which would delete history).
  */
 export function createSeatWorkerRotationPorts(deps: {
+  /** `SeatStore.workerRotationActivatedAt`: compactions before it never count. */
+  activatedAt?: number;
   prompts: Pick<
     SessionPromptService['store'],
     'enqueueRotation' | 'cancelRotation' | 'delivery' | 'list'
@@ -161,6 +164,7 @@ export function createSeatWorkerRotationPorts(deps: {
     }
   };
   return {
+    activatedAt: deps.activatedAt,
     facts(chatId) {
       const meta = deps.getSession(chatId);
       return {
@@ -488,6 +492,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     ...(deps.workerRotation
       ? {
           workers: createSeatWorkerRotationPorts({
+            activatedAt: seats.workerRotationActivatedAt(),
             prompts: prompts.store,
             getSession: (chatId) => events.getSession(chatId) ?? undefined,
             upsertSession: (meta) => events.upsertSession(meta),

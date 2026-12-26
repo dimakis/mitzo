@@ -466,6 +466,8 @@ async function serve(page: Page, scenario: Scenario) {
         });
       }
       if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
+      if (path === '/api/seats/mitzo/rotation')
+        return route.fulfill({ json: { status: null, available: true, workers: [] } });
       if (path === '/api/seats/mitzo/telos-items')
         return route.fulfill({
           json: {
@@ -669,6 +671,7 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
       rotation: { mode: 'auto', contextPercent: 65 },
       // A new seat starts on the worker default (auto, 65%, 10 compactions).
       workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
+      reviewerAutoStart: null,
       symposiumProfileId: null,
     },
   });

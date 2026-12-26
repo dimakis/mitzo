@@ -49,10 +49,10 @@ describe('workerRotationWarnings', () => {
 
   it('describes each mode with both triggers', () => {
     expect(describeWorkerRotation({ mode: 'auto', contextPercent: 65, compactions: 10 })).toBe(
-      'Automatic at 65% context or after 10 compactions, at an idle boundary once the worker has run 30 minutes. Its PRs, Watches and timers move to the successor; the worker becomes read-only.',
+      'Automatic at 65% context, or after 1 compaction on Claude and 10 on other models, at an idle boundary once the worker has run 30 minutes. Its PRs, Watches and timers move to the successor; the worker becomes read-only.',
     );
     expect(describeWorkerRotation({ mode: 'manual', contextPercent: 70, compactions: 3 })).toBe(
-      'You start each rotation (Rotate in Workers, or Needs you); Mitzo shows it as due at 70% context or after 3 compactions.',
+      'You start each rotation (Rotate in Workers, or Needs you); Mitzo shows it as due at 70% context, or after 1 compaction on Claude and 3 on other models.',
     );
     expect(describeWorkerRotation({ mode: 'off', contextPercent: 65, compactions: 10 })).toBe(
       'Off: workers are never rotated automatically. Context and compactions stay visible, and Rotate still works.',
@@ -73,15 +73,27 @@ describe('workerRotationPolicy', () => {
 });
 
 describe('workerContextText', () => {
-  const policy = { mode: 'auto', contextPercent: 65, compactions: 10 } as const;
-  it('shows context against the rule and compactions, never a guessed zero', () => {
-    expect(workerContextText({ percent: 58, compactions: 3 }, policy)).toBe(
-      '58% context · 3 of 10 compactions',
+  it('shows the count the rule uses against that worker’s own limit', () => {
+    // The chat compacted 7 times in all; only those since activation count.
+    expect(
+      workerContextText({ percent: 58, compactions: 7 }, { compactions: 3, compactionLimit: 10 }),
+    ).toBe('58% context · 3 of 10 compactions');
+    // A Claude worker rotates after its first compaction, whatever the seat's limit.
+    expect(
+      workerContextText({ percent: 41, compactions: 0 }, { compactions: 0, compactionLimit: 1 }),
+    ).toBe('41% context · 0 of 1 compaction');
+  });
+  it('claims no limit it was not given, and never a guessed zero', () => {
+    expect(workerContextText({ percent: 58, compactions: 3 }, undefined)).toBe(
+      '58% context · 3 compactions',
     );
-    expect(workerContextText({ percent: null, compactions: null }, policy)).toBe(
+    expect(workerContextText({ percent: 58, compactions: 1 }, { compactions: null })).toBe(
+      '58% context · 1 compaction',
+    );
+    expect(workerContextText({ percent: null, compactions: null }, undefined)).toBe(
       'Context not reported · compactions not reported',
     );
-    expect(workerContextText(null, policy)).toBe('Context unknown');
+    expect(workerContextText(null, undefined)).toBe('Context unknown');
   });
 });
 

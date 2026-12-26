@@ -8,6 +8,11 @@ import {
   readRepositoryWorkspaceForConversation,
 } from './repository-workspace-runtime.js';
 import { executeSandboxedCommand } from './sandboxed-command.js';
+import {
+  buildCacheRoot,
+  provisionWorkspaceBuildCaches,
+  workspaceBuildCacheEnvironment,
+} from './workspace-build-caches.js';
 import { executeNativeFileOperation } from './native-file-operation.js';
 import { nestedRepositoryRefusal } from './nested-repository.js';
 import { currentSdkSecondaryRepositoryTask } from './sdk-secondary-repository.js';
@@ -482,15 +487,24 @@ export function createNativeToolExecutor(
           );
         if (writableRoots.some((p) => privatePathSnapshot()(p)))
           return refused('Private provider storage is unavailable');
+        const commandCwd = await realpath(taskCwd ?? session.cwd);
+        // Shared build caches for every command, including nested task checkouts.
+        // Bounded and never failing: a cache that is not ready yet is just absent.
+        const cacheRoot = buildCacheRoot(commandCwd, writableRoots);
+        await provisionWorkspaceBuildCaches(cacheRoot, { signal });
+        const env = {
+          ...options.env,
+          ...workspaceBuildCacheEnvironment(cacheRoot, options.env.PATH ?? ''),
+        };
         await options.assertRuntimeCurrentAsync?.();
         assertCurrent();
         executionStarted = true;
         const output = await executeSandboxedCommand({
           command: input.command,
-          cwd: await realpath(taskCwd ?? session.cwd),
+          cwd: commandCwd,
           writableRoots,
           deniedRoots: await Promise.all(deniedRoots.map(canonicalPath)),
-          env: options.env,
+          env,
           networkAccess,
           signal,
           timeoutMs: options.timeoutMs,

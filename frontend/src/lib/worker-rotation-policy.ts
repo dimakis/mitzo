@@ -1,6 +1,8 @@
 import {
   DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  SEAT_CLAUDE_WORKER_COMPACTIONS,
   type SeatWorkerRotationPolicy,
+  type SeatWorkerRotationStatus,
 } from '@mitzo/protocol';
 
 /**
@@ -34,27 +36,35 @@ export function workerRotationWarnings(contextPercent: number): string[] {
   return warnings;
 }
 
+const plural = (count: number) => (count === 1 ? 'compaction' : 'compactions');
+
 /**
- * A Workers row's meter caption. The count is this chat's completed
- * compactions (the rule counts them per generation, which for a worker that
- * has not rotated is the same chat). Unknown readings say so, never 0.
+ * A Workers row's meter caption. With the server's rotation status it shows
+ * the count the rule uses (this generation, since rotation was switched on)
+ * against that worker's own limit: 1 for Claude, the seat's for other models.
+ * Without it, only the chat's total: no limit is guessed, and an unknown
+ * reading says so, never 0.
  */
 export function workerContextText(
   context: { percent: number | null; compactions: number | null } | null,
-  policy: SeatWorkerRotationPolicy,
+  rotation: Pick<SeatWorkerRotationStatus, 'compactions' | 'compactionLimit'> | undefined,
 ): string {
   if (!context) return 'Context unknown';
   const percent = context.percent === null ? 'Context not reported' : `${context.percent}% context`;
-  const compactions =
+  const limit = rotation?.compactionLimit;
+  const counted = rotation?.compactions;
+  if (limit !== undefined && counted !== undefined && counted !== null)
+    return `${percent} · ${counted} of ${limit} ${plural(limit)}`;
+  return `${percent} · ${
     context.compactions === null
       ? 'compactions not reported'
-      : `${context.compactions} of ${policy.compactions} compactions`;
-  return `${percent} · ${compactions}`;
+      : `${context.compactions} ${plural(context.compactions)}`
+  }`;
 }
 
 /** Seat info's one-line description of the worker rotation rule. */
 export function describeWorkerRotation(policy: SeatWorkerRotationPolicy): string {
-  const triggers = `${policy.contextPercent}% context or after ${policy.compactions} compaction${policy.compactions === 1 ? '' : 's'}`;
+  const triggers = `${policy.contextPercent}% context, or after ${SEAT_CLAUDE_WORKER_COMPACTIONS} ${plural(SEAT_CLAUDE_WORKER_COMPACTIONS)} on Claude and ${policy.compactions} on other models`;
   if (policy.mode === 'auto')
     return `Automatic at ${triggers}, at an idle boundary once the worker has run 30 minutes. Its PRs, Watches and timers move to the successor; the worker becomes read-only.`;
   if (policy.mode === 'manual')

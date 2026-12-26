@@ -50,6 +50,29 @@ describe('TokenBar', () => {
     expect(document.querySelector('.token-wheel')).toBeTruthy();
   });
 
+  it('measures context against the point where the runtime compacts', () => {
+    render(
+      <TokenBar
+        tokenState={makeState({
+          agentContext: 238_550,
+          turnIndex: 1,
+          tokenLimits: {
+            model: 'claude-opus-5-6',
+            source: 'runtime',
+            contextWindow: 1_000_000,
+            autoCompactThreshold: 367_000,
+            stale: false,
+          },
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Token usage' }));
+    expect(screen.getByText('238,550 / 367,000')).toBeTruthy();
+    expect(screen.getByText('65% of the point where this chat compacts')).toBeTruthy();
+    expect(screen.getByText('Compacts at')).toBeTruthy();
+    expect(screen.getByText('1,000,000')).toBeTruthy();
+  });
+
   it('renders session total with sigma icon when available', () => {
     render(
       <TokenBar

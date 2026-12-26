@@ -137,7 +137,8 @@ async function runInSandbox(
   const removed = strip?.(boundary, stores);
   vi.mocked(spawn).mockImplementation(((command: string, args: string[], options: object) => {
     const child = actualSpawn(command, args, options as never);
-    if (removed) {
+    // Only a launch has the payload pipe; scratch removal does not.
+    if (removed && child.stdio[3]) {
       const strip = removed;
       const transfer = child.stdio[3] as Writable;
       const end = transfer.end.bind(transfer) as (chunk: string) => Writable;

@@ -669,6 +669,7 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
         chatId: 'w1',
         context: 0.9,
         compactions: null,
+        compactionLimit: 10,
         trigger: 'context',
         reason: 'context 90% (rule: 65%)',
         waiting: null,

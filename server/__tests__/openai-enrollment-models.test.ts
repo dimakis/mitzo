@@ -19,6 +19,22 @@ it('admits available Sol 6.2 and Astra 6.2 with reviewed reasoning choices', asy
     expect(model.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
   expect(OpenAIEnrollmentModelsSchema.parse(models)).toEqual(models);
 });
+it('admits available Astra 6.3 with the reviewed frontier reasoning choices', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(
+      new Response(JSON.stringify({ data: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-6-luna' }] })),
+    );
+  const models = await discoverOpenAIEnrollmentModels('SYNTHETIC_KEY', signal(), request);
+  expect(models[0]).toEqual({
+    id: 'gpt-6.3-astra',
+    label: 'Astra 6.3',
+    // The Codex-only persistent level is not reviewed for API-key accounts.
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  });
+  expect(models.map((model) => model.id)).toEqual(['gpt-6.3-astra', 'gpt-6-luna']);
+  expect(OpenAIEnrollmentModelsSchema.parse(models)).toEqual(models);
+});
 it('discovers account model availability through one bounded official metadata GET', async () => {
   const request = vi.fn<typeof fetch>().mockResolvedValue(
     new Response(

@@ -12,6 +12,7 @@ import {
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
 import { codexNativeExecutionPolicy } from './codex-native-execution-policy.js';
+import { WORKSPACE_BUILD_CACHE_INSTRUCTIONS } from './workspace-build-caches.js';
 
 /** Reuses the admitted host tool owner's actual scope: Read is host-readable
  * except private roots; Bash omits a narrower readableRoots policy. An explicit
@@ -111,6 +112,7 @@ export function composeOwnedLocalNativeExecutionPolicyForWorkspace(
 
 export const NATIVE_MAC_EXECUTION_INSTRUCTIONS =
   TASK_EXECUTION_INSTRUCTIONS +
+  WORKSPACE_BUILD_CACHE_INSTRUCTIONS +
   `
 Native Codex tools execute on the selected Local Mac under its enforced filesystem and network profile.
 When a current TaskExecution grant covers the work, use its bounded executor for routine commands and local commits. Use native shell for separately authorized native operations and native file tools for permitted edits. Use the built-in native patch tool; the PATH apply_patch alias is unavailable under the private-home fence.

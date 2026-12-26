@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
+import { MitzoApiClient } from '@mitzo/client';
 import {
   SessionTimerSchema,
   type MitzoNotification,
@@ -9,10 +10,15 @@ import {
   type SeatLedgerName,
   type SeatLedgerView,
   type SeatSnapshotItem,
+  type SeatWorkerRotationStatus,
   type SessionTimer,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { readApiJson } from '../lib/api-json-read';
+import {
+  ExplicitLocalInventorySchema,
+  type ExplicitLocalInventory,
+} from '../lib/explicit-local-chat';
 import {
   COS_SEATS_PATH,
   COS_UNAVAILABLE_COPY,
@@ -187,9 +193,102 @@ export function useSeatLedger(
   });
 }
 
+export interface SeatWorkerRotationRead {
+  /** Rotation status by worker chat: the count and limit the rule uses. */
+  workers: Record<string, SeatWorkerRotationStatus>;
+  /** The server could not read worker state (`workersUnavailable`). */
+  unavailable: boolean;
+}
+
+/** Each worker's rotation status, for Seat info's Workers meters. */
+export function useSeatWorkerRotation(
+  seatId: string | null,
+): LiveRead<SeatWorkerRotationRead | null> {
+  const load = useCallback(
+    async (signal: AbortSignal): Promise<SeatWorkerRotationRead | null> => {
+      if (!seatId) return null;
+      const body = await readApiJson<{
+        workers?: SeatWorkerRotationStatus[];
+        workersUnavailable?: boolean;
+      }>(`${COS_SEATS_PATH}/${encodeURIComponent(seatId)}/rotation`, signal);
+      if (!body || !Array.isArray(body.workers))
+        throw new Error('The seat store returned worker rotation this app can’t read.');
+      return {
+        workers: Object.fromEntries(body.workers.map((worker) => [worker.chatId, worker])),
+        unavailable: body.workersUnavailable === true,
+      };
+    },
+    [seatId],
+  );
+  return useLiveRead(load, { events: [SEATS_CHANGED], key: seatId ?? '' });
+}
+
 export interface SeatProfileOption {
   profileId: string;
   name: string;
+}
+
+/** The account reference a reviewer policy routes through, plus the models
+ * that account offers (ExplicitLocalInventory account rows). */
+export interface ReviewerAccountOption {
+  account: { accountId: string; provider: 'openai-codex'; profileRevision: string };
+  label: string;
+  models: { id: string; label: string; defaultReasoningEffort?: string }[];
+}
+
+const reviewerInventoryApi = new MitzoApiClient(apiFetch);
+
+/**
+ * A route whose target runs on this Mac (server/reviewer-auto-start.ts always
+ * launches the reviewer with `location: 'local'`); a Codex account with only
+ * OpenShell routes can't start one.
+ */
+function hasLocalCodexRoute(rows: ExplicitLocalInventory, accountId: string): boolean {
+  return rows.routes.some((route) => {
+    if (route.account.accountId !== accountId || route.harness !== 'codex') return false;
+    if (route.location) return route.location === 'local';
+    return rows.targets.some(
+      (target) =>
+        target.targetId === route.targetId &&
+        target.harness === route.harness &&
+        target.location === 'local',
+    );
+  });
+}
+
+/**
+ * Local Mac Codex accounts a seat's read-only reviewer can start on
+ * (docs/features/cos-seat.md, "Read-only reviewer auto-start"). Only that
+ * provider is qualified today and only routes that run on this Mac are
+ * offered, so other inventory accounts are left out; the routing revision
+ * travels with the pick, like New chat's account reference.
+ */
+export function useReviewerAccountOptions(): LiveRead<ReviewerAccountOption[]> {
+  const load = useCallback(async (signal: AbortSignal): Promise<ReviewerAccountOption[]> => {
+    const rows = await reviewerInventoryApi.readLocalInventory(signal);
+    const parsed = ExplicitLocalInventorySchema.safeParse(rows);
+    if (!parsed.success) throw new Error('Mitzo returned accounts this app can’t read.');
+    return parsed.data.accounts
+      .filter(
+        (entry) =>
+          entry.account.provider === 'openai-codex' &&
+          hasLocalCodexRoute(parsed.data, entry.account.accountId),
+      )
+      .map((entry) => ({
+        account: {
+          accountId: entry.account.accountId,
+          provider: 'openai-codex' as const,
+          profileRevision: entry.account.profileRevision,
+        },
+        label: entry.label,
+        models: entry.models.map(({ id, label, defaultReasoningEffort }) => ({
+          id,
+          label,
+          defaultReasoningEffort,
+        })),
+      }));
+  }, []);
+  return useLiveRead(load, { intervalMs: 300_000 });
 }
 
 /** Saved Symposium profiles (latest revision of each) for a seat's optional profile. */

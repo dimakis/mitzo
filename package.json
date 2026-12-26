@@ -60,7 +60,7 @@
     "postinstall": "node scripts/prepare-terminal-native.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.322",
+    "@anthropic-ai/claude-agent-sdk": "0.3.354",
     "@anthropic-ai/sandbox-runtime": "0.0.75",
     "@anthropic-ai/sdk": "^0.124.0",
     "@anthropic-ai/vertex-sdk": "^0.19.7",
@@ -148,5 +148,9 @@
     "npm": ">=11.18.0",
     "node": ">=24"
   },
-  "packageManager": "npm@11.18.0"
+  "packageManager": "npm@11.18.0",
+  "optionalDependencies": {
+    "claude-login-cli-darwin-arm64": "npm:@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.322",
+    "claude-login-cli-darwin-x64": "npm:@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.322"
+  }
 }

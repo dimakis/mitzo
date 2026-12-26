@@ -690,6 +690,49 @@ describe('Seat info', () => {
     closeSeatDialog();
   });
 
+  it('reports the reviewer auto-start state and flags an unqualified provider', async () => {
+    // Off by default: every reviewer proposal is an approval card.
+    const { unmount } = render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByText(/^Off\. Every reviewer proposal is an approval card\./)).toBeTruthy();
+    unmount();
+
+    // A stored policy names its own provider; a non-Codex one is called out
+    // as unqualified instead of being described as Local Mac Codex.
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      seat: {
+        ...detail.seat,
+        reviewerAutoStart: {
+          account: {
+            accountId: 'claude-main',
+            provider: 'anthropic-claude',
+            profileRevision: 'routing-r9',
+            model: 'sonnet-x',
+          },
+          maxConcurrent: 2,
+          idleMinutes: 20,
+          cardLapseMinutes: 45,
+        },
+      },
+    });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const row = screen.getByText(/^On: claude-main · sonnet-x/);
+    expect(row.textContent).toContain('(anthropic-claude)');
+    expect(row.textContent).toContain(
+      'This provider is not qualified (Local Mac Codex only), so nothing starts until it is changed in Edit seat.',
+    );
+  });
+
   it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {
     render(
       <MemoryRouter>
@@ -739,6 +782,22 @@ describe('Seat info', () => {
         },
       },
     });
+    route('GET', '/api/seats/mitzo/rotation', {
+      status: null,
+      available: true,
+      workers: [
+        {
+          chatId: 'w1',
+          context: 0.58,
+          compactions: 0,
+          compactionLimit: 1,
+          trigger: null,
+          reason: null,
+          waiting: null,
+          rotation: null,
+        },
+      ],
+    });
     route('POST', '/api/seats/mitzo/workers/w1/rotate', { id: 'r1', state: 'flushing' }, 202);
     render(
       <MemoryRouter>
@@ -748,9 +807,12 @@ describe('Seat info', () => {
     await settle();
     const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
     expect(
-      within(dialog).getByText(/Automatic at 65% context or after 10 compactions/),
+      within(dialog).getByText(
+        /Automatic at 65% context, or after 1 compaction on Claude and 10 on other models/,
+      ),
     ).toBeTruthy();
-    expect(within(dialog).getByText('58% context · 4 of 10 compactions')).toBeTruthy();
+    // The rule's own count and this Claude worker's limit, not the chat's 4 of the seat's 10.
+    expect(within(dialog).getByText('58% context · 0 of 1 compaction')).toBeTruthy();
     expect(within(dialog).getByText(/and 1 earlier/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Rotate worker Symposium PRs' }));
     await settle();
@@ -785,9 +847,13 @@ describe('Seat info', () => {
     await settle();
     const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
     expect(
-      within(dialog).getByText(/Automatic at 65% context or after 10 compactions/),
+      within(dialog).getByText(
+        /Automatic at 65% context, or after 1 compaction on Claude and 10 on other models/,
+      ),
     ).toBeTruthy();
     expect(within(dialog).getByText('Context unknown')).toBeTruthy();
+    // No rotation read either: said once, never shown as a guessed limit.
+    expect(within(dialog).getByText(/Rotation limits couldn’t be read/)).toBeTruthy();
     expect(within(dialog).queryByText(/^Continues/)).toBeNull();
     expect(within(dialog).getByRole('region', { name: 'Charter' })).toBeTruthy();
   });

@@ -4786,6 +4786,16 @@ export class EventStore {
     return this.stmts.hasUserMessage.get(sessionId, messageId) != null;
   }
 
+  /** An agent message of this conversation (idx_events_message_identity lookup). */
+  hasAssistantMessage(sessionId: string, messageId: string): boolean {
+    return (
+      this.#statement(
+        `SELECT 1 FROM events WHERE session_id=? AND type='message_start'
+         AND json_extract(payload,'$.messageId')=? LIMIT 1`,
+      ).get(sessionId, messageId) != null
+    );
+  }
+
   /** Indexed lookup avoids parsing a conversation's full stream for one artifact. */
   getLatestWorktreePath(sessionId: string, repoName: string): string | null {
     const row = this.stmts.latestWorktreePath.get(sessionId, repoName) as

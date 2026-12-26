@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { Readable, Writable } from 'node:stream';
 import { createLogger } from './logger.js';
+import { agentProcessCommand } from './agent-process-tier.js';
+import { removeTemporaryTree } from './temporary-tree-removal.js';
 import {
   HOST_GITHUB_TOKEN_TRANSFER,
   hostGithubEnvironment,
@@ -113,6 +115,7 @@ import {
   workspaceRuntimePrivateFiles,
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
+import { workspaceBuildCacheEnvironment } from './workspace-build-caches.js';
 
 /** Force SRT's glob branch so it cannot follow the final selector pointer.
  * macOS Seatbelt sees the pointer's physical directory entry for unlink/create,
@@ -401,17 +404,17 @@ function createSdkBoundary(
           !writableRoots.some((path) => path !== '/' && withinHomeCredentialStore(path, [root])),
       );
       const cleanup = () => {
-        for (const path of [temporary, scratch]) {
-          try {
-            rmSync(path, { recursive: true, force: true });
-          } catch (cause) {
-            log.warn('SDK temporary cleanup failed', {
-              stage: 'sdk_cleanup',
-              code: 'sdk_temporary_cleanup_failed',
-              err: cause,
-            });
-          }
+        // The private launch directory holds a few files; scratch is unbounded.
+        try {
+          rmSync(temporary, { recursive: true, force: true });
+        } catch (cause) {
+          log.warn('SDK temporary cleanup failed', {
+            stage: 'sdk_cleanup',
+            code: 'sdk_temporary_cleanup_failed',
+            err: cause,
+          });
         }
+        removeTemporaryTree(scratch);
       };
       // The patterns deny reads by current path. Existing matches inside the
       // workspace are also denied literally, so the sandbox refuses to rename
@@ -488,6 +491,10 @@ function createSdkBoundary(
               XDG_CACHE_HOME: join(scratch, 'cache'),
               npm_config_cache: join(scratch, 'npm'),
               PIP_CACHE_DIR: join(scratch, 'pip'),
+              // Persistent workspace build caches (provisioned by chat.ts before
+              // the turn) replace the wiped scratch npm cache and give Cargo and
+              // rustup a home. Only what already exists is passed.
+              ...workspaceBuildCacheEnvironment(gitWorkRoot, options.env?.PATH ?? ''),
             }
           : {}),
       };
@@ -615,7 +622,11 @@ function createSdkBoundary(
         authority.verify();
         // The payload holds the target environment. It crosses to the worker on
         // an inherited pipe and is never written to disk, argv or environment.
-        child = spawn(process.execPath, [...workerArgs, SDK_LAUNCH_PAYLOAD_DESCRIPTOR], {
+        const [launcher, launcherArgs] = agentProcessCommand(process.execPath, [
+          ...workerArgs,
+          SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
+        ]);
+        child = spawn(launcher, launcherArgs, {
           cwd: gitWorkRoot,
           env: {
             PATH: '/usr/bin:/bin:/usr/sbin:/sbin',

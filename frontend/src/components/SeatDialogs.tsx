@@ -18,6 +18,7 @@ import {
   useCosSeats,
   useSeatDetail,
   useSeatLedger,
+  useSeatWorkerRotation,
   useSeatTelosItemSearch,
   useSessionTimerList,
 } from '../hooks/useCosSeat';
@@ -330,6 +331,8 @@ function WorkersSection({
   sessions: readonly Session[];
 }) {
   const workers = useSeatLedger(detail.seat.id, 'workers');
+  const rotation = useSeatWorkerRotation(detail.seat.id);
+  const rotationMissing = rotation.value ? rotation.value.unavailable : !!rotation.error;
   const [chatId, setChatId] = useState('');
   const [role, setRole] = useState('Worker');
   const [busy, setBusy] = useState(false);
@@ -367,6 +370,11 @@ function WorkersSection({
           Workers couldn’t be read: {workers.error}
         </p>
       )}
+      {rotationMissing && !!rows.length && (
+        <p className="workspace-muted">
+          Rotation limits couldn’t be read; compaction counts are each chat’s total.
+        </p>
+      )}
       {rows.length ? (
         <ul className="seat-list">
           {rows.map((row) => (
@@ -384,7 +392,10 @@ function WorkersSection({
                     percentage={runtime[row.key]?.context?.percent ?? null}
                     threshold={policy.contextPercent}
                   />
-                  {workerContextText(runtime[row.key]?.context ?? null, policy)}
+                  {workerContextText(
+                    runtime[row.key]?.context ?? null,
+                    rotation.value?.workers[row.key],
+                  )}
                 </small>
                 <WorkerLineage
                   predecessors={runtime[row.key]?.predecessors ?? []}
@@ -681,7 +692,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         {detail.seat.symposiumProfileId && (
           <div>
             <dt>Profile</dt>
-            <dd>Symposium profile {detail.seat.symposiumProfileId}</dd>
+            <dd>Symposium profile {detail.seat.symposiumProfileId} · stored only, not used yet</dd>
           </div>
         )}
         <div>
@@ -721,6 +732,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         <div>
           <dt>Worker rotation</dt>
           <dd>{describeWorkerRotation(workerRotationPolicy(detail.seat))}</dd>
+        </div>
+        <div>
+          <dt>Reviewer auto-start</dt>
+          <dd>
+            {detail.seat.reviewerAutoStart
+              ? `On: ${detail.seat.reviewerAutoStart.account.accountId} · ${detail.seat.reviewerAutoStart.account.model} (${detail.seat.reviewerAutoStart.account.provider}) starts a read-only reviewer without a card for a seat worker's pull request when the PR author is a different model family (Claude reviewers aren't qualified yet). At most ${detail.seat.reviewerAutoStart.maxConcurrent} live, idle stop after ${detail.seat.reviewerAutoStart.idleMinutes} minutes.${
+                  detail.seat.reviewerAutoStart.account.provider === 'openai-codex'
+                    ? ''
+                    : ' This provider is not qualified (Local Mac Codex only), so nothing starts until it is changed in Edit seat.'
+                }`
+              : 'Off. Every reviewer proposal is an approval card.'}{' '}
+            Change it in Edit seat.
+          </dd>
         </div>
         <div>
           <dt>Check-ins</dt>

@@ -21,6 +21,8 @@ import {
   credentialSdkBoundary,
   SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
 } from '../credential-sdk-boundary.js';
+import { agentProcessCommand } from '../agent-process-tier.js';
+import { removeTemporaryTree } from '../temporary-tree-removal.js';
 import { sdkLaunchChild, sdkLaunchPayload, sdkLaunchText } from './fixtures/sdk-launch-child.js';
 import { registerWorkspaceRuntimeAuthorityPaths } from '../workspace-runtime-private-paths.js';
 import { freezeDenyOnlyReadPatterns } from '../repository-read-denials.js';
@@ -32,6 +34,10 @@ vi.mock('node:child_process', async (original) => ({
 }));
 vi.mock('@anthropic-ai/sandbox-runtime', () => ({
   SandboxManager: { checkDependencies: mocked.dependencies },
+}));
+// temporary-tree-removal.test.ts covers the real child process.
+vi.mock('../temporary-tree-removal.js', () => ({
+  removeTemporaryTree: vi.fn((path: string) => rmSync(path, { recursive: true, force: true })),
 }));
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -170,7 +176,9 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
     signal: new AbortController().signal,
   });
   const [command, args, options] = mocked.spawn.mock.calls[0];
-  expect(command).toBe(process.execPath);
+  // The provider and every command it runs stay below the server's tier.
+  const [launcher, prefix] = agentProcessCommand(process.execPath, []);
+  expect([command, args.slice(0, prefix.length)]).toEqual([launcher, prefix]);
   expect(options.env).not.toHaveProperty('NODE_PATH');
   expect(options.env).not.toHaveProperty('DYLD_INSERT_LIBRARIES');
   expect(options.detached).toBe(true);
@@ -206,6 +214,8 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   const launchDirectory = dirname(payload.env!.GIT_TEMPLATE_DIR!);
   handle.emit('close', 0, null);
   expect(existsSync(launchDirectory)).toBe(false);
+  // Scratch size is up to the agent, so its deletion must leave this process.
+  expect(removeTemporaryTree).toHaveBeenLastCalledWith(payload.env!.TMPDIR);
   expect(existsSync(payload.env!.TMPDIR!)).toBe(false);
 });
 it('allows the selected Messages endpoint inside the existing SDK sandbox', () => {
@@ -491,5 +501,39 @@ it("denies every other session's launch and scratch directories and re-admits on
     first.emit('close', 0, null);
     second.emit('close', 0, null);
     rmSync(base, { recursive: true, force: true });
+  }
+});
+it('gives the SDK launch the workspace build caches instead of a per-launch npm cache', () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-sdk-caches-')));
+  try {
+    const devtools = join(workspace, '.mitzo-devtools');
+    const toolchain = join(devtools, 'rust-toolchains', 'k'.repeat(64));
+    for (const path of [join(devtools, 'cargo-home'), join(devtools, 'npm-cache')])
+      mkdirSync(path, { recursive: true });
+    mkdirSync(join(toolchain, 'bin'), { recursive: true });
+    writeFileSync(
+      join(devtools, 'rust-toolchains', 'selection.json'),
+      JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
+    );
+    const handle = child();
+    mocked.spawn.mockReturnValue(handle);
+    vi.spyOn(process, 'kill').mockReturnValue(true);
+    credentialSdkBoundary('darwin')!.spawnClaudeCodeProcess({
+      command: '/usr/bin/true',
+      args: [],
+      cwd: workspace,
+      env: { PATH: '/usr/bin:/bin' },
+      signal: new AbortController().signal,
+    });
+    // The launch transfers this environment only after crossing the OS sandbox.
+    expect(sdkLaunchPayload(handle).env).toMatchObject({
+      CARGO_HOME: join(devtools, 'cargo-home'),
+      npm_config_cache: join(devtools, 'npm-cache'),
+      RUSTUP_TOOLCHAIN: toolchain,
+      PATH: `/usr/bin:/bin:${join(toolchain, 'bin')}`,
+    });
+    handle.emit('close', 0, null);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
   }
 });

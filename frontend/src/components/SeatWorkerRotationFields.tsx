@@ -75,8 +75,8 @@ export function SeatWorkerRotationFields({
         </label>
       </div>
       <small className="workspace-muted">
-        Some models report their context wrongly and compact well below the limit; the compaction
-        count rotates them anyway.
+        Claude workers always rotate after their first compaction. The count is for other models:
+        some report their context wrongly and compact well below the limit.
       </small>
       {warnings.map((warning) => (
         <small key={warning} className="cos-seat-warning" role="note">

@@ -5,7 +5,7 @@ import {
   SEAT_WORKER_ROTATION_HOLD_MS,
   SEAT_STUCK_ROTATION_MS,
 } from '@mitzo/protocol';
-import { rotationDue, type SeatTermObservation } from '../seat-rotation.js';
+import { rotationDue, workerCompactionLimit, type SeatTermObservation } from '../seat-rotation.js';
 import {
   buildWorkerFlushPrompt,
   workerEligibility,
@@ -85,6 +85,18 @@ describe('rotationDue for a worker', () => {
     expect(due(10 * MIN, { context: 0.3, compacted: true, compactions: 10 })).toMatchObject({
       trigger: null,
       waiting: 'min_term',
+    });
+  });
+  it('rotates a Claude worker after one compaction and an open model at the seat limit', () => {
+    const seat = { workerRotation: { mode: 'auto' as const, contextPercent: 65, compactions: 10 } };
+    expect(workerCompactionLimit(seat, { claude: true })).toBe(1);
+    expect(workerCompactionLimit(seat, { claude: false })).toBe(10);
+    expect(workerCompactionLimit(seat, null)).toBe(10);
+    expect(
+      due(40 * MIN, { context: 0.1, compacted: true, compactions: 1 }, { compactions: 1 }),
+    ).toMatchObject({
+      trigger: 'compaction',
+      reason: '1 compaction in this generation (rule: 1)',
     });
   });
   it('a manual policy makes a compaction-limit rotation due for the operator', () => {

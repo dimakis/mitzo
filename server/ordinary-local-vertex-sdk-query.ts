@@ -336,6 +336,10 @@ export function createOrdinaryLocalVertexSdkQuery<
   inputChanged(queue: AsyncQueue<SDKUserMessage>): void;
   /** Retain and deliver a refused input before abort retires its live viewer. */
   onUnsent(message: SDKUserMessage, error: SessionRuntimeError): void;
+  /** Runs after the previous native process closed and before a successor
+   * query resumes the saved SDK history, so content the next turn's model
+   * cannot accept (image blocks for a text-only model) is removed first. */
+  repairHistoryBeforeResume?(selection: OrdinaryLocalCommandAdmission['selection']): Promise<void>;
   peerMessages?():
     | (Pick<SdkAgentMessageRuntime, 'beforeInput' | 'observe'> &
         Partial<
@@ -815,6 +819,8 @@ export function createOrdinaryLocalVertexSdkQuery<
       owners.authorizeSync(owners.controller.signal);
       input = new AsyncQueue<SDKUserMessage>();
       owners.inputChanged(input);
+      if (hasHistory && owners.repairHistoryBeforeResume)
+        await owners.repairHistoryBeforeResume(selection);
       native = create(selection);
       runs.push(native);
       await owners.authorize(owners.controller.signal, undefined, 'command_setup');

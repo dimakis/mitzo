@@ -2,6 +2,7 @@ import { MotionPresence } from './MotionPresence';
 import { useEffect, useId, useState } from 'react';
 import type { TokensState as TokenState } from '@mitzo/client';
 import { formatTokens } from '../lib/formatTokens';
+import { effectiveContextLimit } from '../lib/context-usage';
 import { ContextSnapshotInspector } from './ContextSnapshotInspector';
 
 function getContextColor(ratio: number): string {
@@ -59,13 +60,9 @@ export function TokenBar({
     return null;
 
   // Legacy replay events can carry the former hardcoded ceiling. Capacity must
-  // come from evidence for the model, independently of the measured count.
-  const capacities = [
-    tokenState.tokenLimits?.contextWindow,
-    tokenState.tokenLimits?.inputTokenLimit,
-  ].filter((value): value is number => Number.isSafeInteger(value) && (value ?? 0) > 0);
-  const ceiling =
-    tokenState.tokenLimits?.source !== 'unknown' && capacities.length ? Math.min(...capacities) : 0;
+  // come from evidence for the model, independently of the measured count. The
+  // same limit serves every context meter and seat rotation.
+  const ceiling = effectiveContextLimit(tokenState.tokenLimits) ?? 0;
   const agentContext = tokenState.agentContext ?? 0;
   const sessionTotal = tokenState.sessionTotal ?? 0;
   const numCompactions = tokenState.numCompactions ?? 0;
@@ -154,7 +151,12 @@ export function TokenBar({
               </span>
             </div>
             {hasContext && (
-              <p className="token-bar-note">{Math.round(ratio * 100)}% of effective limit</p>
+              <p className="token-bar-note">
+                {Math.round(ratio * 100)}% of{' '}
+                {ceiling === tokenState.tokenLimits?.autoCompactThreshold
+                  ? 'the point where this chat compacts'
+                  : 'effective limit'}
+              </p>
             )}
             <p className="token-bar-note">
               {nativeUsage
@@ -234,6 +236,12 @@ export function TokenBar({
                 <span>Model</span>
                 <span>{tokenState.tokenLimits.model}</span>
               </div>
+              {tokenState.tokenLimits.autoCompactThreshold && (
+                <div className="token-bar-detail-row">
+                  <span>Compacts at</span>
+                  <span>{tokenState.tokenLimits.autoCompactThreshold.toLocaleString()}</span>
+                </div>
+              )}
               {tokenState.tokenLimits.contextWindow && (
                 <div className="token-bar-detail-row">
                   <span>

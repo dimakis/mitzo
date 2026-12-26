@@ -307,6 +307,36 @@ describe('native tool execution through session permissions', () => {
     );
   });
 
+  it('gives every command, including in a nested task checkout, the workspace build caches', async () => {
+    registry.setMode('client', 'auto');
+    const workspace = await realpath(join(root, 'worktree'));
+    const devtools = join(workspace, '.mitzo-devtools');
+    const toolchain = join(devtools, 'rust-toolchains', 'k'.repeat(64));
+    for (const path of [join(devtools, 'cargo-home'), join(devtools, 'npm-cache')])
+      await mkdir(path, { recursive: true });
+    await mkdir(join(toolchain, 'bin'), { recursive: true });
+    await writeFile(
+      join(devtools, 'rust-toolchains', 'selection.json'),
+      JSON.stringify({ schema: 1, pin: '1.96.0', key: 'k'.repeat(64) }),
+    );
+    const nested = join(workspace, '.repository-tasks', 'mitzo-core');
+    await mkdir(nested, { recursive: true });
+    registry.get('client')!.cwd = nested;
+    vi.mocked(executeSandboxedCommand).mockClear();
+    expect(await executor()(call('Bash', { command: 'cargo build' }), abort.signal)).toMatchObject({
+      is_error: false,
+    });
+    expect(vi.mocked(executeSandboxedCommand).mock.calls[0][0]).toMatchObject({
+      cwd: nested,
+      env: {
+        PATH: `/usr/bin:/bin:${join(toolchain, 'bin')}`,
+        CARGO_HOME: join(devtools, 'cargo-home'),
+        npm_config_cache: join(devtools, 'npm-cache'),
+        RUSTUP_TOOLCHAIN: toolchain,
+      },
+    });
+  });
+
   it('honors an explicit approval request before a normally allowed write', async () => {
     const pending = executor()(
       call('Write', { file_path: 'approved', content: 'yes', require_approval: true }),

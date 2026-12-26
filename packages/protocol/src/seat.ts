@@ -84,7 +84,8 @@ export const DEFAULT_SEAT_SEEDS = [
   repositories: ReadonlyArray<{ repo: string; mergeOrder?: boolean }>;
 }>;
 /**
- * New term at this share of the context window, between turns (slice 4
+ * New term at this share of the chat's context limit (`effectiveContextLimit`:
+ * where its runtime compacts, else the model window), between turns (slice 4
  * automates it). 65% since 7 Dec 2026 (structured handoff, Dimitri: "Let's do
  * it"; was 75%): an earlier rotation leaves room for a clean handover. Seats
  * that stored their own `contextPercent` keep it.
@@ -111,7 +112,7 @@ export function seatLabelPolicy(
 
 /**
  * Rotation policy (slice 6). `auto`: a new term starts at `contextPercent` of
- * the context window or after a stuck turn (slice 4). `manual`: Mitzo shows the
+ * the chat's context limit or after a stuck turn (slice 4). `manual`: Mitzo shows the
  * rotation as due and the operator starts the new term.
  */
 export const SeatRotationPolicy = z.strictObject({
@@ -135,17 +136,26 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
 export const SEAT_WORKER_ROTATION_COMPACTIONS_MIN = 1;
 export const SEAT_WORKER_ROTATION_COMPACTIONS_MAX = 50;
 /**
- * Completed compactions in one worker generation that rotate it at its next
- * idle boundary. Open models misreport their context window (Telos S9), so
- * they compact repeatedly while the meter reads 56-82% and the context
- * trigger never fires; the count catches them. 10 is the seat's interim rule
- * (decision compaction-rotation-symposium-cap-2026-12-18, Dimitri 18 Dec 2026).
+ * Completed compactions in one worker generation that rotate an open-model
+ * worker at its next idle boundary. Open models misreport their context window
+ * (Telos S9), so they compact repeatedly while the meter reads 56-82% and the
+ * context trigger never fires; the count catches them. 10 is the seat's interim
+ * rule (decision compaction-rotation-symposium-cap-2026-12-18, Dimitri 18 Dec 2026).
  */
 export const SEAT_WORKER_ROTATION_COMPACTIONS = 10;
+/**
+ * A Claude worker rotates after its first compaction, whatever the seat's
+ * open-model limit: its runtime reports where it compacts, so rotation normally
+ * runs before that, and a compaction means one long turn got there first
+ * (Dimitri, 14 Dec 2026, relayed by the Mitzo seat on 26 Dec: "Even with one
+ * compaction we'll start new ones").
+ */
+export const SEAT_CLAUDE_WORKER_COMPACTIONS = 1;
 export const SeatWorkerRotationPolicy = z.strictObject({
   mode: z.enum(['auto', 'manual', 'off']),
   contextPercent: z.number().int().min(50).max(90),
-  /** A policy stored before the limit existed reads as the default. */
+  /** Open-model workers only (Claude: SEAT_CLAUDE_WORKER_COMPACTIONS). A policy
+   * stored before the limit existed reads as the default. */
   compactions: z
     .number()
     .int()
@@ -1059,7 +1069,7 @@ export function parseLedgerToolInput(
  * Term rotation contract (slice 4).
  *
  * A new term starts automatically, with no approval, when the current term
- * reaches SEAT_ROTATION_CONTEXT_THRESHOLD of its context window (before any
+ * reaches SEAT_ROTATION_CONTEXT_THRESHOLD of its context limit (before any
  * compaction), or SEAT_STUCK_ROTATION_MS after its turn became stuck. The
  * threshold trigger waits for a check-in boundary (the term idle, no approval
  * pending) and a minimum term length, unless the context is already at the
@@ -1216,8 +1226,11 @@ export interface SeatWorkerRotationStatus {
   chatId: string;
   /** Context use (0..1), null when not reported. */
   context: number | null;
-  /** Completed compactions in this generation; null when not reported. */
+  /** Completed compactions in this generation (and since automatic worker
+   * rotation was switched on); null when not reported. */
   compactions: number | null;
+  /** How many of them rotate this worker: 1 for Claude, else the seat's limit. */
+  compactionLimit?: number;
   /** Due now (automatic seats start it on the next tick). */
   trigger: SeatRotationTrigger | null;
   reason: string | null;
