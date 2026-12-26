@@ -271,7 +271,12 @@ it.each([
       operatorId: 'user',
       originalInput: input,
     });
-    const ordinary = { validate: vi.fn(), start: vi.fn(), inspect: vi.fn() };
+    const ordinary = {
+      validate: vi.fn(),
+      assertSpace: vi.fn(),
+      start: vi.fn(),
+      inspect: vi.fn(),
+    };
     const service = new SessionLaunchService(store, ordinary, host);
     if (scenario === 'competing owner') {
       f.work.execute(
@@ -808,7 +813,12 @@ it.each([
       operatorId: 'user',
       originalInput: input,
     });
-    const ordinary = { validate: vi.fn(), start: vi.fn(), inspect: vi.fn() };
+    const ordinary = {
+      validate: vi.fn(),
+      assertSpace: vi.fn(),
+      start: vi.fn(),
+      inspect: vi.fn(),
+    };
     const service = new SessionLaunchService(store, ordinary, host);
     if (scenario.startsWith('sdk-')) {
       const controller = vi.spyOn(launchController, 'getSessionLaunches').mockReturnValue({

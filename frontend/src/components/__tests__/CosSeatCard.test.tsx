@@ -515,6 +515,25 @@ describe('CosSeatCard Needs you: not enough disk', () => {
     expect(api.calls.some((call) => call.url === '/api/disk/floor')).toBe(true);
   });
 
+  it('says new work is refused only below the floor, not in the low-space warning', async () => {
+    api.seats = [{ status: 404 }];
+    const low = { ...diskBelow, freeBytes: 31 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+    const expand = async (floor: object, title: string) => {
+      api.disk = [{ status: 200, body: { floor } }];
+      await show();
+      const row = screen.getAllByRole('listitem')[0]!;
+      expect(row.textContent).toContain(title);
+      fireEvent.click(within(row).getAllByRole('button')[0]!);
+      const text = row.querySelector('.needs-you-elsewhere')!.textContent;
+      cleanup();
+      return text;
+    };
+    const warning = await expand(low, 'Disk space is low: 31 GB free');
+    expect(warning).toContain('still start');
+    expect(warning).not.toMatch(/refuse|below the floor/);
+    expect(await expand(diskBelow, diskTitle)).toContain('Mitzo refuses new chats');
+  });
+
   it('shows no disk row above the floor or when the reading fails', async () => {
     api.seats = [{ status: 404 }];
     for (const reply of [

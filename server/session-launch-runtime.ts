@@ -12,9 +12,11 @@ import { SessionLaunchError, type RetainedSessionLaunch } from './session-launch
 import type { EventStore } from './event-store.js';
 import { assertSessionLaunchTools } from './session-launch-tools-selection.js';
 import { nativeStartupSessionId } from './ordinary-repository-startup.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('session-launch-runtime');
+const REPOSITORY_TASKS = join('.claude', 'repository-tasks');
 
 function assertLaunchChildAdmissible(events: EventStore, id: string) {
   if (events.getSession(id)?.isHidden)
@@ -477,7 +479,7 @@ async function prepareClaudeLaunchChild(
     );
     authority.assertCurrent();
     authority.signal.throwIfAborted();
-    const taskRoot = join(BASE_REPO, '.claude', 'repository-tasks');
+    const taskRoot = join(BASE_REPO, REPOSITORY_TASKS);
     mkdirSync(taskRoot, { recursive: true, mode: 0o700 });
     receipt = (
       await workspaces.prepareOrdinarySession(
@@ -772,6 +774,16 @@ export function createSessionLaunchPort(): SessionLaunchPort {
   return {
     async validate(config, authority) {
       await qualify(config, authority);
+    },
+    async assertSpace(config) {
+      // The task root each engine allocates in (see prepare*LaunchChild).
+      if (launchHarnessFor(config) === 'claude-sdk') {
+        const { BASE_REPO } = await import('./chat.js');
+        if (BASE_REPO) assertDiskSpaceForAllocation('workspace', join(BASE_REPO, REPOSITORY_TASKS));
+        return;
+      }
+      const { ordinaryWorkspaceTaskRoot } = await import('./ordinary-workspace-runtime.js');
+      assertDiskSpaceForAllocation('workspace', ordinaryWorkspaceTaskRoot());
     },
     start: launch,
     canResume: assertResumeAbsent,

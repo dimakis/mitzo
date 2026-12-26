@@ -327,9 +327,26 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     expect(result.items.filter((item) => item.kind === 'disk')).toHaveLength(1);
     expect(result.count).toBe(result.items.length);
   }
-  // Above the floor, or when the volume cannot be read, there is no disk item.
+  // Low, but not refused yet: one warning with its own ID.
+  const low = { freeBytes: 31 * GiB, floorBytes: 20 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+  expect(needsYouView({ ...base, diskFloor: () => low, scope: 'seat' }).items[0]).toMatchObject({
+    id: 'disk:low',
+    kind: 'disk',
+    title: 'Disk space is low: 31 GB free',
+    detail: expect.stringContaining('Below 20 GB'),
+  });
+  // With the floor off nothing is ever refused, so the warning must not say so.
+  const off = { ...low, floorBytes: 0 };
+  const [offItem] = needsYouView({ ...base, diskFloor: () => off, scope: 'seat' }).items;
+  expect(offItem).toMatchObject({
+    id: 'disk:low',
+    detail: expect.stringContaining('floor is off'),
+  });
+  expect(offItem!.detail).not.toMatch(/refuses/);
+  // With enough space, or when the volume cannot be read, there is no disk item.
   for (const diskFloor of [
     () => ({ ...below, freeBytes: 40 * GiB, belowFloor: false }),
+    () => ({ ...low, freeBytes: 40 * GiB }),
     () => undefined,
   ])
     expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(

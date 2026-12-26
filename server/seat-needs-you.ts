@@ -1,8 +1,6 @@
 import {
-  DISK_FLOOR_DETAIL,
-  DISK_FLOOR_ITEM_ID,
   DISK_PAGE_PATH,
-  diskFloorTitle,
+  diskNotice,
   type DiskFloorReading,
   type InboxQuery,
   type MitzoNotification,
@@ -16,16 +14,17 @@ import { createLogger } from './logger.js';
 
 const log = createLogger('needs-you');
 
-/** One "Not enough disk" item while free space is below the floor. It is not
- * tied to a chat: every new chat, workspace and sub-agent is refused. */
+/** One disk item: a warning while space is low, then "Not enough disk" below the
+ * floor. It is not tied to a chat: it concerns every new chat and sub-agent. */
 function diskItem(reading: DiskFloorReading | undefined, now: number): NeedsYouItem[] {
-  if (!reading?.belowFloor) return [];
+  const notice = reading && diskNotice(reading);
+  if (!notice) return [];
   return [
     {
-      id: DISK_FLOOR_ITEM_ID,
+      id: notice.id,
       kind: 'disk',
-      title: diskFloorTitle(reading),
-      detail: DISK_FLOOR_DETAIL,
+      title: notice.title,
+      detail: notice.detail,
       relation: 'unlinked',
       chat: null,
       createdAt: now,

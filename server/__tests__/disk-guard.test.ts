@@ -8,6 +8,7 @@ import {
   assertDiskSpaceForAllocation,
   currentDiskFloor,
   diskFloorBytes,
+  diskWarnBytes,
   measureBucket,
   subagentDiskAdmission,
   sampleDiskUsage,
@@ -38,6 +39,19 @@ describe('free-space floor', () => {
     };
     expect(currentDiskFloor({ path: '/volume', space: unreadable })).toBeUndefined();
     expect(currentDiskFloor({ space: space(1) })).toBeUndefined();
+  });
+
+  it('warns from twice the floor, or from the configured size', () => {
+    expect(diskWarnBytes(20 * GiB, {})).toBe(40 * GiB);
+    expect(diskWarnBytes(0, {})).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '60' })).toBe(60 * GiB);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '0' })).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: 'x' })).toBe(40 * GiB);
+    const space = () => ({ freeBytes: 31 * GiB, totalBytes: 926 * GiB });
+    expect(currentDiskFloor({ path: '/volume', space, env: {} })).toMatchObject({
+      belowFloor: false,
+      warnBytes: 40 * GiB,
+    });
   });
 
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {

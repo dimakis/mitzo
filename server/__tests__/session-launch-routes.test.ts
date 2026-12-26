@@ -4,7 +4,7 @@ import request from 'supertest';
 import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createSessionLaunchRouter } from '../session-launch-routes.js';
-import { SessionLaunchError } from '../session-launch-store.js';
+import { SessionLaunchError, SessionLaunchPreflightError } from '../session-launch-store.js';
 import { reuseCredentialCheck } from '../workspace-check-scope.js';
 
 const log = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
@@ -413,6 +413,21 @@ describe('reviewed session launch routes', () => {
       proposalId: record.proposalId,
       reason: 'Agent-created sessions start only on a Local Mac Codex or Claude account.',
     });
+    // A full disk is an expected refusal: one warning, never an error.
+    log.warn.mockClear();
+    log.error.mockClear();
+    f.launches.approve.mockRejectedValueOnce(
+      new SessionLaunchPreflightError('Not enough disk: 19 GB free, need 20 GB.', 507),
+    );
+    const full = await approve();
+    expect(full.status).toBe(507);
+    expect(full.body).toMatchObject({
+      code: 'session_launch_preflight_refused',
+      effectStatus: 'not_started',
+      error: 'Not enough disk: 19 GB free, need 20 GB.',
+    });
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.error).not.toHaveBeenCalled();
     f.launches.approve.mockRejectedValueOnce(Error('private storage detail: Secret handoff text'));
     log.error.mockClear();
     expect((await approve()).status).toBe(503);

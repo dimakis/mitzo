@@ -3,6 +3,7 @@ import type { SessionLaunchConfig } from '@mitzo/protocol';
 import { SessionLaunchError, SessionLaunchStore } from '../session-launch-store.js';
 import { SessionLaunchService, type SessionLaunchPort } from '../session-launch-service.js';
 import { sessionLaunchFailureCause } from '../session-launch-diagnostics.js';
+import { DiskSpaceFloorError } from '../disk-guard.js';
 
 const stores: SessionLaunchStore[] = [];
 afterEach(() => {
@@ -28,6 +29,7 @@ function fixture() {
   stores.push(store);
   const port: SessionLaunchPort = {
     validate: vi.fn(async () => {}),
+    assertSpace: vi.fn(async () => {}),
     start: vi.fn(async (_record, _authority, prepared) => {
       prepared('child', 'preparation');
     }),
@@ -107,6 +109,41 @@ it('preserves unexpected validation causes internally and keeps private payloads
   });
   expect(sessionLaunchFailureCause(f.record.proposalId)?.cause).toBe(cause);
   expect(f.port.start).not.toHaveBeenCalled();
+});
+// 23 Dec 2026: three approved reviewer cards read "Launch acknowledgement is
+// unavailable" while the volume was at the floor, and nothing named the disk.
+const GiB = 1024 ** 3;
+const noSpace = () => new DiskSpaceFloorError('workspace', 19 * GiB, 20 * GiB);
+it('refuses a launch below the disk floor before allocation and keeps it approvable', async () => {
+  const f = fixture();
+  vi.mocked(f.port.assertSpace).mockRejectedValueOnce(noSpace());
+  const approve = () =>
+    f.service.approve(f.record.proposalId, 'user', edits, f.record.revision, f.authority);
+  await expect(approve()).rejects.toMatchObject({
+    code: 'session_launch_preflight_refused',
+    effectStatus: 'not_started',
+    status: 507,
+    message: expect.stringMatching(
+      /^Not enough disk: 19 GB free, need 20 GB\. Nothing was started/,
+    ),
+  });
+  expect(f.port.start).not.toHaveBeenCalled();
+  expect(f.store.get(f.record.proposalId, 'user')).toMatchObject({
+    state: 'pending',
+    allocationId: null,
+  });
+  expect(f.port.assertSpace).toHaveBeenCalledWith(configuration);
+  // Expected, so it is left to the caller's single warning.
+  expect(sessionLaunchFailureCause(f.record.proposalId)).toBeUndefined();
+  expect((await approve()).state).toBe('running');
+});
+it('names the disk when space runs out during startup, without calling it not started', async () => {
+  const f = fixture();
+  vi.mocked(f.port.start).mockRejectedValue(new Error('wrapped', { cause: noSpace() }));
+  const record = await f.service.approve(f.record.proposalId, 'user', edits, 1, f.authority);
+  expect(record.state).toBe('uncertain');
+  expect(record.error).toMatch(/^Not enough disk: 19 GB free, need 20 GB\..*resume this request/);
+  expect(record.error).not.toMatch(/acknowledgement|Nothing was started/);
 });
 it('reconciles a lost acknowledgement from authoritative command receipts without replay', async () => {
   const f = fixture();

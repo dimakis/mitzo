@@ -258,7 +258,12 @@ async function adoptionFixture() {
       throw Error('Adoption never prepares new settings');
     },
   });
-  const ordinary = { validate: vi.fn(), start: vi.fn(), inspect: vi.fn() };
+  const ordinary = {
+    validate: vi.fn(),
+    assertSpace: vi.fn(),
+    start: vi.fn(),
+    inspect: vi.fn(),
+  };
   const service = new SessionLaunchService(store, ordinary, host);
   const authority = {
     operatorConnectionId: 'reviewing-operator',
