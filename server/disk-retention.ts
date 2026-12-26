@@ -1,6 +1,7 @@
 import { constants, type Dirent } from 'node:fs';
 import { lstat, open, readdir, rm } from 'node:fs/promises';
-import { basename, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
+import { foreignEntries } from '../scripts/lib/tagged-output.mjs';
 import { measureBucket } from './disk-guard.js';
 import {
   GitRetirementError,
@@ -207,8 +208,8 @@ const isCache = (name: string, parent: string) =>
   (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
 
 /** Newest modification outside caches, tagged build output and Git metadata,
- * in days: a build is not editing activity. Of build output that holds a file its
- * tool did not write, only that file counts. */
+ * in days: a build is not editing activity. Of build output that holds files its
+ * tool did not write, only those files count. */
 async function idleDays(
   directory: string,
   now: number,
@@ -218,27 +219,29 @@ async function idleDays(
   let newest = (await lstat(directory)).mtimeMs;
   let visited = 0;
   // Stops early once anything recent is seen: the workspace is kept either way.
-  const walk = async (path: string): Promise<'done' | 'recent' | 'truncated'> => {
-    for (const entry of await readdir(path, { withFileTypes: true })) {
+  const walk = async (
+    paths: Iterable<string> | AsyncIterable<string>,
+  ): Promise<'done' | 'recent' | 'truncated'> => {
+    for await (const path of paths) {
       if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
-      if (entry.name === '.git' || isCache(entry.name, path)) continue;
-      const child = join(path, entry.name);
-      const { regenerable, foreign } = entry.isDirectory()
-        ? await inspectTaggedDirectory(child)
-        : { regenerable: false, foreign: undefined };
-      if (regenerable) continue;
-      const info = await lstat(foreign ?? child).catch(() => undefined);
+      const name = basename(path);
+      if (name === '.git' || isCache(name, dirname(path))) continue;
+      const info = await lstat(path).catch(() => undefined);
       if (!info) continue;
-      newest = Math.max(newest, info.mtimeMs);
+      const tagged = info.isDirectory() ? await inspectTaggedDirectory(path) : undefined;
+      if (tagged?.regenerable) continue;
+      // A build changes the directory itself too, so only the other files count.
+      if (!tagged?.foreign) newest = Math.max(newest, info.mtimeMs);
       if (newest > recent) return 'recent';
-      if (entry.isDirectory() && !foreign) {
-        const result = await walk(child);
+      if (tagged) {
+        const result = await walk(tagged.foreign ? foreignEntries(path) : await children(path));
         if (result !== 'done') return result;
       }
     }
     return 'done';
   };
-  if (newest <= recent && (await walk(directory)) === 'truncated') return undefined;
+  const children = async (path: string) => (await readdir(path)).map((name) => join(path, name));
+  if (newest <= recent && (await walk(await children(directory))) === 'truncated') return undefined;
   return Math.max(0, (now - newest) / DAY_MS);
 }
 

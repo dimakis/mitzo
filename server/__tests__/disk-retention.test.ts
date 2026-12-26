@@ -661,19 +661,26 @@ describe('retention sweep', () => {
     const f = await fixture();
     const window = await addHandWritten(f, 'cargo-window');
     const idle = await addHandWritten(f, 'cargo-idle');
+    // Whichever file is found first, an edit to any of them counts.
     const edited = await addHandWritten(f, 'cargo-edited');
+    const nested = await addHandWritten(f, 'cargo-edited-nested');
+    const deep = join(nested.path, 'target', 'flows-lib', 'a', 'b', 'c', 'd');
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, 'lib.rs'), 'by hand\n');
     await age(window.path, 1);
     await age(idle.path, 5);
     await age(edited.path, 5);
+    await age(nested.path, 5);
     // A build moments ago is not editing activity; a change to the file is.
     for (const { path } of [window, idle])
       await utimes(join(path, 'target', 'debug', 'app'), new Date(), new Date());
     await utimes(edited.file, new Date(), new Date());
-    await utimes(join(edited.file, '..'), new Date(), new Date());
+    await utimes(join(deep, 'lib.rs'), new Date(), new Date());
     const { report, log } = await sweep(f, [
       stopped(window.path),
       stopped(idle.path),
       stopped(edited.path),
+      stopped(nested.path),
     ]);
     const kept = ({ path, file }: { path: string; file: string }) => [
       { path: join(path, 'target'), holds: file },
@@ -691,6 +698,7 @@ describe('retention sweep', () => {
         deletedPaths: [join(idle.path, 'node_modules')],
         keptBuildOutput: kept(idle),
       },
+      { action: 'keep', reason: 'recently-active' },
       { action: 'keep', reason: 'recently-active' },
     ]);
     for (const item of [window, idle]) {
