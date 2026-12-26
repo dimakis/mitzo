@@ -145,9 +145,11 @@ function ChatExecutionFields({
     return (
       <div className="chat-agent-profile">
         <span role="alert">{runtime.reason}</span>
-        <button type="button" onClick={runtime.refresh}>
-          Retry conversation settings
-        </button>
+        {!runtime.metadataMismatch && (
+          <button type="button" onClick={runtime.refresh}>
+            Retry conversation settings
+          </button>
+        )}
       </div>
     );
   if (presentation === 'settings') {

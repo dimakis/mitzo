@@ -50,6 +50,24 @@ it('reviews the same settings before allocation without inventing a session or w
     expect(result.request).not.toHaveProperty(field);
   expect(result.request?.selection.model).toBe('luna-fixture');
 });
+it('sends to a Local Mac Codex chat on an OpenAI API account while Telos preparation keeps its own account rule', () => {
+  const f = fixture(),
+    account = { ...f.inventory.accounts[0].account, provider: 'openai' as const },
+    selection = { ...f.selection, accountReference: account };
+  Object.assign(f.inventory.accounts[0], { account });
+  Object.assign(f.inventory.routes[0], { account });
+  const sent = prepareOrdinaryWorkspaceCommand(selection, f.inventory, content);
+  expect(sent.reason).toBeUndefined();
+  expect(sent.request).toMatchObject({ runOn: 'local', runtime: { account, harness: 'codex' } });
+  // POST /api/ordinary/workspaces/prepare refuses this account.
+  expect(
+    prepareOrdinaryWorkspaceSelection(selection, f.inventory, {
+      clientMsgId: content.clientMsgId,
+      mode: content.mode,
+      text: content.text,
+    }),
+  ).toMatchObject({ request: null, reason: expect.stringContaining('Local Mac Codex') });
+});
 it('rejects unsupported OpenShell intent and stale account confirmation without silently switching runtime or billing', () => {
   const f = fixture(),
     selection = { ...f.selection, execution: { location: 'openshell' as const, targetId: 'mac' } },
