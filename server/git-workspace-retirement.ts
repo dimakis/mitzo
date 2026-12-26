@@ -16,6 +16,11 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { measureBucket } from './disk-guard.js';
+import {
+  ALLOWED_GIT_CONFIG,
+  SAFE_GIT_OPTIONS,
+  isPublishedRemoteUrl,
+} from '../scripts/lib/git-safe-config.mjs';
 import { createLogger, type Logger } from './logger.js';
 import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
@@ -77,21 +82,6 @@ const MAX_PATCH_BYTES = 256 * 1024 * 1024;
 const MAX_NESTING = 3;
 const GIT_TIMEOUT_MS = 120_000;
 
-/** Repository-local config keys that cannot make our Git commands execute a
- * program. Anything else (filter.*, diff.*.textconv, include*, credential.*,
- * core.sshCommand, ...) refuses automatic retirement. */
-const ALLOWED_CONFIG = [
-  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|quotepath|checkstat|trustctime|longpaths|sharedrepository|commentchar|commentstring|abbrev|compression|loosecompression|bigfilethreshold|splitindex|untrackedcache|preloadindex|fsyncmethod|sparsecheckout|sparsecheckoutcone|worktree)$/,
-  // Overridden on every invocation by SAFE (hooks off, fsmonitor off).
-  /^core\.(hookspath|fsmonitor)$/,
-  /^extensions\.(worktreeconfig|objectformat|partialclone|preciousobjects|refstorage)$/,
-  /^remote\..+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|promisor|partialclonefilter|gh-resolved|mirror|skipdefaultupdate|skipfetchall)$/,
-  /^branch\..+\.[a-z0-9-]+$/,
-  /^(user\.(name|email)|init\.defaultbranch|commit\.gpgsign|tag\.gpgsign|rerere\.enabled)$/,
-  /^(pull|push|fetch|merge|rebase|status|log|index|feature|pack|advice|color|lfs|maintenance|gc|worktree|gui|column|help|blame|grep|clean|rerere)\.[a-z0-9-]+$/,
-  /^diff\.(algorithm|renames|colormoved|mnemonicprefix|noprefix|renamelimit|submodule)$/,
-];
-
 /** The subset of `paths` (relative to `repository`) that Git ignores. Tracked
  * paths are never reported, even when an ignore pattern matches them. */
 export async function gitIgnoredDirectories(
@@ -107,9 +97,7 @@ export async function gitIgnoredDirectories(
   return paths.filter((path) => ignored.has(path));
 }
 
-export function isPublishedRemoteUrl(url: string): boolean {
-  return /^(https?|ssh|git):\/\/[^/]/i.test(url) || /^[\w.-]+@[\w.-]+:[^/]/.test(url);
-}
+export { isPublishedRemoteUrl };
 
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -126,7 +114,6 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   if (!extra.GIT_INDEX_FILE) delete env.GIT_INDEX_FILE;
   return env;
 }
-const SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '--no-pager'];
 
 function git(
   cwd: string,
@@ -136,7 +123,7 @@ function git(
   return new Promise((done, fail) => {
     const child = execFile(
       'git',
-      ['-C', cwd, ...SAFE, ...args],
+      ['-C', cwd, ...SAFE_GIT_OPTIONS, ...args],
       {
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
@@ -181,7 +168,7 @@ async function gitToFile(
   const handle = await open(file, 'wx', 0o600);
   try {
     return await new Promise<number>((done, fail) => {
-      const child = spawn('git', ['-C', cwd, ...SAFE, ...args], {
+      const child = spawn('git', ['-C', cwd, ...SAFE_GIT_OPTIONS, ...args], {
         env: gitEnv(env),
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: GIT_TIMEOUT_MS,
@@ -524,7 +511,7 @@ export async function inspectGitWorkspace(
     ).stdout.split('\n'))
       if (key) configKeys.add(key.toLowerCase());
   const unsafe = [...configKeys].filter(
-    (key) => !ALLOWED_CONFIG.some((pattern) => pattern.test(key)),
+    (key) => !ALLOWED_GIT_CONFIG.some((pattern) => pattern.test(key)),
   );
   if (unsafe.length || [...configKeys].some((key) => key.startsWith('submodule.')))
     return refusal(
