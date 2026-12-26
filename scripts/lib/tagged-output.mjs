@@ -9,10 +9,9 @@
  * everything else counts as foreign, other tools' output included. So does
  * rustdoc's `doc/`: any page in it could be somebody's own.
  *
- * This finds files that were added. It cannot tell that a file the tool wrote was
- * edited or replaced afterwards: a dependency's source in the registry or the
- * environment, or a file in a build unit's own directory, is regenerable like
- * node_modules.
+ * It cannot tell that a file the tool wrote was edited or replaced afterwards, and
+ * it does not look into a dependency's source in the registry or the environment,
+ * nor into a build unit's own directory: those are regenerable like node_modules.
  */
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';

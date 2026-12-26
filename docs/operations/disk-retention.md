@@ -170,9 +170,9 @@ counts as somebody's. Inside such a directory a cache name proves nothing either
 `target/coverage` is kept by the sweep and archived by retirement.
 
 What this cannot see is a file the tool wrote and somebody edited or replaced
-afterwards: a dependency's source in the registry or a virtual environment, or a
-file inside a build unit (`build/<crate>-<hash>/out`). Those count as regenerable,
-like `node_modules`. Named caches elsewhere (`coverage`, `node_modules`) are
+afterwards. Nor does it look into a dependency's source in the registry, a virtual
+environment's `lib/` and `bin/`, or a build unit (`build/<crate>-<hash>/out`): files
+edited or added there count as regenerable, like `node_modules`. Named caches elsewhere (`coverage`, `node_modules`) are
 regenerable by name, notes in them included; all but `node_modules` are kept when
 they hold a Git checkout.
 

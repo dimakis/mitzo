@@ -668,6 +668,28 @@ describe('git workspace retirement', () => {
     expect(raced).toBe(true);
     expect(await readFile(join(path, 'README.md'), 'utf8')).toBe('edit after snapshot\n');
   });
+
+  it('retains the workspace when a file appears in its build output after the snapshot', async () => {
+    const f = await fixture();
+    const path = await f.clone('racing-output');
+    const target = join(path, 'build-output');
+    await mkdir(join(target, 'debug', '.fingerprint'), { recursive: true });
+    await writeFile(
+      join(target, 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    const late = join(target, 'late.md');
+    await expect(
+      retireGitWorkspace(path, {
+        archiveRoot: f.archives,
+        operationId: 'op-late',
+        assertCurrent: async (stage) => {
+          if (stage === 'before-remove') await writeFile(late, 'by hand\n');
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'workspace_changed_during_retirement' });
+    expect(await readFile(late, 'utf8')).toBe('by hand\n');
+  });
 });
 
 describe('keeping the workspace directory', () => {
