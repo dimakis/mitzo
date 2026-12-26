@@ -15,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   planWorkspaceRetention,
@@ -483,6 +483,8 @@ describe('retention sweep', () => {
       'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
     );
     await writeFile(join(path, 'target', 'debug', 'app'), 'x'.repeat(4096), { mode: 0o755 });
+    await mkdir(join(path, 'target', 'debug', 'deps'));
+    await writeFile(join(path, 'target', 'debug', 'deps', 'app-0123456789abcdef'), 'x');
   }
 
   it('drops tagged build output after the shorter build-output idle time, keeping other caches', async () => {
@@ -635,13 +637,18 @@ describe('retention sweep', () => {
     retirement: 'direct' as const,
     ...overrides,
   });
-  async function sweep(f: Awaited<ReturnType<typeof fixture>>, targets: RetentionTarget[]) {
+  async function sweep(
+    f: Awaited<ReturnType<typeof fixture>>,
+    targets: RetentionTarget[],
+    onCheck: (checks: number) => Promise<void> = async () => {},
+  ) {
+    let checks = 0;
     const log = { info: vi.fn(), warn: vi.fn() };
     const report = await runRetentionSweep({
       targets,
       policy,
       snapshotRoot: f.snapshots,
-      assertStillEligible: async () => {},
+      assertStillEligible: () => onCheck(++checks),
       log,
     });
     return { report, log };
@@ -740,6 +747,109 @@ describe('retention sweep', () => {
     expect(report.decisions[0].deletedPaths!.sort()).toEqual([registry, build, scratchBuild]);
     expect(await readFile(file, 'utf8')).toBe('by hand\n');
     expect(await exists(join(mixed, 'debug', 'stub.rs'))).toBe(true);
+  });
+
+  it('keeps files in build output that only have a plausible name', async () => {
+    const f = await fixture();
+    const files = ['debug/rescue', 'debug/custom.o', 'doc/notes.md'];
+    const paths = await Promise.all(
+      files.map(async (file, index) => {
+        const path = await f.workspace(`cargo-name-${index}`, 0);
+        await addBuildOutput(path);
+        await mkdir(dirname(join(path, 'target', file)), { recursive: true });
+        await writeFile(join(path, 'target', file), 'by hand\n', { mode: 0o755 });
+        await age(path, 5);
+        return path;
+      }),
+    );
+    const { report } = await sweep(
+      f,
+      paths.map((path) => stopped(path)),
+    );
+    for (const [index, path] of paths.entries()) {
+      const file = join(path, 'target', files[index]);
+      expect(report.decisions[index].keptBuildOutput).toEqual([
+        { path: join(path, 'target'), holds: file },
+      ]);
+      expect(await readFile(file, 'utf8')).toBe('by hand\n');
+    }
+  });
+
+  it('does not trust cache names inside build output that holds other files', async () => {
+    const f = await fixture();
+    const window = await addHandWritten(f, 'cargo-names-window');
+    const idle = await addHandWritten(f, 'cargo-names-idle');
+    const only = await f.workspace('cargo-names-only', 0);
+    await addBuildOutput(only);
+    const paths = [window.path, idle.path, only];
+    for (const path of paths) {
+      await mkdir(join(path, 'target', 'coverage', 'inner', '.git'), { recursive: true });
+      await writeFile(join(path, 'target', 'coverage', 'notes.md'), 'by hand\n');
+    }
+    await age(window.path, 1);
+    for (const path of [idle.path, only]) await age(path, 5);
+    const { report } = await sweep(
+      f,
+      paths.map((path) => stopped(path)),
+    );
+    for (const [index, path] of paths.entries()) {
+      expect(report.decisions[index].deletedPaths ?? []).not.toContain(
+        join(path, 'target', 'coverage'),
+      );
+      expect(report.decisions[index].keptBuildOutput).toContainEqual(
+        expect.objectContaining({ path: join(path, 'target') }),
+      );
+      expect(await readFile(join(path, 'target', 'coverage', 'notes.md'), 'utf8')).toBe(
+        'by hand\n',
+      );
+      expect(await exists(join(path, 'target', 'coverage', 'inner', '.git'))).toBe(true);
+    }
+  });
+
+  it('keeps a cache by name that holds a Git checkout', async () => {
+    const f = await fixture();
+    const path = await f.workspace('coverage-checkout', 0);
+    await writeFile(join(path, '.git', 'info', 'exclude'), 'coverage/\nnode_modules/\n');
+    await mkdir(join(path, 'coverage', 'inner', '.git'), { recursive: true });
+    await age(path, 5);
+    const { report } = await sweep(f, [stopped(path)]);
+    expect(report.decisions[0]).toMatchObject({
+      deletedPaths: [join(path, 'node_modules')],
+      keptBuildOutput: [
+        { path: join(path, 'coverage'), holds: join(path, 'coverage', 'inner', '.git') },
+      ],
+    });
+    expect(await exists(join(path, 'coverage', 'inner', '.git'))).toBe(true);
+  });
+
+  it('looks again right before deleting: a file written since the first look stays', async () => {
+    const f = await fixture();
+    const path = await f.workspace('cargo-late-file', 0);
+    await addBuildOutput(path);
+    await age(path, 5);
+    const late = join(path, 'target', 'late.md');
+    const { report } = await sweep(f, [stopped(path)], async (checks) => {
+      // The first check precedes the search; the second follows measuring.
+      if (checks === 2) await writeFile(late, 'by hand\n');
+    });
+    expect(report.decisions[0]).toMatchObject({
+      outcome: 'applied',
+      deletedPaths: [join(path, 'node_modules')],
+      keptBuildOutput: [{ path: join(path, 'target'), holds: late }],
+    });
+    expect(await readFile(late, 'utf8')).toBe('by hand\n');
+  });
+
+  it.each([2, 3])('deletes nothing once a chat uses the workspace (check %i)', async (at) => {
+    const f = await fixture();
+    const path = await f.workspace('cargo-late-owner', 0);
+    await addBuildOutput(path);
+    await age(path, 1);
+    const { report } = await sweep(f, [stopped(path)], async (checks) => {
+      if (checks === at) throw Object.assign(new Error('in use'), { code: 'owner_live' });
+    });
+    expect(report.decisions[0]).toMatchObject({ outcome: 'failed', error: { code: 'owner_live' } });
+    expect(await exists(join(path, 'target', 'debug', 'app'))).toBe(true);
   });
 
   it('keeps build output it cannot look through, and says so', async () => {

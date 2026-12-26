@@ -6,6 +6,7 @@ import { measureBucket } from './disk-guard.js';
 import {
   GitRetirementError,
   REGENERABLE_DIRECTORY_NAMES,
+  findCheckoutInCache,
   gitIgnoredDirectories,
   inspectGitWorkspace,
   inspectTaggedDirectory,
@@ -108,8 +109,9 @@ export interface RetentionDecision {
   snapshots?: string[];
   /** Checkouts in a chat's directory that were refused while others retired. */
   retained?: RetainedCheckout[];
-  /** Tagged build output left in place because it holds a file its tool did not
-   * write, with the first such file: Git ignores it, so it may be the only copy. */
+  /** Build output or caches left in place because they hold a file their tool did
+   * not write, or a Git checkout, with the first one found: Git ignores it, so it
+   * may be the only copy. */
   keptBuildOutput?: KeptBuildOutput[];
   /** Why retirement was refused (`retire-refused:<code>`), first line, capped. */
   refusalDetail?: string;
@@ -320,12 +322,24 @@ async function findRetirableCheckouts(directory: string): Promise<{
   };
 }
 
+/** Whether a cache directory may go, looking inside it: also asked again right
+ * before it is deleted. `holds` is what keeps it. */
+async function inspectCache(path: string): Promise<{ removable: boolean; holds?: string }> {
+  if (isCache(basename(path), dirname(path))) {
+    const holds = await findCheckoutInCache(path);
+    return holds ? { removable: false, holds } : { removable: true };
+  }
+  const { regenerable, foreign, checkout } = await inspectTaggedDirectory(path);
+  return { removable: regenerable, holds: foreign ?? checkout };
+}
+
 /** Cache directories that are safe to drop. `.mitzo-devtools` caches are
  * Mitzo's own setup output. Any other cache-named or tagged build-output
  * directory must be ignored by the Git repository that contains it: tracked
  * lookalikes and directories outside any repository are kept. With
  * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned.
- * Build output holding a file its tool did not write is in `kept` instead.
+ * One that holds a file its tool did not write, or a cache that holds a Git
+ * checkout, is in `kept` instead; below it only pure build output still goes.
  * A repository Git cannot read keeps its own candidates (`error`) without
  * protecting caches elsewhere in the workspace. */
 async function findCaches(
@@ -335,22 +349,28 @@ async function findCaches(
   const devtools: string[] = [];
   const kept: KeptBuildOutput[] = [];
   const candidates = new Map<string, string[]>();
-  const walk = async (path: string, depth: number, repository: string | undefined) => {
+  const walk = async (
+    path: string,
+    depth: number,
+    repository: string | undefined,
+    mixed = false,
+  ) => {
     if (depth > CACHE_SCAN_DEPTH) return;
     const entries = await readdir(path, { withFileTypes: true });
     const owner = (await isRepository(path, entries)) ? path : repository;
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
-      const { regenerable: tagged, foreign } = await inspectTaggedDirectory(child);
-      if (!tagged && !isCache(entry.name, path)) {
-        if (foreign) kept.push({ path: child, holds: foreign });
-        // Pure build output nested inside it still goes on its own.
-        await walk(child, depth + 1, owner);
-      }
+      const named = isCache(entry.name, path);
       // Named caches are never descended into, even when only build output goes.
-      else if (!tagged && buildOutputOnly) continue;
-      else if (!tagged && basename(path) === '.mitzo-devtools') devtools.push(child);
+      // Beside somebody's own files a name proves nothing, so there they are.
+      if (named && buildOutputOnly && !mixed) continue;
+      const { removable, holds } =
+        named && mixed ? { removable: false, holds: undefined } : await inspectCache(child);
+      if (!removable) {
+        if (holds) kept.push({ path: child, holds });
+        if (!named || mixed) await walk(child, depth + 1, owner, mixed || !!holds);
+      } else if (named && basename(path) === '.mitzo-devtools') devtools.push(child);
       else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
     }
   };
@@ -578,9 +598,19 @@ export async function runRetentionSweep(input: {
         const buildOutputOnly = plan.reason === BUILD_OUTPUT_REASON;
         const caches = await findCaches(target.directory, { buildOutputOnly });
         if (caches.kept.length) effect.keptBuildOutput = caches.kept;
+        const kept = [...caches.kept];
         for (const cache of caches.paths) {
-          await input.assertStillEligible(target);
           const bytes = await sizeOf(cache);
+          // Measuring and earlier deletions take time: ask again who uses the
+          // workspace and what the cache holds, right before it goes.
+          await input.assertStillEligible(target);
+          const current = await inspectCache(cache);
+          if (!current.removable) {
+            kept.push({ path: cache, holds: current.holds ?? cache });
+            effect.keptBuildOutput = kept;
+            continue;
+          }
+          await input.assertStillEligible(target); // looking inside takes time too
           await removeTree(cache);
           deletedPaths.push(cache);
           freed += bytes;

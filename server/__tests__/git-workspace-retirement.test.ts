@@ -453,6 +453,8 @@ describe('git workspace retirement', () => {
       'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
     );
     await writeFile(join(path, 'build-output', 'debug', 'app'), 'x'.repeat(4096), { mode: 0o755 });
+    await mkdir(join(path, 'build-output', 'debug', 'deps'));
+    await writeFile(join(path, 'build-output', 'debug', 'deps', 'app-0123456789abcdef'), '');
     expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(true);
     const inspection = await inspectGitWorkspace(path);
     expect(inspection.refusal).toBeUndefined();
@@ -465,6 +467,7 @@ describe('git workspace retirement', () => {
     expect((await inspectGitWorkspace(path)).ignoredFiles).toEqual([
       'build-output/CACHEDIR.TAG',
       'build-output/debug/app',
+      'build-output/debug/deps/app-0123456789abcdef',
     ]);
     expect(await isTaggedCacheDirectory(join(path, 'missing'))).toBe(false);
   });
@@ -485,7 +488,7 @@ describe('git workspace retirement', () => {
     expect(inspection.ignoredFiles).toContain('build-output/scratch/Cargo.toml');
 
     // Real build output is over the archive limit: the workspace stays, naming the file.
-    const large = join(target, 'debug', 'libapp.rlib');
+    const large = join(target, 'debug', 'libapp-0123456789abcdef.rlib');
     await writeFile(large, '');
     await truncate(large, 300 * 1024 * 1024);
     await expect(
@@ -509,6 +512,53 @@ describe('git workspace retirement', () => {
       'by hand\n',
     );
   });
+
+  it.each([
+    ['a file beside it', 'notes.md', 'coverage/result.md'],
+    ['only the file inside it', undefined, 'coverage/result.md'],
+    ['a dependency by name', 'notes.md', 'node_modules/mine/index.js'],
+  ])('snapshots a cache name inside build output with other files: %s', async (_, beside, file) => {
+    const f = await fixture();
+    const path = await f.clone('cargo-cache-name');
+    const target = join(path, 'build-output');
+    await mkdir(dirname(join(target, file)), { recursive: true });
+    await writeFile(
+      join(target, 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    await writeFile(join(target, file), 'by hand\n');
+    if (beside) await writeFile(join(target, beside), 'by hand\n');
+    const inspection = await inspectGitWorkspace(path);
+    expect(inspection.cleanAndPushed).toBe(false);
+    expect(inspection.ignoredFiles).toContain(`build-output/${file}`);
+  });
+
+  it.each(['build-output/coverage', 'build-output/tmp/coverage', 'coverage'])(
+    'inspects a Git checkout inside a directory named like a cache: %s',
+    async (cache) => {
+      const f = await fixture();
+      const outer = await f.clone('cache-outer');
+      await writeFile(join(outer, '.git', 'info', 'exclude'), 'coverage/\n');
+      await mkdir(join(outer, 'build-output'));
+      await writeFile(
+        join(outer, 'build-output', 'CACHEDIR.TAG'),
+        'Signature: 8a477f597d28d172789f06886806bc55\n',
+      );
+      const inner = join(outer, cache, 'inner');
+      await mkdir(dirname(inner), { recursive: true });
+      await writeFile(join(outer, cache, 'notes.md'), 'by hand\n');
+      execFileSync('git', ['clone', '-q', f.upstream, inner], { env });
+      git(inner, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+      await writeFile(join(inner, 'work.txt'), 'unpublished\n');
+      git(inner, 'add', 'work.txt');
+      git(inner, 'commit', '-qm', 'nested work');
+      const inspection = await inspectGitWorkspace(outer);
+      expect(inspection.nested).toEqual([
+        expect.objectContaining({ path: `${cache}/inner`, unpushedCommits: 1 }),
+      ]);
+      expect(inspection.ignoredFiles).toContain(`${cache}/notes.md`);
+    },
+  );
 
   it('never treats a tagged directory that is a Git checkout as build output', async () => {
     const f = await fixture();

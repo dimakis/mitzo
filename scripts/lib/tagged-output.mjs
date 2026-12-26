@@ -6,7 +6,13 @@
  * neither as uncommitted nor as unpushed work. A caller that removes the
  * directory has to look inside. Known are the names Cargo and rustc write into a
  * target directory, Cargo's registry cache and a Python virtual environment;
- * everything else counts as foreign, other tools' output included.
+ * everything else counts as foreign, other tools' output included. So does
+ * rustdoc's `doc/`: any page in it could be somebody's own.
+ *
+ * This finds files that were added. It cannot tell that a file the tool wrote was
+ * edited or replaced afterwards: a dependency's source in the registry or the
+ * environment, or a file in a build unit's own directory, is regenerable like
+ * node_modules.
  */
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -42,21 +48,40 @@ const unlessGone = (value) => (cause) => {
 const list = (directory) => readdir(directory, { withFileTypes: true }).catch(unlessGone([]));
 const has = (entries, name) => entries.some((entry) => entry.name === name);
 
-/** A final artifact or rustc intermediate, directly in a profile, deps or examples. */
-async function isArtifact(directory, entry) {
-  if (entry.isDirectory()) return entry.name.endsWith('.dSYM');
-  if (HASHED.test(entry.name) || ARTIFACT.test(entry.name)) return true;
-  if (entry.name.includes('.') || !entry.isFile()) return false;
-  const info = await lstat(join(directory, entry.name)).catch(unlessGone(null));
+/** Packages and crates built in this profile, from the hashed names Cargo and rustc
+ * give them: `.fingerprint/app-x-<hash>`, `deps/app_x-<hash>.d`. */
+async function builtCrates(profile) {
+  const crates = new Set();
+  for (const name of ['.fingerprint', 'deps', 'examples'])
+    for (const { name: file } of await list(join(profile, name)))
+      if (HASHED.test(file)) crates.add(crateOf(file.replace(HASHED, '.')));
+  return crates;
+}
+const crateOf = (file) => file.replace(/\..*$/, '').replace(/^lib/, '').replaceAll('-', '_');
+
+/** An output of rustc, directly in a profile, deps or examples. One without a
+ * hash (`app`, `libapp.dylib`) counts only when that crate was built here: any
+ * other executable or library is somebody's own. */
+async function isArtifact(directory, entry, crates) {
+  const { name } = entry;
+  if (HASHED.test(name))
+    return entry.isDirectory()
+      ? name.endsWith('.dSYM')
+      : ARTIFACT.test(name) || /-[0-9a-f]{16}$/.test(name);
+  if (!crates.has(crateOf(name))) return false;
+  if (ARTIFACT.test(name)) return !entry.isDirectory() || name.endsWith('.dSYM');
+  if (name.includes('.') || !entry.isFile()) return false;
+  const info = await lstat(join(directory, name)).catch(unlessGone(null));
   return !info || (info.mode & 0o111) !== 0; // a binary
 }
 
 async function* foreignInProfile(directory, entries) {
+  const crates = await builtCrates(directory);
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.isDirectory() && ['deps', 'examples'].includes(entry.name)) {
       for (const child of await list(path))
-        if (child.name !== '.DS_Store' && !(await isArtifact(path, child)))
+        if (child.name !== '.DS_Store' && !(await isArtifact(path, child, crates)))
           yield join(path, child.name);
     } else if (
       entry.isDirectory() &&
@@ -67,7 +92,8 @@ async function* foreignInProfile(directory, entries) {
       for (const child of await list(path))
         if (child.name !== '.DS_Store' && !(child.isDirectory() && unit.test(child.name)))
           yield join(path, child.name);
-    } else if (!PROFILE_FILES.test(entry.name) && !(await isArtifact(directory, entry))) yield path;
+    } else if (!PROFILE_FILES.test(entry.name) && !(await isArtifact(directory, entry, crates)))
+      yield path;
   }
 }
 
@@ -79,7 +105,6 @@ async function* foreignInTarget(directory, entries, depth) {
       continue;
     }
     const children = await list(path);
-    if (entry.name === 'doc' && has(children, 'static.files')) continue; // rustdoc
     if (has(children, '.fingerprint')) yield* foreignInProfile(path, children);
     else if (depth < ROOT_DEPTH) yield* foreignInTarget(path, children, depth + 1);
     else yield path;

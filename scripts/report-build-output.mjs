@@ -1,34 +1,30 @@
 #!/usr/bin/env node
 /**
- * Report, and on request remove, the build output (Cargo `target/` and other
- * directories tagged with CACHEDIR.TAG) held by Git checkouts inside Mitzo task
- * workspaces.
+ * Report the build output (Cargo `target/` and other directories tagged with
+ * CACHEDIR.TAG) held by Git checkouts inside Mitzo task workspaces, and which of
+ * it could go. It deletes nothing: the retention sweep does
+ * (server/disk-retention.ts), with the owner checks only the server can make.
  *
- *   node scripts/reclaim-build-output.mjs --events-db PATH            # dry run
- *   node scripts/reclaim-build-output.mjs --events-db PATH --apply    # remove
+ *   node scripts/report-build-output.mjs --events-db PATH
  *     [--container DIR]... [--idle-hours 12] [--json] [--usage]
  *
- * Host operator tool. Only a build-output directory is ever removed: a real
- * directory (not a link) whose CACHEDIR.TAG carries the specification's
- * signature, that Git ignores, that holds no tracked file, no Git checkout and
- * nothing its tool did not write (ignored notes and scratch crates are work too).
- * Source, .git, branches, uncommitted changes and unpushed commits stay.
- * The output is eligible only while its checkout is:
+ * Output counts as removable when it is a real directory (not a link) whose
+ * CACHEDIR.TAG carries the specification's signature, that Git ignores, that holds
+ * no tracked file, no Git checkout and nothing its tool did not write (ignored
+ * notes and scratch crates are work too), while its checkout is:
  *   - offline: no process works in its task workspace, every chat that uses it
  *     has ended or is suspended and was idle for --idle-hours (a retired chat
  *     need not have been idle), and neither files nor output changed since;
  *   - clean: `git status` lists nothing, untracked files included;
  *   - pushed: HEAD (in a standalone clone, every branch) is on a network remote;
  *   - readable by Git without running a program from its config, and not busy.
- * Anything that cannot be proven is kept. --apply needs the chat records, and
- * inspects each checkout again just before it removes anything, so repeating a
- * run is safe. A failed removal is reported, the run continues, and it exits 1.
+ * Anything that cannot be proven is reported as kept, with the reason.
  */
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { lstat, open, readdir, readFile, rm } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -79,6 +75,23 @@ async function mapLimit(items, limit, work) {
   return results;
 }
 
+/** The real spelling of a path, so an alias (a linked directory, /tmp on macOS)
+ * still matches the workspace it leads to. What no longer exists keeps its name. */
+const realPaths = new Map();
+function canonical(path) {
+  const absolute = resolve(path);
+  if (!realPaths.has(absolute))
+    realPaths.set(
+      absolute,
+      realpath(absolute).catch(async (cause) =>
+        missing(cause) && dirname(absolute) !== absolute
+          ? join(await canonical(dirname(absolute)), basename(absolute))
+          : absolute,
+      ),
+    );
+  return realPaths.get(absolute);
+}
+
 /** True when `path` is `parent` or below it. */
 const inside = (parent, path) => {
   const child = relative(parent, path);
@@ -122,7 +135,7 @@ export async function findCheckouts(container) {
         await visit(path, depth + 1);
     }
   }
-  await visit(resolve(container), 0);
+  await visit(await canonical(container), 0);
   return { checkouts: checkouts.sort(), unreadable };
 }
 
@@ -337,15 +350,19 @@ export async function readChats(eventsDb) {
 /** `cwd` is in the checkout, or in the task workspace around it. A directory at
  * or above the container (the repository root) does not make every task live. */
 const worksIn = (cwd, checkout, container) =>
-  inside(checkout, cwd) ||
-  (inside(cwd, checkout) && inside(container, cwd) && cwd !== resolve(container));
+  inside(checkout, cwd) || (inside(cwd, checkout) && inside(container, cwd) && cwd !== container);
 
 export async function inspectCheckout(checkout, context) {
-  const { container, chats, idleHours = 12, now = Date.now() } = context;
+  const { chats, idleHours = 12, now = Date.now() } = context;
+  const container = await canonical(context.container);
+  const root = await canonical(checkout);
+  const works = async (cwd) => worksIn(await canonical(cwd), root, container);
+  const some = async (items, test) => (await Promise.all(items.map(test))).some(Boolean);
   const idleSince = now - idleHours * HOUR;
   const output = await findBuildOutput(checkout);
   const { gitDir, ...facts } = await gitFacts(checkout);
-  const owners = chats?.filter((chat) => worksIn(resolve(chat.cwd), checkout, container)) ?? null;
+  const using = chats && (await Promise.all(chats.map((chat) => works(chat.cwd))));
+  const owners = chats?.filter((_, index) => using[index]) ?? null;
   for (const item of output) item.keep = facts.skip ?? (await outputRefusal(checkout, item));
   const changed = Math.max(
     await lastSourceChange(checkout, gitDir),
@@ -354,7 +371,7 @@ export async function inspectCheckout(checkout, context) {
   // Read last: measuring a large target can take a while.
   const processes = await context.processes();
   let live = null;
-  if (processes.some((cwd) => worksIn(resolve(cwd), checkout, container))) live = 'process';
+  if (await some(processes, works)) live = 'process';
   else if (owners?.some((chat) => chat.state && !OFFLINE_STATES.has(chat.state)))
     live = 'chat_running';
   else if (owners?.some((chat) => chat.retiredAt == null && chat.updatedAt >= idleSince))
@@ -379,32 +396,6 @@ export async function inspectCheckout(checkout, context) {
     output,
     reason,
   };
-}
-
-/** Inspect again and remove what is still eligible. One failure stops nothing else. */
-export async function reclaimCheckout(
-  checkout,
-  context,
-  remove = (path) => rm(path, { recursive: true }),
-) {
-  const facts = await inspectCheckout(checkout, context);
-  const removed = [];
-  const failed = [];
-  if (!facts.reason)
-    for (const item of facts.output) {
-      if (item.keep) continue;
-      try {
-        await remove(item.path);
-        removed.push(item.path);
-      } catch (cause) {
-        failed.push({
-          path: item.path,
-          code: cause.code ?? 'remove_failed',
-          message: firstLine(cause.message),
-        });
-      }
-    }
-  return { ...facts, removed, failed };
 }
 
 /** `du` totals for the main consumers; read-only. */
@@ -455,15 +446,14 @@ async function usage(containers, checkouts) {
 }
 
 function parseArgs(argv) {
-  const options = { apply: false, json: false, usage: false, idleHours: 12, containers: [] };
+  const options = { json: false, usage: false, idleHours: 12, containers: [] };
   const value = (index) => {
     if (argv[index] === undefined) throw new Error(`${argv[index - 1]} needs a value`);
     return argv[index];
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === '--apply') options.apply = true;
-    else if (arg === '--json') options.json = true;
+    if (arg === '--json') options.json = true;
     else if (arg === '--usage') options.usage = true;
     else if (arg === '--idle-hours') options.idleHours = Number(value(++index));
     else if (arg === '--container') options.containers.push(resolve(value(++index)));
@@ -472,8 +462,6 @@ function parseArgs(argv) {
   }
   if (!Number.isFinite(options.idleHours) || options.idleHours < 1)
     throw new Error('--idle-hours must be at least 1');
-  if (options.apply && !options.eventsDb)
-    throw new Error('--apply needs --events-db to tell which chats are offline');
   if (!options.containers.length)
     options.containers = defaultConsumerContainers(
       process.env,
@@ -486,17 +474,10 @@ function parseArgs(argv) {
 const gib = (bytes) => Number((bytes / 1024 ** 3).toFixed(2));
 const total = (items, key) => items.reduce((sum, item) => sum + item[key], 0);
 
-function describe(row, item, apply) {
-  const failure = row.failed?.find((entry) => entry.path === item.path);
+function describe(row, item) {
   // Files somebody wrote are named even while the checkout is kept anyway.
   const keep = [...new Set([row.reason, item.keep])].filter(Boolean).join('+');
-  const action = failure
-    ? `FAILED ${failure.code}`
-    : keep
-      ? `keep ${keep}`
-      : apply
-        ? 'removed'
-        : 'would remove';
+  const action = keep ? `keep ${keep}` : 'removable';
   return [
     `${gib(item.bytes).toFixed(2).padStart(6)} GiB`,
     action.padEnd(30),
@@ -520,15 +501,13 @@ async function main() {
       if (!containerOf.has(checkout)) containerOf.set(checkout, container);
   }
   const checkouts = [...containerOf.keys()];
-  // The dry run reads processes once; --apply reads them again for each checkout.
   let listed;
-  const processes = options.apply ? processDirectories : () => (listed ??= processDirectories());
-  const inspect = options.apply ? reclaimCheckout : inspectCheckout;
-  const inspected = await mapLimit(checkouts, options.apply ? 1 : 4, async (checkout) => {
+  const processes = () => (listed ??= processDirectories());
+  const inspected = await mapLimit(checkouts, 4, async (checkout) => {
     try {
-      return await inspect(checkout, {
+      return await inspectCheckout(checkout, {
         container: containerOf.get(checkout),
-        chats: options.apply ? await readChats(options.eventsDb) : chats,
+        chats,
         processes,
         idleHours: options.idleHours,
       });
@@ -540,16 +519,14 @@ async function main() {
   });
   const rows = inspected.filter((row) => row.output.length || row.failed?.length);
   const items = rows.flatMap((row) => row.output.map((item) => ({ ...item, row })));
-  const eligible = items.filter(({ row, keep, path }) =>
-    options.apply ? row.removed?.includes(path) : !row.reason && !keep,
-  );
+  const removable = items.filter(({ row, keep }) => !row.reason && !keep);
   const failed = rows.flatMap((row) => row.failed ?? []);
   const summary = {
     checkouts: checkouts.length,
     withBuildOutput: rows.filter((row) => row.output.length).length,
     buildOutputGiB: gib(total(items, 'bytes')),
     registryUnitsGiB: gib(total(items, 'registryBytes')),
-    [options.apply ? 'removedGiB' : 'removableGiB']: gib(total(eligible, 'bytes')),
+    removableGiB: gib(total(removable, 'bytes')),
     failed: failed.length,
     unreadableDirectories: unreadable.length,
     idleHours: options.idleHours,
@@ -559,7 +536,7 @@ async function main() {
     console.log(JSON.stringify({ summary, checkouts: rows, unreadable }, null, 2));
   } else {
     for (const { row, ...item } of items.sort((a, b) => b.bytes - a.bytes))
-      console.log(describe(row, item, options.apply));
+      console.log(describe(row, item));
     console.log(JSON.stringify(summary));
     // Measured last: it can take minutes on a full disk.
     if (options.usage)

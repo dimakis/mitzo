@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import {
-  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -19,13 +18,11 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { findForeignEntry } from '../lib/tagged-output.mjs';
-import {
-  findCheckouts,
-  inspectCheckout,
-  readChats,
-  reclaimCheckout,
-} from '../reclaim-build-output.mjs';
+import { findCheckouts, inspectCheckout, readChats } from '../report-build-output.mjs';
 
+/** What the report calls removable. */
+const removable = (result) =>
+  result.reason ? [] : result.output.filter((item) => !item.keep).map((item) => item.path);
 const HOUR = 60 * 60 * 1000;
 const old = new Date(Date.now() - 48 * HOUR);
 const env = {
@@ -49,7 +46,7 @@ afterEach(async () => {
 });
 
 async function container() {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'reclaim-output-')));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'report-output-')));
   roots.push(root);
   await mkdir(join(root, 'tasks'));
   return join(root, 'tasks');
@@ -111,33 +108,18 @@ const chat = (cwd, extra = {}) => ({
   retiredAt: null,
   ...extra,
 });
-/** Everything except build output, with contents, and the Git refs. */
-async function snapshot(path) {
-  const files = {};
-  for (const name of await readdir(path))
-    if (!['target', '.git'].includes(name) && (await lstat(join(path, name))).isFile())
-      files[name] = await readFile(join(path, name), 'utf8');
-  return { files, refs: git(path, 'for-each-ref'), status: git(path, 'status', '--porcelain') };
-}
-
-it('removes only the build output of an offline, clean and pushed checkout, once', async () => {
+it('reports the build output of an offline, clean and pushed checkout, deleting nothing', async () => {
   const tasks = await container();
   const path = await checkout(tasks, 'a');
-  const before = await snapshot(path);
   assert.deepEqual((await findCheckouts(tasks)).checkouts, [path]);
 
   const facts = await inspectCheckout(path, context(tasks, { chats: [chat(join(tasks, 'a'))] }));
   assert.equal(facts.reason, null);
   assert.deepEqual(facts.owners, [{ id: 'chat-1', state: 'ENDED', retired: false }]);
-  assert.ok(existsSync(join(path, 'target')), 'inspection removes nothing');
+  assert.deepEqual(removable(facts), [join(path, 'target')]);
+  assert.ok(existsSync(join(path, 'target')), 'a report removes nothing');
   const [output] = facts.output;
   assert.ok(output.registryBytes > 0 && output.registryBytes < output.bytes);
-
-  assert.deepEqual((await reclaimCheckout(path, context(tasks))).removed, [join(path, 'target')]);
-  assert.equal(existsSync(join(path, 'target')), false);
-  assert.deepEqual(await snapshot(path), before);
-  const again = await reclaimCheckout(path, context(tasks));
-  assert.deepEqual([again.removed, again.failed], [[], []]);
 });
 
 const keeps = {
@@ -166,9 +148,9 @@ for (const [name, change] of Object.entries(keeps))
     const tasks = await container();
     const path = await checkout(tasks, 'a');
     await change(path);
-    const result = await reclaimCheckout(path, context(tasks));
+    const result = await inspectCheckout(path, context(tasks));
     assert.equal(result.reason, name.startsWith('unpushed') ? 'unpushed' : name);
-    assert.deepEqual(result.removed, []);
+    assert.deepEqual(removable(result), []);
     assert.ok(existsSync(join(path, 'target', 'CACHEDIR.TAG')));
     assert.equal(existsSync(join(path, 'executed')), false);
   });
@@ -176,7 +158,7 @@ for (const [name, change] of Object.entries(keeps))
 it('does not count a local mirror as pushed', async () => {
   const tasks = await container();
   const path = await checkout(tasks, 'a', { remote: '/srv/mirror.git' });
-  assert.equal((await reclaimCheckout(path, context(tasks))).reason, 'no_published_remote');
+  assert.equal((await inspectCheckout(path, context(tasks))).reason, 'no_published_remote');
   assert.ok(existsSync(join(path, 'target')));
 });
 
@@ -184,7 +166,7 @@ it('keeps the output while a process or chat uses the task workspace', async () 
   const tasks = await container();
   const path = await checkout(tasks, 'a');
   const task = join(tasks, 'a');
-  const reason = async (extra) => (await reclaimCheckout(path, context(tasks, extra))).reason;
+  const reason = async (extra) => (await inspectCheckout(path, context(tasks, extra))).reason;
   const now = Date.now();
   assert.equal(await reason({ processes: async () => [task] }), 'live:process');
   assert.equal(await reason({ processes: async () => [join(path, 'src')] }), 'live:process');
@@ -199,7 +181,7 @@ it('keeps the output while a process or chat uses the task workspace', async () 
   );
   assert.equal(await reason({ chats: null }), 'chats_unknown');
   await assert.rejects(
-    reclaimCheckout(
+    inspectCheckout(
       path,
       context(tasks, { processes: () => Promise.reject(new Error('no lsof')) }),
     ),
@@ -211,7 +193,6 @@ it('keeps the output while a process or chat uses the task workspace', async () 
   // A retired chat that has stopped does not need to have been idle.
   const retired = chat(task, { updatedAt: now, retiredAt: now });
   assert.equal(await reason({ chats: [...others, retired] }), null);
-  assert.equal(existsSync(join(path, 'target')), false);
 });
 
 it('keeps directories that are not provably regenerable build output', async () => {
@@ -234,9 +215,9 @@ it('keeps directories that are not provably regenerable build output', async () 
   git(path, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
   await age(path);
 
-  const result = await reclaimCheckout(path, context(tasks));
+  const result = await inspectCheckout(path, context(tasks));
   assert.equal(result.reason, null);
-  assert.deepEqual(result.removed, []);
+  assert.deepEqual(removable(result), []);
   assert.deepEqual(
     Object.fromEntries(result.output.map((item) => [item.path.slice(path.length + 1), item.keep])),
     {
@@ -257,32 +238,39 @@ const handWritten = {
   'a file without an extension': 'debug/run',
   'a directory among the build units': 'debug/build/mine/build.rs',
   'a file kept in tmp': 'tmp/data.json',
+  // Reviewer 11c5fc34 on #1691: a plausible name is no proof of who wrote it.
+  'an executable no crate here built': ['debug/rescue', 0o755],
+  'an object file no crate here built': 'debug/custom.o',
+  'a library no crate here built': 'debug/deps/libmine.a',
+  'a note with a hash in its name': 'debug/deps/notes-0123456789abcdef.md',
+  'a note beside the documentation': 'doc/notes.md',
+  'a page among the documentation': 'doc/app/mine.html',
 };
-for (const [name, file] of Object.entries(handWritten))
+for (const [name, entry] of Object.entries(handWritten)) {
+  const [file, mode] = [entry].flat();
   it(`keeps ignored build output that holds other files: ${name}`, async () => {
     const tasks = await container();
     const path = await checkout(tasks, 'a');
     const written = join(path, 'target', file);
     await mkdir(join(written, '..'), { recursive: true });
-    await writeFile(written, 'by hand\n');
+    await writeFile(written, 'by hand\n', { mode });
     await age(path);
-    const result = await reclaimCheckout(path, context(tasks));
+    const result = await inspectCheckout(path, context(tasks));
     // Git reports a clean, pushed checkout: only the look inside protects it.
     assert.deepEqual([result.reason, result.dirtyFiles], [null, 0]);
-    assert.deepEqual(result.removed, []);
+    assert.deepEqual(removable(result), []);
     assert.equal(result.output[0].keep, 'holds_other_files');
     assert.ok(written.startsWith(result.output[0].foreign));
     assert.equal(await readFile(written, 'utf8'), 'by hand\n');
   });
+}
 
 it('recognises the names Cargo and rustc write', async () => {
   const target = join(await container(), 'target');
-  // Taken from a real build, test, release --target and doc run of Cargo 1.96.1.
+  // Taken from a real build, test and release --target run of Cargo 1.96.1.
   const files = [
     '.rustc_info.json',
     '.rustdoc_fingerprint.json',
-    'doc/static.files/main.js',
-    'doc/app_x/index.html',
     ...['debug', 'aarch64-apple-darwin/release'].flatMap((profile) =>
       [
         '.cargo-lock',
@@ -324,6 +312,36 @@ it('recognises a Cargo registry and a Python environment, but not a file beside 
   }
 });
 
+it('recognises a live chat and process through an alias of the path', async () => {
+  const tasks = await container();
+  const path = await checkout(tasks, 'a');
+  const alias = join(tasks, '..', 'alias');
+  await symlink(tasks, alias);
+  const active = [chat(join(tasks, 'a'), { state: 'ACTIVE' })];
+  const aliased = [chat(join(alias, 'a'), { state: 'ACTIVE' })];
+  const [viaAlias] = (await findCheckouts(alias)).checkouts;
+  assert.equal(viaAlias, path);
+  for (const [at, using, chats] of [
+    [path, alias, active], // the reviewer's case: only --container is an alias
+    [join(alias, 'a', '.repository-tasks', 'core'), alias, active],
+    [path, tasks, aliased],
+  ]) {
+    const result = await inspectCheckout(at, context(using, { chats }));
+    assert.equal(result.reason, 'live:chat_running');
+    assert.deepEqual(removable(result), []);
+  }
+  const processes = async () => [join(alias, 'a')];
+  assert.equal((await inspectCheckout(path, context(alias, { processes }))).reason, 'live:process');
+  // A directory that is gone still names the workspace it was in.
+  const gone = [
+    chat(join(alias, 'a', '.repository-tasks', 'core', 'removed'), { state: 'ACTIVE' }),
+  ];
+  assert.equal(
+    (await inspectCheckout(path, context(tasks, { chats: gone }))).reason,
+    'live:chat_running',
+  );
+});
+
 it('checks only HEAD of a linked worktree and never touches its siblings', async () => {
   const tasks = await container();
   const main = await checkout(tasks, 'a');
@@ -334,30 +352,14 @@ it('checks only HEAD of a linked worktree and never touches its siblings', async
   git(main, 'commit', '-q', '--allow-empty', '-m', 'local');
   await buildOutput(join(linked, 'target'));
   await age(join(tasks, '..'));
-  assert.deepEqual((await reclaimCheckout(linked, context(tasks))).removed, [
+  assert.deepEqual(removable(await inspectCheckout(linked, context(tasks))), [
     join(linked, 'target'),
   ]);
-  assert.equal((await reclaimCheckout(main, context(tasks))).reason, 'unpushed');
+  assert.equal((await inspectCheckout(main, context(tasks))).reason, 'unpushed');
   assert.ok(existsSync(join(main, 'target')));
 });
 
-it('reports a failed removal and still removes the rest', async () => {
-  const tasks = await container();
-  const path = await checkout(tasks, 'a');
-  await buildOutput(join(path, 'crate', 'target'));
-  await age(path);
-  const result = await reclaimCheckout(path, context(tasks), async (target) => {
-    if (target === join(path, 'target'))
-      throw Object.assign(new Error('denied\nmore'), { code: 'EACCES' });
-    await rm(target, { recursive: true });
-  });
-  assert.deepEqual(result.removed, [join(path, 'crate', 'target')]);
-  assert.deepEqual(result.failed, [
-    { path: join(path, 'target'), code: 'EACCES', message: 'denied' },
-  ]);
-});
-
-it('reads chats with and without the retirement column, and refuses --apply without them', async () => {
+it('reads chats with and without the retirement column, and has no --apply', async () => {
   const tasks = await container();
   const file = join(tasks, 'events.db');
   const db = new DatabaseSync(file);
@@ -370,10 +372,10 @@ it('reads chats with and without the retirement column, and refuses --apply with
   assert.deepEqual(await read(), [{ ...row, retiredAt: 7 }]);
   db.close();
 
-  const script = join(import.meta.dirname, '..', 'reclaim-build-output.mjs');
+  const script = join(import.meta.dirname, '..', 'report-build-output.mjs');
   const refused = spawnSync(process.execPath, [script, '--apply', '--container', tasks], {
     encoding: 'utf8',
   });
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /--apply needs --events-db/);
+  assert.match(refused.stderr, /--apply/);
 });

@@ -13,7 +13,7 @@ it('passes the dependency-free offline store contract', async () => {
       join(import.meta.dirname, 'prepare-development-store.node-test.mjs'),
       join(import.meta.dirname, 'host-dependency-store.node-test.mjs'),
       join(import.meta.dirname, 'reclaim-nested-clones.node-test.mjs'),
-      join(import.meta.dirname, 'reclaim-build-output.node-test.mjs'),
+      join(import.meta.dirname, 'report-build-output.node-test.mjs'),
     ],
     { env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=1024' } },
   ).catch((cause: Error & { stdout?: string }) => {
