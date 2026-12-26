@@ -1,0 +1,201 @@
+{
+  "runtime": "0.178.0",
+  "source": "https://github.com/openai/codex/releases/tag/rust-v0.178.0",
+  "verifiedOn": "2026-12-23",
+  "platform": "aarch64-apple-darwin",
+  "firstStableReleaseWithModel": {
+    "model": "gpt-6.3-astra",
+    "method": "codex-rs/models-manager/models.json read at each stable tag rust-v0.171.0 through rust-v0.180.0",
+    "absentThrough": "0.177.0",
+    "firstPresent": "0.178.0",
+    "upstreamMinimalClientVersion": "0.177.0"
+  },
+  "executableSha256": "0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532",
+  "executableBytes": 294045600,
+  "releaseArchiveSha256": "a28d9ea62b56fd3a14769f045f433020f654ebc72255cb998d82b59ae0bcbbf7",
+  "releaseArchiveDigestMatchesGitHub": true,
+  "nativeInspection": {
+    "limitBytes": 402653184,
+    "withinLimit": true,
+    "note": "Smaller than the 0.171.0 artifact (298,198,944 bytes); the 384 MiB ceiling is unchanged."
+  },
+  "npmMatchesOfficialRelease": true,
+  "npmPackage": "@openai/codex@0.178.0-darwin-arm64 vendor/aarch64-apple-darwin/bin/codex",
+  "account": "empty isolated CODEX_HOME; no login",
+  "providerTurnsStarted": 0,
+  "catalogNote": "Requested model entry retained from offline model/list; other catalog entries omitted. Bundled support does not establish account entitlement.",
+  "catalogModelsObserved": [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-terra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-daybreak-blue-latest",
+    "gpt-daybreak-red-latest",
+    "gpt-5.5",
+    "codex-auto-review"
+  ],
+  "catalog": {
+    "data": [
+      {
+        "id": "gpt-6.3-astra",
+        "model": "gpt-6.3-astra",
+        "upgrade": null,
+        "upgradeInfo": null,
+        "availabilityNux": null,
+        "displayName": "GPT-6.3-Astra",
+        "description": "Our most capable and intuitive model.",
+        "modelSpecialty": null,
+        "hidden": false,
+        "supportedReasoningEfforts": [
+          {
+            "reasoningEffort": "low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          {
+            "reasoningEffort": "medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          {
+            "reasoningEffort": "high",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          {
+            "reasoningEffort": "xhigh",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          {
+            "reasoningEffort": "max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          {
+            "reasoningEffort": "ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          },
+          {
+            "reasoningEffort": "persistent",
+            "description": "Keep working on long-running tasks"
+          }
+        ],
+        "defaultReasoningEffort": "low",
+        "inputModalities": ["text", "image", "audio"],
+        "supportsPersonality": false,
+        "multiAgentVersion": "v2",
+        "additionalSpeedTiers": ["fast"],
+        "serviceTiers": [
+          {
+            "id": "priority",
+            "name": "Fast",
+            "description": "2x speed, increased usage"
+          }
+        ],
+        "defaultServiceTier": null,
+        "availableAccessPrograms": null,
+        "isDefault": true
+      }
+    ],
+    "nextCursor": null
+  },
+  "newReasoningEffort": {
+    "effort": "persistent",
+    "models": ["gpt-6.3-astra"],
+    "handling": "Subscription catalogs pass it through from model/list; the reviewed API-key enrollment bound for gpt-6.3-astra stays at ultra."
+  },
+  "permissionTypes": "All reduced generatedTypes in the native permission fixture are byte-identical between 0.171.0 and 0.178.0 except ApprovalsReviewer, whose type is unchanged and whose documentation now says eligible OpenAI sessions default to auto_review.",
+  "approvalsReviewerDefault": {
+    "change": "upstream default for eligible OpenAI sessions moved from user to auto_review",
+    "mitzoNativeThreads": "explicit approvalsReviewer: 'user' (codexNativeExecutionParams)",
+    "nonNativeThreads": "approvalPolicy: 'never'; no approval reaches a reviewer"
+  },
+  "protocolReview": {
+    "method": "codex app-server generate-ts --experimental and generate-json-schema --experimental from 0.171.0 and 0.178.0, empty homes, diffed",
+    "changedTypesUsedByMitzo": {
+      "thread/turns/list": "data is ThreadListTurn (Turn plus nullable metadata); items are ThreadListItem, which equals ThreadItem unless the new deferImages option is set. Mitzo never sets deferImages and parses non-strictly.",
+      "thread/items/list": "data is ThreadListEntry (same fields as ThreadItemEntry with ThreadListItem). Same deferImages condition.",
+      "thread/start|resume|fork": "adds optional useSearchMcp and daybreakProgramPropagationEnrolled; omitted by Mitzo, so existing routing applies.",
+      "Turn": "adds clientTurnId (nullable)."
+    },
+    "removed": ["WebSearchProvider (unused by Mitzo)"]
+  },
+  "webSearchContract": {
+    "schemaSource": "official pinned executable; app-server generate-json-schema --experimental",
+    "reducer": "scripts/reduce-codex-contract.mjs",
+    "changedFromPrevious": "codexCliVersion only",
+    "lifecycleProbe": "pass: start=disabled resume=live:accepted fork=disabled:accepted",
+    "providerTurnsStarted": 0,
+    "account": "empty isolated home; no login",
+    "deployedImageQualified": false
+  },
+  "subagentSchema": {
+    "codexCliVersion": "0.178.0",
+    "evidence": "generated_protocol_only",
+    "modelCalls": 0,
+    "threadIdentityFields": ["id", "parentThreadId", "sessionId", "forkedFromId"],
+    "subagentActivityFields": ["id", "kind", "agentThreadId", "agentPath"],
+    "subagentActivityKinds": ["started", "interacted", "interrupted", "completed"],
+    "collaborationItemType": "collabAgentToolCall",
+    "collaborationIdentityFields": [
+      "id",
+      "senderThreadId",
+      "receiverThreadIds",
+      "tool",
+      "status",
+      "agentsStates"
+    ],
+    "collaborationTools": [
+      "spawnAgent",
+      "sendInput",
+      "resumeAgent",
+      "wait",
+      "closeAgent",
+      "sendMessage",
+      "followupTask",
+      "interruptAgent",
+      "listAgents"
+    ],
+    "controls": {
+      "thread/read": ["threadId"],
+      "thread/resume": ["threadId"],
+      "turn/start": ["threadId", "input"],
+      "turn/steer": ["threadId", "expectedTurnId", "input"],
+      "turn/interrupt": ["threadId", "turnId"]
+    },
+    "dynamicToolIdentityFields": ["threadId", "turnId", "callId", "tool", "arguments"],
+    "executionQualified": false,
+    "remainingChecks": [
+      "child_event_subscription_and_replay",
+      "dynamic_tool_inheritance_and_approval_routing",
+      "account_workspace_and_permission_inheritance",
+      "active_and_idle_child_messaging",
+      "targeted_and_descendant_cancellation",
+      "reconnect_and_uncertain_effect_recovery",
+      "child_usage_accounting"
+    ],
+    "executableSha256": "0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532",
+    "schemaSha256": {
+      "ClientRequest.json": "616419320d5ed676d186039ee95c4f8f9accd6ebb1965a1ab3f62ebfc2260af7",
+      "ServerNotification.json": "3755b18dfd03dba971e7d3d16c0c3a09eb40117bc37e2c8f4268125f08ff579b",
+      "ServerRequest.json": "8cf863718afe9559acf41efc16c62b641231d411a20b99d6785ab03c82850db2"
+    }
+  },
+  "metadataResume": {
+    "passed": true,
+    "fullHistoryBytes": 6295105,
+    "metadataBytes": 2605,
+    "providerTurnsStarted": 0
+  },
+  "helperDirectory": "arg0/src/lib.rs at rust-v0.178.0 still places helpers in CODEX_HOME/tmp/arg0-<os>; the kernel qualifier location is unchanged.",
+  "kernelQualification": {
+    "status": "blocked_locally",
+    "stage": "kernel-permissions command/exec",
+    "exitCode": 71,
+    "cause": "sandbox-exec: sandbox_apply: Operation not permitted",
+    "nextAction": "Required macOS ordinary-journey CI runs scripts/qualify-codex-native-permissions.mjs using the checksum-verified official artifact. No successful local kernel receipt exists."
+  }
+}

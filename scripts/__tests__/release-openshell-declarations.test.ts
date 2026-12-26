@@ -252,44 +252,52 @@ it('accepts the wrapped revision literal used by previous accepted releases', ()
       .revision,
   ).toBe('previous-reviewed-release');
 });
-it('renews the OpenShell declaration across the reviewed 0.160.0 to 0.171.0 Codex CLI upgrade', () => {
-  // Deploy 3 regression: the accepted prior release pinned 0.160.0 and the
-  // candidate pins 0.171.0. Update this case with the reviewed upgrade table.
-  expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
-  const f = fixture(false, false, '0.160.0');
-  const config = shell.openShellRuntimeConfig(f.env)!;
-  const target = ordinaryOpenShellCodexTarget({ ...f.declaration, config });
-  const result = prepareRuntimeDeclarations(f.candidate, f.source, runtime);
-  expect(result).toEqual({ changed: true, targets: [target] });
-  const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
-  expect(
-    JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
-  ).toEqual({
-    ...f.declaration,
-    runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(config, f.cliSha256),
-  });
-  // start.sh's check and the server's target loader both accept the renewed
-  // declaration, with the original target id, namespace and API route.
-  expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([target]);
-  expect(openshell.loadOrdinaryOpenShellCodexTarget(renewed)?.target).toEqual(target);
-  expect({
-    ...renewed,
-    MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE: f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE,
-  }).toEqual({ ...f.env, SECRET: 'synthetic-only' });
-  // The prior release's selected declaration is never rewritten.
-  expect(
-    JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
-  ).toEqual(f.declaration);
-  const unchanged = readPrivateEnvironment(join(f.candidate, '.env'));
-  expect(prepareRuntimeDeclarations(f.candidate, unchanged, runtime).changed).toBe(false);
-});
+it.each(['0.171.0', '0.160.0'])(
+  'renews the OpenShell declaration across the reviewed %s to 0.178.0 Codex CLI upgrade',
+  (accepted) => {
+    // Deploy 3 regression: the accepted prior release pinned an earlier CLI and
+    // the candidate pins 0.178.0. Update this case with the reviewed upgrade table.
+    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.178.0');
+    const f = fixture(false, false, accepted);
+    const config = shell.openShellRuntimeConfig(f.env)!;
+    const target = ordinaryOpenShellCodexTarget({ ...f.declaration, config });
+    const result = prepareRuntimeDeclarations(f.candidate, f.source, runtime);
+    expect(result).toEqual({ changed: true, targets: [target] });
+    const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
+    expect(
+      JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+    ).toEqual({
+      ...f.declaration,
+      runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(
+        config,
+        f.cliSha256,
+      ),
+    });
+    // start.sh's check and the server's target loader both accept the renewed
+    // declaration, with the original target id, namespace and API route.
+    expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([target]);
+    expect(openshell.loadOrdinaryOpenShellCodexTarget(renewed)?.target).toEqual(target);
+    expect({
+      ...renewed,
+      MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE: f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE,
+    }).toEqual({ ...f.env, SECRET: 'synthetic-only' });
+    // The prior release's selected declaration is never rewritten.
+    expect(
+      JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+    ).toEqual(f.declaration);
+    const unchanged = readPrivateEnvironment(join(f.candidate, '.env'));
+    expect(prepareRuntimeDeclarations(f.candidate, unchanged, runtime).changed).toBe(false);
+  },
+);
 it('admits only the exact reviewed (accepted, current) Codex pin pair', () => {
-  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.160.0', '0.171.0')).toBe(true);
-  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.171.0', '0.160.0')).toBe(false);
-  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.160.0', '0.172.0')).toBe(false);
-  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.159.0', '0.171.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.171.0', '0.178.0')).toBe(true);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.160.0', '0.178.0')).toBe(true);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.178.0', '0.171.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.171.0', '0.179.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.172.0', '0.178.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.159.0', '0.178.0')).toBe(false);
 });
-it.each(['0.159.0', '0.170.0', '0.172.0'])(
+it.each(['0.159.0', '0.170.0', '0.172.0', '0.177.0'])(
   'refuses an unreviewed Codex CLI change from %s without rewriting the environment',
   (accepted) => {
     const f = fixture(false, false, accepted);

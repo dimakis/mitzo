@@ -253,8 +253,8 @@ describe('Codex app-server transport', () => {
     client.close();
   });
   it('admits OpenShell sandboxes on the pin or a reviewed earlier Codex version', async () => {
-    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
-    expect(openShellAcceptedCodexVersions()).toEqual(['0.171.0', '0.160.0']);
+    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.178.0');
+    expect(openShellAcceptedCodexVersions()).toEqual(['0.178.0', '0.171.0', '0.160.0']);
     for (const version of openShellAcceptedCodexVersions()) {
       const { child, sent, reply } = processStub();
       const client = new CodexAppServerClient(child, {

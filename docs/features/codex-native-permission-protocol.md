@@ -1,12 +1,15 @@
 # Pinned native permission protocol
 
-The current protocol fixture is generated from the official `rust-v0.171.0`
+The current protocol fixture is generated from the official `rust-v0.178.0`
 macOS ARM64 executable (SHA-256
-`fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42`).
+`0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532`).
 Its reduced permission declarations are byte-identical to the previously
-qualified 0.160.0 declarations. The kernel/source findings below describe that
+qualified 0.171.0 (and 0.160.0) declarations, except that the generated
+`ApprovalsReviewer` documentation now says eligible OpenAI sessions default to
+`auto_review`. The type is unchanged, and Mitzo's native threads still send
+`approvalsReviewer: 'user'` explicitly. The kernel/source findings below describe that
 earlier qualification; current kernel qualification runs as a required macOS CI
-step. See [the runtime upgrade evidence](codex-runtime-0.171.0.md) for the current
+step. See [the runtime upgrade evidence](codex-runtime-0.178.0.md) for the current
 checks and limitations.
 The checked-in reduced fixture retains generated experimental TypeScript declarations
 and synthetic wire examples. Generation used an empty temporary `CODEX_HOME`:
@@ -17,7 +20,7 @@ codex app-server generate-ts --experimental --out <schema>
 ```
 
 The executable and source are public release artifacts from
-[upstream rust-v0.171.0](https://github.com/openai/codex/tree/rust-v0.171.0).
+[upstream rust-v0.178.0](https://github.com/openai/codex/tree/rust-v0.178.0).
 No login, real credentials, model calls or provider requests were used.
 
 `codex-native-permission-protocol.ts` validates wire data; it does not authorize
