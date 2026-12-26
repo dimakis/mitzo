@@ -98,8 +98,8 @@ after this upgrade the `opus`, `sonnet` and default choices run 5.6, including
 in existing chats that selected an alias. Exact model IDs keep their model.
 Labels use the SDK's reported `resolvedModel` when it is in the alias's own
 family, so the default choice reads "Claude Opus 5.6 · Default (recommended)".
-Login,
-model discovery and chat use that bundled executable; updating a globally
+Model
+discovery, sign-in verification and chat use that bundled executable; updating a globally
 installed `claude` does not update Mitzo. Upgrade through the reviewed Mitzo
 dependency and release workflow. Retained conversations still enforce their
 original runtime and account custody; an upgrade does not authorize rebinding
@@ -239,6 +239,17 @@ until their own initialized SDK child confirms the selected subscription identit
 The SDK's filesystem history readers run in a separate process for personal
 accounts, so concurrent work/personal sessions never mutate the controller's
 global `CLAUDE_CONFIG_DIR`. Transcript parsing remains SDK-owned.
+
+### Sign-in CLI pin
+
+Only the sign-in command runs a separate CLI: Claude Code **2.1.322**, installed
+as `claude-login-cli-darwin-<arch>` (an npm alias of the 0.3.322 platform
+package). From 2.1.354 the native link is an opaque
+`https://claude.ai/oauth/authorize?<token>` without `redirect_uri`, `state` or
+PKCE parameters, so Mitzo could neither validate it nor bind the pasted
+`code#state` to it. The pin keeps both checks unchanged. After sign-in, the
+current SDK binary must still verify the account before it is connected. Remove
+the pin once the opaque link has its own reviewed validation.
 
 ## Verification status
 

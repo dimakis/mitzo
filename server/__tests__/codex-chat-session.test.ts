@@ -473,7 +473,7 @@ function ownedLocalOptions(
     binding,
     profile,
     privateHome: '/private/fixture-home',
-    executableSha256: '0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532',
+    executableSha256: 'fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42',
     assertCurrent: vi.fn(async () => {}),
     assertCurrentSync: vi.fn(),
     close: vi.fn(),

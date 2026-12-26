@@ -86,6 +86,13 @@ export function claudeSdkExecutable(): string {
     `@anthropic-ai/claude-agent-sdk-darwin-${process.arch}/claude`,
   );
 }
+/** Sign-in only: the last reviewed CLI whose link exposes `state` and PKCE, which
+ * Mitzo validates and binds to the pasted code. Claude Code 2.1.354 prints an
+ * opaque link instead. Chats, discovery and verification use the SDK binary. */
+export function claudeLoginExecutable(): string {
+  if (process.platform !== 'darwin') throw unavailable();
+  return createRequire(import.meta.url).resolve(`claude-login-cli-darwin-${process.arch}/claude`);
+}
 /** This release's installed SDK binary. Only Darwin hosts install one; elsewhere
  * reopen keeps the retained identity, which must still match exactly. */
 export const claudeSdkInstallation = {

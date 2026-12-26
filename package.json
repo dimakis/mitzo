@@ -148,5 +148,9 @@
     "npm": ">=11.18.0",
     "node": ">=24"
   },
-  "packageManager": "npm@11.18.0"
+  "packageManager": "npm@11.18.0",
+  "optionalDependencies": {
+    "claude-login-cli-darwin-arm64": "npm:@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.322",
+    "claude-login-cli-darwin-x64": "npm:@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.322"
+  }
 }

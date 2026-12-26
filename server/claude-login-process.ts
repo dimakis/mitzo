@@ -4,7 +4,11 @@ import { promisify } from 'node:util';
 import { terminalOutputText } from './terminal-output-text.js';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { claudeSdkExecutable, ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
+import {
+  claudeLoginExecutable,
+  claudeSdkExecutable,
+  ClaudeSubscriptionCustody,
+} from './claude-subscription-custody.js';
 import type { ClaudeIdentity } from './claude-account-store.js';
 import { claudeLoginSdkBoundary } from './credential-sdk-boundary.js';
 import { discoverClaudeModels } from './claude-model-discovery.js';
@@ -112,7 +116,7 @@ export async function createClaudeLoginProcess(
   options: { executable?: string } = {},
 ): Promise<ClaudeNativeLogin> {
   signal.throwIfAborted();
-  const executable = realpathSync(options.executable || claudeSdkExecutable());
+  const executable = realpathSync(options.executable || claudeLoginExecutable());
   const originalConfig = custody(config, true),
     originalExecutable = custody(executable, false);
   const assertCurrent = () => {
