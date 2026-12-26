@@ -113,7 +113,9 @@ describe('isUpdateAvailable', () => {
 describe('clientBuildStatus', () => {
   const release = '7b1b01f2a1c3d4e5f60718293a4b5c6d7e8f9012';
   it('calls an ancestor of the release behind when app sources changed since', async () => {
-    const run = vi.fn(async (args: string[]) => (args[0] === 'diff' ? 'frontend/src/App.tsx' : ''));
+    const run = vi.fn(async (args: string[]) =>
+      args[0] === 'diff' ? 'M\tfrontend/src/App.tsx' : '',
+    );
     expect(await clientBuildStatus('6c34e38e', release, run)).toBe('behind');
     expect(run).toHaveBeenCalledWith(['merge-base', '--is-ancestor', '6c34e38e', release]);
   });
@@ -146,7 +148,7 @@ describe('clientBuildStatus', () => {
       .mockRejectedValueOnce(exit(null as unknown as number, 'SIGTERM'))
       .mockRejectedValueOnce(exit('ENOENT'))
       .mockResolvedValueOnce('')
-      .mockResolvedValueOnce('frontend/src/App.tsx');
+      .mockResolvedValueOnce('M\tfrontend/src/App.tsx');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('behind');
@@ -167,19 +169,47 @@ describe('clientBuildStatus', () => {
     let failing: string | null = 'diff';
     const run = vi.fn(async (args: string[]) => {
       if (args[0] === failing) throw exit(128);
-      if (args[0] === 'diff') return 'package-lock.json';
-      return args[0] === 'show' ? 'not a lockfile' : '';
+      if (args[0] === 'diff') return 'M\tpackage-lock.json';
+      return args[0] === 'show' ? '{"packages":{"frontend":{}}}' : '';
     });
-    for (const next of ['diff', 'show', null]) {
+    for (const next of ['diff', 'show']) {
       failing = next;
       expect(await clientBuildStatus('dddddddd', release, run)).toBe('unknown');
     }
+    failing = null;
+    expect(await clientBuildStatus('dddddddd', release, run)).toBe('current');
     expect(logged.warn.map(([, fields]) => fields)).toMatchObject([
       { stage: 'app_changes', exitCode: 128 },
       { stage: 'app_changes', exitCode: 128 },
-      { stage: 'app_changes', errorName: 'SyntaxError' },
     ]);
   });
+  it.each([
+    ['eeeeeee1', 'M', 'not a lockfile', 'Lockfile is not readable JSON'],
+    ['eeeeeee2', 'M', '{"packages":{}}', 'Lockfile has no frontend workspace'],
+    ['eeeeeee3', 'A', '', 'Lockfile is missing at one commit'],
+  ])(
+    'reports once and stays unknown for a lockfile it can never compare (%s)',
+    async (client, change, lockfile, reason) => {
+      logged.warn = [];
+      const run = vi.fn(async (args: string[]) => {
+        if (args[0] === 'diff') return `${change}\tpackage-lock.json`;
+        return args[0] === 'show' ? lockfile : '';
+      });
+      expect(await clientBuildStatus(client, release, run)).toBe('unknown');
+      const calls = run.mock.calls.length;
+      expect(await clientBuildStatus(client, release, run)).toBe('unknown');
+      expect(run).toHaveBeenCalledTimes(calls);
+      expect(logged.warn.map(([, fields]) => fields)).toEqual([
+        {
+          code: 'client_build_status_lockfile_unusable',
+          stage: 'app_changes',
+          reason,
+          clientBuild: client,
+          serverBuild: release,
+        },
+      ]);
+    },
+  );
   it('asks Git once per build and release', async () => {
     const run = vi.fn(async () => '');
     expect(await clientBuildStatus('5a5a5a5a', release, run)).toBe('current');

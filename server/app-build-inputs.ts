@@ -74,14 +74,30 @@ interface LockEntry {
 const NATIVE_DEV_DEPENDENCIES = ['@capacitor/ios'];
 
 /**
+ * Two commits whose lockfiles can't be compared. Reading the same commits again
+ * won't change that. Messages are fixed text, safe to log.
+ */
+export class LockfileError extends Error {
+  override name = 'LockfileError';
+}
+
+function lockPackages(lockfile: string): Record<string, LockEntry> | undefined {
+  try {
+    return (JSON.parse(lockfile) as { packages?: Record<string, LockEntry> }).packages;
+  } catch (cause) {
+    throw new LockfileError('Lockfile is not readable JSON', { cause });
+  }
+}
+
+/**
  * The packages a lockfile installs for the app, as one comparable value: the
  * frontend's runtime dependencies and everything they pull in. Where npm hoists
  * them, and what only the server or development tools use, doesn't change it.
  */
 export function appDependencies(lockfile: string): string {
-  const { packages } = JSON.parse(lockfile) as { packages?: Record<string, LockEntry> };
+  const packages = lockPackages(lockfile);
   const frontend = packages?.frontend;
-  if (!packages || !frontend) throw new Error('Lockfile has no frontend workspace');
+  if (!packages || !frontend) throw new LockfileError('Lockfile has no frontend workspace');
   // Node's lookup: the nearest node_modules above the dependent.
   const locate = (from: string, name: string): string | undefined => {
     for (let base = from; ; base = base.slice(0, Math.max(0, base.lastIndexOf('/')))) {
@@ -104,7 +120,7 @@ export function appDependencies(lockfile: string): string {
     if (visited.has(path)) continue;
     visited.add(path);
     const entry = packages[path];
-    if (!entry) throw new Error('Lockfile links a missing workspace');
+    if (!entry) throw new LockfileError('Lockfile links a missing workspace');
     // A workspace's own changes show in its sources.
     if (!workspace)
       installed.add(

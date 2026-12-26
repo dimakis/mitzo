@@ -1,5 +1,10 @@
 import { execFile, execFileSync } from 'child_process';
-import { APP_LOCKFILE, APP_SOURCE_PATHSPECS, appDependencies } from './app-build-inputs.js';
+import {
+  APP_LOCKFILE,
+  APP_SOURCE_PATHSPECS,
+  appDependencies,
+  LockfileError,
+} from './app-build-inputs.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('git-version');
@@ -85,7 +90,7 @@ type RunGit = (args: string[]) => Promise<string>;
 async function appChanged(client: string, server: string, run: RunGit): Promise<boolean> {
   const output = await run([
     'diff',
-    '--name-only',
+    '--name-status',
     '--no-renames',
     client,
     server,
@@ -93,9 +98,14 @@ async function appChanged(client: string, server: string, run: RunGit): Promise<
     `:(top)${APP_LOCKFILE}`,
     ...APP_SOURCE_PATHSPECS,
   ]);
-  const changed = output.split('\n').filter(Boolean);
-  if (changed.some((path) => path !== APP_LOCKFILE)) return true;
+  // One "status<tab>path" line per changed file.
+  const changed = output
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split('\t'));
+  if (changed.some(([, path]) => path !== APP_LOCKFILE)) return true;
   if (!changed.length) return false;
+  if (changed[0][0] !== 'M') throw new LockfileError('Lockfile is missing at one commit');
   // Only the lockfile: a server-only dependency change is not an app change.
   const [before, after] = await Promise.all(
     [client, server].map((commit) => run(['show', `${commit}:${APP_LOCKFILE}`])),
@@ -115,9 +125,10 @@ export function clientBuildStatus(
   if (cached) return cached;
   // merge-base exit 0: an ancestor of the release. Exit 1 (not an ancestor) or
   // 128 (commit not in this checkout) are answers: the build can't be called
-  // older, and the answer stays true for this release. Any other failure, there
-  // or while comparing, is not an answer: report it and retry on the next read
-  // instead of hiding the notice for the server's lifetime.
+  // older, and the answer stays true for this release. So does a lockfile that
+  // can't be compared: report it once. Any other failure, there or while
+  // comparing, is not an answer: report it and retry on the next read instead
+  // of hiding the notice for the server's lifetime.
   let stage = 'merge_base_is_ancestor';
   const compare = async (): Promise<ClientBuildStatus> => {
     await run(['merge-base', '--is-ancestor', client, server]);
@@ -127,6 +138,16 @@ export function clientBuildStatus(
   const status = compare().catch((error: unknown): ClientBuildStatus => {
     const code = (error as { code?: unknown } | null)?.code;
     if (stage === 'merge_base_is_ancestor' && (code === 1 || code === 128)) return 'unknown';
+    if (error instanceof LockfileError) {
+      log.warn('Client build status cannot be compared for this release', {
+        code: 'client_build_status_lockfile_unusable',
+        stage,
+        reason: error.message,
+        clientBuild: client,
+        serverBuild: server,
+      });
+      return 'unknown';
+    }
     statusCache.delete(key);
     log.warn('Client build status check failed; it will be retried', {
       code: 'client_build_status_git_failed',
