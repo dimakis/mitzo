@@ -260,14 +260,17 @@ it.each([
   expect(result.current.reason).toContain('start a new chat');
   expect(result.current.reason).not.toMatch(/retry/i);
 });
+// A readable identity the client refuses is final; an unreadable field may load
+// correctly on the next read, so it keeps Retry.
 it.each([
-  { ordinaryWorkspaceId: undefined },
-  { ordinaryWorkspaceId: 'not-an-id' },
-  { repositoryWorkspaceId: workspaceId },
-  { runtimeBinding: null },
-])(
-  'blocks malformed or ambiguous prepared metadata without a legacy fallback: %j',
-  async (delta) => {
+  [{ ordinaryWorkspaceId: undefined }, 'final'],
+  [{ ordinaryWorkspaceId: 'not-an-id' }, 'retry'],
+  [{ repositoryWorkspaceId: workspaceId }, 'final'],
+  [{ runtimeBinding: null }, 'final'],
+  [{ runtimeBinding: { version: 'unknown' } }, 'retry'],
+] as const)(
+  'blocks malformed or ambiguous prepared metadata without a legacy fallback: %j (%s)',
+  async (delta, outcome) => {
     const f = fixture();
     Object.assign(f.metadata, delta);
     const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'prepared-chat', true));
@@ -275,9 +278,9 @@ it.each([
     expect(result.current.commandAvailable).toBe(false);
     expect(result.current.preparedFirst).toBe(false);
     expect(result.current.ordinaryWorkspaceId).toBeUndefined();
-    // Only a readable identity the client refuses is final; a bad field is not.
+    expect(result.current.metadataMismatch).toBe(outcome === 'final');
     expect(result.current.reason).toContain(
-      result.current.metadataMismatch ? 'start a new chat' : 'Retry to continue',
+      outcome === 'final' ? 'start a new chat' : 'Retry to continue',
     );
   },
 );
