@@ -68,7 +68,10 @@ Each line has the size, what would happen and why, live or offline, clean or
 dirty, pushed or unpushed, the owning chats and the path. `--usage` adds totals
 for the main disk consumers. `--apply` instead removes tagged, Git-ignored
 output, only of checkouts that are offline, clean and pushed to a network remote,
-and inspects each one again first. Whatever it cannot prove is kept, and a failed
+and inspects each one again first. Git ignores `target/`, so files somebody wrote
+there never show as uncommitted: a `target/` that holds anything Cargo did not
+write (a scratch crate, a note, another tool's output) is kept as
+`holds_other_files`, naming the first one. Whatever it cannot prove is kept, and a failed
 removal is listed and makes it exit 1.
 
 Tools that allocate a workspace still return the floor refusal to the model as a

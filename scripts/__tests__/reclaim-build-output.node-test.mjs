@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
+import { findForeignEntry } from '../lib/cargo-output.mjs';
 import {
   findCheckouts,
   inspectCheckout,
@@ -67,6 +68,7 @@ async function age(directory) {
 const TAG = 'Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n';
 async function buildOutput(path, tag = TAG) {
   await mkdir(join(path, 'debug', 'deps'), { recursive: true });
+  await mkdir(join(path, 'debug', '.fingerprint'));
   await writeFile(join(path, 'CACHEDIR.TAG'), tag);
   await writeFile(
     join(path, 'debug', 'deps', 'libserde_core-0123456789abcdef.rlib'),
@@ -244,6 +246,66 @@ it('keeps directories that are not provably regenerable build output', async () 
     },
   );
   assert.ok(existsSync(join(outside, 'CACHEDIR.TAG')));
+});
+
+const handWritten = {
+  'a scratch crate beside the profiles': 'flows-lib/Cargo.toml',
+  'only a source directory': 'scratch/src/lib.rs',
+  'a note at the top': 'notes.md',
+  'a stub in a profile': 'debug/stub_crypto.rs',
+  'a stub in deps': 'debug/deps/stub.rs',
+  'a file without an extension': 'debug/run',
+  'a directory among the build units': 'debug/build/mine/build.rs',
+  'a file kept in tmp': 'tmp/data.json',
+};
+for (const [name, file] of Object.entries(handWritten))
+  it(`keeps ignored build output that holds other files: ${name}`, async () => {
+    const tasks = await container();
+    const path = await checkout(tasks, 'a');
+    const written = join(path, 'target', file);
+    await mkdir(join(written, '..'), { recursive: true });
+    await writeFile(written, 'by hand\n');
+    await age(path);
+    const result = await reclaimCheckout(path, context(tasks));
+    // Git reports a clean, pushed checkout: only the look inside protects it.
+    assert.deepEqual([result.reason, result.dirtyFiles], [null, 0]);
+    assert.deepEqual(result.removed, []);
+    assert.equal(result.output[0].keep, 'holds_other_files');
+    assert.ok(written.startsWith(result.output[0].foreign));
+    assert.equal(await readFile(written, 'utf8'), 'by hand\n');
+  });
+
+it('recognises the names Cargo and rustc write', async () => {
+  const target = join(await container(), 'target');
+  // Taken from a real build, test, release --target and doc run of Cargo 1.96.1.
+  const files = [
+    '.rustc_info.json',
+    '.rustdoc_fingerprint.json',
+    'doc/static.files/main.js',
+    'doc/app_x/index.html',
+    ...['debug', 'aarch64-apple-darwin/release'].flatMap((profile) =>
+      [
+        '.cargo-lock',
+        'app-x.d',
+        'libapp_x.rlib',
+        'libapp_x.dylib',
+        'deps/libapp_x.dylib',
+        'deps/app_x-0123456789abcdef.app_x.7a1b-cgu.0.rcgu.o',
+        'examples/ex-0123456789abcdef.d',
+        '.fingerprint/app-x-0123456789abcdef/invoked.timestamp',
+        'build/app-x-0123456789abcdef/out/gen.rs',
+        'incremental/app_x-1a9zk3f0q2x/s-h1/dep-graph.bin',
+      ].map((file) => `${profile}/${file}`),
+    ),
+  ];
+  await buildOutput(target);
+  for (const file of files) {
+    await mkdir(join(target, file, '..'), { recursive: true });
+    await writeFile(join(target, file), '');
+  }
+  await writeFile(join(target, 'debug', 'app-x'), '', { mode: 0o755 });
+  await mkdir(join(target, 'tmp'));
+  assert.equal(await findForeignEntry(target), null);
 });
 
 it('checks only HEAD of a linked worktree and never touches its siblings', async () => {

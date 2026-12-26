@@ -10,7 +10,8 @@
  *
  * Host operator tool. Only a build-output directory is ever removed: a real
  * directory (not a link) whose CACHEDIR.TAG carries the specification's
- * signature, that Git ignores, that holds no tracked file and no Git checkout.
+ * signature, that Git ignores, that holds no tracked file, no Git checkout and
+ * nothing Cargo did not write (ignored notes and scratch crates are work too).
  * Source, .git, branches, uncommitted changes and unpushed commits stay.
  * The output is eligible only while its checkout is:
  *   - offline: no process works in its task workspace, every chat that uses it
@@ -33,6 +34,7 @@ import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import process from 'node:process';
 import { promisify } from 'node:util';
+import { findForeignEntry } from './lib/cargo-output.mjs';
 import { defaultConsumerContainers } from './lib/dependency-store.mjs';
 import {
   ALLOWED_GIT_CONFIG,
@@ -272,10 +274,11 @@ async function outputRefusal(checkout, output) {
   try {
     if (await git(checkout, 'ls-files', '--', output.path)) return 'holds_tracked_files';
     await git(checkout, 'check-ignore', '-q', '--', output.path);
-    return null;
   } catch (cause) {
     return cause.code === 1 ? 'not_ignored' : 'git_unreadable';
   }
+  output.foreign = await findForeignEntry(output.path);
+  return output.foreign ? 'holds_other_files' : null;
 }
 
 /** Newest change to Git state or a top-level source entry. */
@@ -485,7 +488,8 @@ const total = (items, key) => items.reduce((sum, item) => sum + item[key], 0);
 
 function describe(row, item, apply) {
   const failure = row.failed?.find((entry) => entry.path === item.path);
-  const keep = row.reason ?? item.keep;
+  // Files somebody wrote are named even while the checkout is kept anyway.
+  const keep = [...new Set([row.reason, item.keep])].filter(Boolean).join('+');
   const action = failure
     ? `FAILED ${failure.code}`
     : keep
@@ -500,7 +504,7 @@ function describe(row, item, apply) {
     row.dirtyFiles === 0 ? 'clean' : `dirty ${row.dirtyFiles ?? '?'}`,
     row.unpushedCommits === 0 ? 'pushed' : `unpushed ${row.unpushedCommits ?? '?'}`,
     `chat ${row.owners ? row.owners.map((chat) => `${chat.id.slice(0, 8)}${chat.retired ? ' (retired)' : ''}`).join(',') || 'none' : 'unknown'}`,
-    item.path,
+    item.foreign ? `${item.path} (holds ${relative(item.path, item.foreign)})` : item.path,
   ].join('  ');
 }
 
