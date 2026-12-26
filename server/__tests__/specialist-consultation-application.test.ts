@@ -1064,3 +1064,215 @@ it('does not redirect a retained policy when its lead moves to another shared co
     expect(replay.error).toMatchObject({ message: expect.stringContaining('Agents sharing') });
   else expect(replay.policy).toEqual(original);
 });
+
+it('covers an authorization with a standing grant, skips redundant cards and refuses with named reasons', async () => {
+  const { service, authority, input, approve } = await authorizationFixture();
+  const grants = service.receipts.grants;
+  const grantId = crypto.randomUUID();
+  const saved = grants.save({
+    requestId: grantId,
+    grantId,
+    expectedRevision: 0,
+    grant: {
+      label: 'Fixture open-model workers',
+      expiresAt: Date.now() + 3_600_000,
+      routes: [
+        {
+          role: input.routes[0].role,
+          accountId: input.routes[0].accountId,
+          model: input.routes[0].model,
+          permissionMode: 'auto',
+        },
+      ],
+      repositories: [{ connectionId: input.connectionId, repository: input.repository }],
+      perChat: { durationMinutes: 60, maxConsultations: 8, maxContextBytes: 48_000 },
+      dailyConsultations: 5,
+      eligible: { profileIds: [], sessionIds: [authority.leadSessionId] },
+    },
+  });
+  expect(saved).toMatchObject({ grantId, revision: 1 });
+  const catalog = await service.catalog(authority);
+  expect(catalog.standingGrants.map((grant) => grant.grantId)).toContain(grantId);
+  // A covered authorization skips the per-chat approval card entirely.
+  const policy = await service.authorize(authority, input, approve);
+  expect(approve).not.toHaveBeenCalled();
+  expect(policy.standingGrant).toEqual({ grantId, revision: saved.revision });
+  // A grant-covered route that omits its mode runs in Auto, never a crippled
+  // read-only consultant.
+  expect(policy.routes[0].permissionMode).toBe('auto');
+  // A request beyond the grant's per-chat caps keeps the approval card, and a
+  // non-planner role that omits its mode keeps the Ask default.
+  const uncovered = await service.authorize(
+    authority,
+    { ...input, requestId: crypto.randomUUID(), durationMinutes: 90 },
+    approve,
+  );
+  expect(approve).toHaveBeenCalledOnce();
+  expect(uncovered.standingGrant).toBeUndefined();
+  expect(uncovered.routes[0].permissionMode).toBe('ask');
+  // A grant route with a narrower ceiling covers a lead that omits the mode
+  // and runs it at that ceiling, so the operator's ceiling is the default.
+  const agentGrantId = crypto.randomUUID();
+  grants.save({
+    requestId: agentGrantId,
+    grantId: agentGrantId,
+    expectedRevision: 0,
+    grant: {
+      label: 'Agent ceiling',
+      expiresAt: Date.now() + 3_600_000,
+      routes: [
+        {
+          role: input.routes[0].role,
+          accountId: input.routes[0].accountId,
+          model: input.routes[0].model,
+          permissionMode: 'agent',
+        },
+      ],
+      repositories: [{ connectionId: input.connectionId, repository: input.repository }],
+      perChat: { durationMinutes: 60, maxConsultations: 8, maxContextBytes: 48_000 },
+      dailyConsultations: 5,
+      eligible: { profileIds: [], sessionIds: [authority.leadSessionId] },
+    },
+  });
+  const ceiling = await service.authorize(
+    authority,
+    { ...input, requestId: crypto.randomUUID() },
+    approve,
+  );
+  expect(approve).toHaveBeenCalledOnce();
+  expect(ceiling.standingGrant).toEqual({ grantId: agentGrantId, revision: 1 });
+  expect(ceiling.routes[0].permissionMode).toBe('agent');
+  // A grant-covered route also skips the redundant Ask admission card.
+  const current = service.receipts.modelPolicies.read(authority.leadSessionId);
+  service.receipts.modelPolicies.save(authority.leadSessionId, {
+    requestId: crypto.randomUUID(),
+    expectedRevision: current.revision,
+    policy: {
+      models: [
+        {
+          accountId: input.routes[0].accountId,
+          model: input.routes[0].model,
+          admission: 'ask',
+          allowance: null,
+        },
+      ],
+    },
+  });
+  const internals = service as unknown as {
+    approveModel(
+      a: typeof authority,
+      p: typeof policy,
+      candidates: (typeof policy.routes)[number][],
+      approve: (display: Record<string, unknown>) => Promise<unknown>,
+    ): Promise<{ route: (typeof policy.routes)[number]; revision: string }>;
+  };
+  const admission = vi.fn(async () => true);
+  const approved = await internals.approveModel(authority, policy, [policy.routes[0]], admission);
+  expect(approved.route).toEqual(policy.routes[0]);
+  expect(admission).not.toHaveBeenCalled();
+  service.receipts.modelPolicies.save(authority.leadSessionId, {
+    requestId: crypto.randomUUID(),
+    expectedRevision: current.revision + 1,
+    policy: current.policy,
+  });
+  // A revoked grant stops further consults with a named refusal before any
+  // context, admission or reservation work.
+  grants.revoke(grantId, { requestId: crypto.randomUUID(), expectedRevision: saved.revision });
+  await expect(
+    service.consult(authority, policy.policyId, {
+      requestId: crypto.randomUUID(),
+      role: input.routes[0].role,
+      assignment: 'Consult after revocation',
+      messageIds: [],
+      artifacts: [],
+    }),
+  ).rejects.toThrow(/Standing grant revoked/);
+  expect(service.receipts.policies(authority.leadSessionId)).toContainEqual(policy);
+}, 30000);
+
+it('defaults an omitted permission mode to Auto for planner and reviewer roles', async () => {
+  const { service, authority, input, approve } = await authorizationFixture('planner');
+  const policy = await service.authorize(authority, input, approve);
+  expect(policy.routes[0].permissionMode).toBe('auto');
+  expect(approve).toHaveBeenCalledOnce();
+  expect(approve.mock.calls[0][0]).toMatchObject({
+    specialistPermissionModes: [{ role: 'planner', mode: 'auto' }],
+  });
+  // An explicit mode is always honored as given, even the crippled one.
+  const explicit = await service.authorize(
+    authority,
+    {
+      ...input,
+      requestId: crypto.randomUUID(),
+      routes: [{ ...input.routes[0], permissionMode: 'agent' }],
+    },
+    approve,
+  );
+  expect(explicit.routes[0].permissionMode).toBe('agent');
+}, 30000);
+
+it('manages standing grants through the operator HTTP route', async () => {
+  const { h } = await authorizationFixture();
+  const endpoint = '/api/specialist-model-policy/existing-chat';
+  const view = await (await h.fetch(endpoint)).json();
+  expect(view.standingGrants).toEqual(expect.any(Array));
+  expect(Array.isArray(view.grantSources)).toBe(true);
+  const grantId = crypto.randomUUID();
+  const grant = {
+    label: 'HTTP grant',
+    expiresAt: Date.now() + 3_600_000,
+    routes: [
+      {
+        role: 'http-planner',
+        accountId: 'offline-personal',
+        model: 'fixture-model',
+        permissionMode: 'agent',
+      },
+    ],
+    repositories: [{ connectionId: 'connection-http', repository: 'example/http' }],
+    perChat: { durationMinutes: 60, maxConsultations: 8, maxContextBytes: 48_000 },
+    dailyConsultations: 5,
+    eligible: { profileIds: [], sessionIds: ['existing-chat'] },
+  };
+  const saved = await h.fetch(`${endpoint}/standing-grants`, {
+    method: 'PUT',
+    body: JSON.stringify({ requestId: grantId, grantId, expectedRevision: 0, grant }),
+  });
+  expect(saved.status).toBe(200);
+  expect(await saved.json()).toMatchObject({ grantId, revision: 1 });
+  const stale = await h.fetch(`${endpoint}/standing-grants`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: crypto.randomUUID(),
+      grantId,
+      expectedRevision: 0,
+      grant,
+    }),
+  });
+  expect(stale.status).toBe(409);
+  // A stale expiry is a named client error, not a retryable confirmation gap.
+  const expired = await h.fetch(`${endpoint}/standing-grants`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: crypto.randomUUID(),
+      grantId: crypto.randomUUID(),
+      expectedRevision: 0,
+      grant: { ...grant, expiresAt: Date.now() - 1 },
+    }),
+  });
+  expect(expired.status).toBe(400);
+  expect(await expired.json()).toMatchObject({
+    error: 'Standing grant expiry must be in the future.',
+  });
+  const revoked = await h.fetch(`${endpoint}/standing-grants/${grantId}/revoke`, {
+    method: 'PUT',
+    body: JSON.stringify({ requestId: crypto.randomUUID(), expectedRevision: 1 }),
+  });
+  expect(revoked.status).toBe(200);
+  expect(await revoked.json()).toMatchObject({ grantId, revokedAt: expect.any(Number) });
+  const missing = await h.fetch(`${endpoint}/standing-grants/${crypto.randomUUID()}/revoke`, {
+    method: 'PUT',
+    body: JSON.stringify({ requestId: crypto.randomUUID(), expectedRevision: 1 }),
+  });
+  expect(missing.status).toBe(404);
+}, 30000);

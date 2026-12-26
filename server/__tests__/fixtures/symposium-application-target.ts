@@ -16,6 +16,10 @@ const git = (directory: string, ...args: string[]) =>
         PATH: process.env.PATH,
         GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_CONFIG_SYSTEM: '/dev/null',
+        // Sandboxed hosts expose a readable git template directory through the
+        // environment; git's compiled-in default can be unreadable there. CI
+        // and ordinary hosts keep git's default by leaving this unset.
+        ...(process.env.GIT_TEMPLATE_DIR ? { GIT_TEMPLATE_DIR: process.env.GIT_TEMPLATE_DIR } : {}),
       },
     },
   ).trim();
