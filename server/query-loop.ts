@@ -668,22 +668,23 @@ async function _runQueryLoopInner(
   // Where this runtime compacts by itself: read once per turn and again after
   // each compaction, because it can move. The meters and seat rotation measure
   // context against it (effectiveContextLimit).
-  let compactionPoint: { tokens: number; checkedAt: number } | null = null;
+  let compactionPoint: number | null = null;
   let compactionPointDue = true;
   let compactionPointFailure: string | undefined;
   const emittedLimits = (): ModelTokenLimits | null => {
     if (!compactionPoint || !tokenModel) return tokenLimits;
     // Catalog evidence expires and can be stale; the runtime's own point is neither.
+    // It has no checkedAt: compaction history reads that as a fresh usage reading,
+    // and asking for the point observes no usage.
     return {
       ...(tokenLimits?.source === 'runtime'
         ? tokenLimits
         : {
             model: tokenModel,
             source: 'runtime' as const,
-            checkedAt: compactionPoint.checkedAt,
             stale: false,
           }),
-      autoCompactThreshold: compactionPoint.tokens,
+      autoCompactThreshold: compactionPoint,
     };
   };
   const emitTokenUpdate = (data: Record<string, unknown>, sessionId?: string) =>
@@ -763,10 +764,9 @@ async function _runQueryLoopInner(
       compactionPointFailure = failure;
       // A failed read keeps the last reported point of this model.
       if (point.state === 'unavailable') return;
-      const previous = compactionPoint?.tokens;
-      compactionPoint =
-        point.state === 'reported' ? { tokens: point.tokens, checkedAt: Date.now() } : null;
-      if (compactionPoint?.tokens === previous) return;
+      const previous = compactionPoint;
+      compactionPoint = point.state === 'reported' ? point.tokens : null;
+      if (compactionPoint === previous) return;
       emitTokenUpdate({
         agentContext: agentContextTokens,
         contextCeiling,
