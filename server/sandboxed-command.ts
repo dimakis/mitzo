@@ -1,4 +1,5 @@
 import { repositoryObservationProgram } from './native-repository-observation.js';
+import { GWS_SHELL_ENV_NAMES } from './gws-shell.js';
 import { freezeDenyOnlyReadPatterns } from './repository-read-denials.js';
 import { createLogger } from './logger.js';
 import { joinRetainedFinalizers } from './retained-finalization.js';
@@ -50,6 +51,8 @@ export interface SandboxedCommandOptions {
   env: Record<string, string>;
   /** General proxy egress, only after the caller's network-aware command approval. */
   networkAccess?: 'approved-command' | 'loopback';
+  /** Exact host-owned Unix sockets the command may connect to (the gws broker). */
+  unixSockets?: string[];
   signal: AbortSignal;
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -706,8 +709,11 @@ async function runSandboxedCommand(
     deniedRoots: [...options.deniedRoots],
     deniedReadPatterns: freezeDenyOnlyReadPatterns(options.deniedReadPatterns ?? []),
     ...(options.readableRoots ? { readableRoots: [...options.readableRoots] } : {}),
+    ...(options.unixSockets ? { unixSockets: [...options.unixSockets] } : {}),
     env: { ...options.env },
   };
+  if (options.unixSockets?.some((path) => !isAbsolute(path) || path.includes('\0')))
+    throw new Error('Invalid command socket authorization');
   if (privateHelper && options.additionalWritePaths!.length)
     throw new Error('Private helpers cannot extend their write scope');
   const authority = privateHelper?.ownedAuthority
@@ -834,6 +840,7 @@ async function runSandboxedCommand(
           ],
           allowLocalBinding: options.networkAccess !== undefined,
           allowAllUnixSockets: false,
+          ...(options.unixSockets?.length ? { allowUnixSockets: options.unixSockets } : {}),
         },
         enableWeakerNestedSandbox: false,
         enableWeakerNetworkIsolation: false,
@@ -853,6 +860,10 @@ async function runSandboxedCommand(
     }
     await writeFile(settings, JSON.stringify(payload), { mode: 0o600 });
     const env = forwardedCommandEnvironment(options.env);
+    // The gws broker variables reach only a command that may reach its socket.
+    if (options.unixSockets?.length)
+      for (const name of GWS_SHELL_ENV_NAMES)
+        if (options.env[name] !== undefined) env[name] = options.env[name];
     Object.assign(env, {
       HOME: home,
       TMPDIR: scratch,

@@ -381,6 +381,8 @@ export interface CodexConversationOptions {
   /** Initial trusted selected target policy. Its named profiles are installed
    * once; per-command workspace roots remain owned by the admission authority. */
   nativeExecution?: CodexNativeExecutionPolicy;
+  /** Extra variables for native shell commands (for example the gws broker socket). */
+  nativeShellEnvironment?: Readonly<Record<string, string>>;
   /** Host operator's own gh login, resolved fresh for each native thread
    * start/resume. Codex's macOS sandbox cannot reach the Keychain where gh
    * keeps it, so it is set only on native command environments, sent over the
@@ -2399,7 +2401,10 @@ export class CodexConversation {
       };
       const policy = this.opts.nativeExecution;
       const hostGithub = policy ? this.opts.hostGithubCredential?.() : undefined;
-      const environment: Record<string, string> = {};
+      // The gws broker, host GitHub and build-cache variables use disjoint names.
+      const environment: Record<string, string> = {
+        ...(policy ? this.opts.nativeShellEnvironment : undefined),
+      };
       if (hostGithub) {
         // Applied after Codex's inherited-variable filtering, which otherwise
         // drops *TOKEN* names; the sandbox profile and network fence still apply.
