@@ -661,9 +661,20 @@ describe('retention sweep', () => {
     const f = await fixture();
     const window = await addHandWritten(f, 'cargo-window');
     const idle = await addHandWritten(f, 'cargo-idle');
+    const edited = await addHandWritten(f, 'cargo-edited');
     await age(window.path, 1);
     await age(idle.path, 5);
-    const { report, log } = await sweep(f, [stopped(window.path), stopped(idle.path)]);
+    await age(edited.path, 5);
+    // A build moments ago is not editing activity; a change to the file is.
+    for (const { path } of [window, idle])
+      await utimes(join(path, 'target', 'debug', 'app'), new Date(), new Date());
+    await utimes(edited.file, new Date(), new Date());
+    await utimes(join(edited.file, '..'), new Date(), new Date());
+    const { report, log } = await sweep(f, [
+      stopped(window.path),
+      stopped(idle.path),
+      stopped(edited.path),
+    ]);
     const kept = ({ path, file }: { path: string; file: string }) => [
       { path: join(path, 'target'), holds: file },
     ];
@@ -680,6 +691,7 @@ describe('retention sweep', () => {
         deletedPaths: [join(idle.path, 'node_modules')],
         keptBuildOutput: kept(idle),
       },
+      { action: 'keep', reason: 'recently-active' },
     ]);
     for (const item of [window, idle]) {
       expect(await readFile(item.file, 'utf8')).toBe('by hand\n');

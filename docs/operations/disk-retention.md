@@ -103,7 +103,8 @@ such as one running at the repository root, does not make every workspace below
 it live. Each workspace's own chats are still checked through its claims.
 
 "Idle" is the newest modification outside caches, tagged build output and
-`.git`: a build is not editing activity. A chat can also be used without
+`.git`: a build is not editing activity. Where build output holds a file its tool
+did not write, only that file's own age counts. A chat can also be used without
 changing a file, so retirement needs its last message to be 14 days old too
 (`chat-used-recently` otherwise). Chats older than that record rely on files alone.
 

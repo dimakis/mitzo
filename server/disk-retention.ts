@@ -8,7 +8,6 @@ import {
   gitIgnoredDirectories,
   inspectGitWorkspace,
   inspectTaggedDirectory,
-  isTaggedCacheDirectory,
   removeTree,
   retireGitWorkspace,
   type GitWorkspaceInspection,
@@ -208,7 +207,8 @@ const isCache = (name: string, parent: string) =>
   (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
 
 /** Newest modification outside caches, tagged build output and Git metadata,
- * in days: a build is not editing activity. */
+ * in days: a build is not editing activity. Of build output that holds a file its
+ * tool did not write, only that file counts. */
 async function idleDays(
   directory: string,
   now: number,
@@ -223,12 +223,15 @@ async function idleDays(
       if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
       if (entry.name === '.git' || isCache(entry.name, path)) continue;
       const child = join(path, entry.name);
-      if (entry.isDirectory() && (await isTaggedCacheDirectory(child))) continue;
-      const info = await lstat(child).catch(() => undefined);
+      const { regenerable, foreign } = entry.isDirectory()
+        ? await inspectTaggedDirectory(child)
+        : { regenerable: false, foreign: undefined };
+      if (regenerable) continue;
+      const info = await lstat(foreign ?? child).catch(() => undefined);
       if (!info) continue;
       newest = Math.max(newest, info.mtimeMs);
       if (newest > recent) return 'recent';
-      if (entry.isDirectory()) {
+      if (entry.isDirectory() && !foreign) {
         const result = await walk(child);
         if (result !== 'done') return result;
       }
