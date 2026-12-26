@@ -9,7 +9,9 @@
  * selected: the root also holds non-release state such as the pinned
  * `knowledge-builder-*` repository used by knowledge publication, and in-progress
  * `.build.*` directories. Releases referenced by a launchd agent or used as a
- * process working directory are kept. Each decision is printed as one JSON line.
+ * process working directory are kept, as is any release whose runtime declarations
+ * the canonical runtime .env (--env-file) still selects: the next release renews
+ * from them. Each decision is printed as one JSON line.
  */
 import console from 'node:console';
 import process from 'node:process';
@@ -18,6 +20,8 @@ import { appendFile, lstat, readdir, readFile, realpath, rm } from 'node:fs/prom
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse } from 'dotenv';
+import { runtimeDeclarationFileKeys } from './lib/release-runtime-declarations.mjs';
 
 const RELEASE_NAME = /^main-[0-9a-f]{12}$/;
 const JOURNAL = '.release-retention.jsonl';
@@ -73,6 +77,21 @@ export async function launchAgentReferences(
   return names;
 }
 
+/** Release names whose runtime declarations the canonical runtime .env selects. */
+export async function runtimeDeclarationReferences(root, envFile) {
+  const names = new Set();
+  if (!envFile) return names;
+  const text = await readFile(envFile, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+  const env = parse(text);
+  for (const name of runtimeDeclarationFileKeys)
+    if (env[name]?.startsWith(`${root}/`))
+      names.add(env[name].slice(root.length + 1).split('/')[0]);
+  return names;
+}
+
 /** `MITZO_RELEASE_RETENTION=off` in the process environment or the runtime .env
  * (the same file the release copies) disables pruning. */
 export async function releaseRetentionDisabled({ envFile, env = process.env } = {}) {
@@ -97,6 +116,7 @@ export async function pruneReleases({
   apply = true,
   inUse = async () => processWorkingDirectories(),
   referenced = async () => new Set(),
+  configured = async () => new Set(),
   log = () => {},
 }) {
   const releaseRoot = await realpath(resolve(root));
@@ -123,6 +143,7 @@ export async function pruneReleases({
       ?.name;
   const working = await inUse();
   const agentReferences = await referenced(releaseRoot);
+  const configReferences = await configured(releaseRoot);
   const result = { kept: [], pruned: [], reasons: {} };
   for (const { name } of entries) {
     const path = join(releaseRoot, name);
@@ -136,7 +157,9 @@ export async function pruneReleases({
             ? 'in-use'
             : agentReferences.has(name)
               ? 'launch-agent'
-              : undefined;
+              : configReferences.has(name)
+                ? 'runtime-config'
+                : undefined;
     result.reasons[name] = reason ?? 'beyond-retention';
     if (reason) {
       result.kept.push(name);
@@ -193,6 +216,7 @@ async function main(argv) {
     previous: value('--previous'),
     apply: !argv.includes('--dry-run'),
     referenced: (releaseRoot) => launchAgentReferences(releaseRoot),
+    configured: (releaseRoot) => runtimeDeclarationReferences(releaseRoot, value('--env-file')),
     log: (line) => console.log(JSON.stringify({ module: 'release-retention', ...line })),
   });
 }

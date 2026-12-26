@@ -5,6 +5,7 @@ export interface PruneReleasesInput {
   apply?: boolean;
   inUse?: () => Promise<Set<string>>;
   referenced?: (releaseRoot: string) => Promise<Set<string>>;
+  configured?: (releaseRoot: string) => Promise<Set<string>>;
   log?: (line: Record<string, string>) => void;
 }
 export interface PruneReleasesResult {
@@ -14,6 +15,7 @@ export interface PruneReleasesResult {
 }
 export function pruneReleases(input: PruneReleasesInput): Promise<PruneReleasesResult>;
 export function processWorkingDirectories(): Promise<Set<string>>;
+export function runtimeDeclarationReferences(root: string, envFile?: string): Promise<Set<string>>;
 export function launchAgentReferences(root: string, agents?: string): Promise<Set<string>>;
 export function releaseRetentionDisabled(input?: {
   envFile?: string;
