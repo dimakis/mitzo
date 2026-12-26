@@ -10,6 +10,7 @@ import {
   type SeatLedgerName,
   type SeatLedgerView,
   type SeatSnapshotItem,
+  type SeatWorkerRotationStatus,
   type SessionTimer,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
@@ -190,6 +191,36 @@ export function useSeatLedger(
     events: ledger === 'needs_you' ? [SEATS_CHANGED, NOTIFICATIONS_CHANGED] : [SEATS_CHANGED],
     key: `${seatId ?? ''}:${ledger}`,
   });
+}
+
+export interface SeatWorkerRotationRead {
+  /** Rotation status by worker chat: the count and limit the rule uses. */
+  workers: Record<string, SeatWorkerRotationStatus>;
+  /** The server could not read worker state (`workersUnavailable`). */
+  unavailable: boolean;
+}
+
+/** Each worker's rotation status, for Seat info's Workers meters. */
+export function useSeatWorkerRotation(
+  seatId: string | null,
+): LiveRead<SeatWorkerRotationRead | null> {
+  const load = useCallback(
+    async (signal: AbortSignal): Promise<SeatWorkerRotationRead | null> => {
+      if (!seatId) return null;
+      const body = await readApiJson<{
+        workers?: SeatWorkerRotationStatus[];
+        workersUnavailable?: boolean;
+      }>(`${COS_SEATS_PATH}/${encodeURIComponent(seatId)}/rotation`, signal);
+      if (!body || !Array.isArray(body.workers))
+        throw new Error('The seat store returned worker rotation this app can’t read.');
+      return {
+        workers: Object.fromEntries(body.workers.map((worker) => [worker.chatId, worker])),
+        unavailable: body.workersUnavailable === true,
+      };
+    },
+    [seatId],
+  );
+  return useLiveRead(load, { events: [SEATS_CHANGED], key: seatId ?? '' });
 }
 
 export interface SeatProfileOption {

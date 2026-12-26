@@ -18,6 +18,7 @@ import {
   useCosSeats,
   useSeatDetail,
   useSeatLedger,
+  useSeatWorkerRotation,
   useSeatTelosItemSearch,
   useSessionTimerList,
 } from '../hooks/useCosSeat';
@@ -36,6 +37,11 @@ import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
+import {
+  describeWorkerRotation,
+  workerContextText,
+  workerRotationPolicy,
+} from '../lib/worker-rotation-policy';
 import type { Session } from '../types/chat';
 import '../styles/cos-seat.css';
 
@@ -297,6 +303,26 @@ function PendingSnapshotNotice({ detail }: { detail: SeatDetail }) {
   );
 }
 
+/** "Continues <nearest predecessor> and N earlier"; nothing for a first-generation
+ * worker, or when the server sends no lineage (older servers omit it). */
+function WorkerLineage({
+  predecessors,
+  sessions,
+}: {
+  predecessors: readonly string[];
+  sessions: readonly Session[];
+}) {
+  const nearest = predecessors[0];
+  if (!nearest) return null;
+  return (
+    <small>
+      Continues{' '}
+      <Link to={`/chat/${encodeURIComponent(nearest)}`}>{chatName(sessions, nearest)}</Link>
+      {predecessors.length > 1 ? ` and ${predecessors.length - 1} earlier` : ''}
+    </small>
+  );
+}
+
 function WorkersSection({
   detail,
   sessions,
@@ -305,12 +331,17 @@ function WorkersSection({
   sessions: readonly Session[];
 }) {
   const workers = useSeatLedger(detail.seat.id, 'workers');
+  const rotation = useSeatWorkerRotation(detail.seat.id);
+  const rotationMissing = rotation.value ? rotation.value.unavailable : !!rotation.error;
   const [chatId, setChatId] = useState('');
   const [role, setRole] = useState('Worker');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
   const request = useRef<{ key: string; id: string } | null>(null);
-  const rows = (workers.value as SeatLedgerView<'workers'> | null)?.entries ?? [];
+  const view = workers.value as SeatLedgerView<'workers'> | null;
+  const rows = view?.entries ?? [];
+  const runtime = view?.runtime ?? {};
+  const policy = workerRotationPolicy(detail.seat);
   async function run(path: string, body: Record<string, unknown>, key: string, ok: string) {
     if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
     setBusy(true);
@@ -339,6 +370,11 @@ function WorkersSection({
           Workers couldn’t be read: {workers.error}
         </p>
       )}
+      {rotationMissing && !!rows.length && (
+        <p className="workspace-muted">
+          Rotation limits couldn’t be read; compaction counts are each chat’s total.
+        </p>
+      )}
       {rows.length ? (
         <ul className="seat-list">
           {rows.map((row) => (
@@ -351,7 +387,39 @@ function WorkersSection({
                   {row.data.role} · {row.data.state}
                   {row.data.lastReport ? ` · ${row.data.lastReport}` : ''}
                 </small>
+                <small className="seat-worker-context">
+                  <SeatMeter
+                    percentage={runtime[row.key]?.context?.percent ?? null}
+                    threshold={policy.contextPercent}
+                  />
+                  {workerContextText(
+                    runtime[row.key]?.context ?? null,
+                    rotation.value?.workers[row.key],
+                  )}
+                </small>
+                <WorkerLineage
+                  predecessors={runtime[row.key]?.predecessors ?? []}
+                  sessions={sessions}
+                />
               </span>
+              {detail.seat.archivedAt === null && (
+                <button
+                  type="button"
+                  className="home-secondary"
+                  disabled={busy}
+                  aria-label={`Rotate worker ${chatName(sessions, row.data.chatId)}`}
+                  onClick={() =>
+                    void run(
+                      `${base}/${encodeURIComponent(row.data.chatId)}/rotate`,
+                      {},
+                      `rotate:${row.data.chatId}`,
+                      'Rotation started: the worker writes its row and pushes, then a successor takes over.',
+                    )
+                  }
+                >
+                  Rotate
+                </button>
+              )}
               <button
                 type="button"
                 className="home-secondary"
@@ -660,6 +728,10 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
               : `You start each new term (Start it now in the seat chat); Mitzo shows it as due at ${rotation.contextPercent}% context, after a compaction or a stuck turn.`}{' '}
             To choose the next chat yourself, use the chooser below.
           </dd>
+        </div>
+        <div>
+          <dt>Worker rotation</dt>
+          <dd>{describeWorkerRotation(workerRotationPolicy(detail.seat))}</dd>
         </div>
         <div>
           <dt>Reviewer auto-start</dt>

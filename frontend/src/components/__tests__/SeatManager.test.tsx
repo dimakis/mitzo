@@ -197,6 +197,7 @@ describe('Seat editor', () => {
         seatClass: 'personal',
         readableLabels: ['personal'],
         rotation: { mode: 'manual', contextPercent: 60 },
+        workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
         reviewerAutoStart: null,
         symposiumProfileId: 'coach',
       },
@@ -232,6 +233,7 @@ describe('Seat editor', () => {
         scope: seatSummaryFixture.seat.scope,
         readableLabels: ['work'],
         rotation: { mode: 'auto', contextPercent: 75 },
+        workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
         reviewerAutoStart: null,
         symposiumProfileId: null,
         expectedRevision: 4,
@@ -240,6 +242,45 @@ describe('Seat editor', () => {
     expect(screen.getByRole('alert').textContent).toBe(
       'The seat changed while you were editing. Reopen it and try again.',
     );
+    expect(dialogs.openSeatInfo).not.toHaveBeenCalled();
+  });
+
+  it('saves the worker rotation rule and keeps a refused one as a draft', async () => {
+    const detail: SeatDetail = {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    };
+    route('GET', '/api/seats/mitzo', detail);
+    route(
+      'PATCH',
+      '/api/seats/mitzo',
+      {
+        status: 'refused',
+        code: 'seat_invalid',
+        message: 'workerRotation.compactions: Too big: expected number to be <=50',
+        field: 'workerRotation',
+      },
+      400,
+    );
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.change(screen.getByLabelText('Worker rotation'), { target: { value: 'manual' } });
+    fireEvent.change(screen.getByLabelText('Worker context limit (%)'), {
+      target: { value: '82' },
+    });
+    fireEvent.change(screen.getByLabelText('Or after compactions'), { target: { value: '12' } });
+    expect(screen.getByText(/the flush turn itself uses context/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo').at(-1)).toMatchObject({
+      workerRotation: { mode: 'manual', contextPercent: 82, compactions: 12 },
+    });
+    expect(screen.getByRole('alert')).toBeTruthy();
+    // The draft stays for the operator to fix.
+    expect(screen.getByLabelText('Worker context limit (%)')).toHaveProperty('value', '82');
+    expect(screen.getByLabelText('Or after compactions')).toHaveProperty('value', '12');
     expect(dialogs.openSeatInfo).not.toHaveBeenCalled();
   });
 

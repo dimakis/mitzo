@@ -759,6 +759,105 @@ describe('Seat info', () => {
     ).toBeTruthy();
   });
 
+  it('shows each worker’s meter, compactions and lineage, and rotates it on request', async () => {
+    route('GET', '/api/seats/mitzo/ledgers/workers', {
+      ...workers,
+      runtime: {
+        w1: {
+          chatId: 'w1',
+          title: 'Symposium PRs',
+          state: 'busy',
+          lastActivityAt: at,
+          context: {
+            percent: 58,
+            fraction: 0.58,
+            compactions: 4,
+            compactionsTruncated: false,
+            lastCompactedAt: at,
+            observedAt: at,
+          },
+          telosItemId: null,
+          prs: [],
+          predecessors: ['w0', 'w-1'],
+        },
+      },
+    });
+    route('GET', '/api/seats/mitzo/rotation', {
+      status: null,
+      available: true,
+      workers: [
+        {
+          chatId: 'w1',
+          context: 0.58,
+          compactions: 0,
+          compactionLimit: 1,
+          trigger: null,
+          reason: null,
+          waiting: null,
+          rotation: null,
+        },
+      ],
+    });
+    route('POST', '/api/seats/mitzo/workers/w1/rotate', { id: 'r1', state: 'flushing' }, 202);
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(
+      within(dialog).getByText(
+        /Automatic at 65% context, or after 1 compaction on Claude and 10 on other models/,
+      ),
+    ).toBeTruthy();
+    // The rule's own count and this Claude worker's limit, not the chat's 4 of the seat's 10.
+    expect(within(dialog).getByText('58% context · 0 of 1 compaction')).toBeTruthy();
+    expect(within(dialog).getByText(/and 1 earlier/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rotate worker Symposium PRs' }));
+    await settle();
+    expect(
+      api.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/w1/rotate')),
+    ).toHaveLength(1);
+    expect(within(dialog).getByText(/Rotation started/)).toBeTruthy();
+  });
+
+  it('renders Seat info from an older server: no worker policy, no lineage, no context', async () => {
+    route('GET', '/api/seats/mitzo/ledgers/workers', {
+      ...workers,
+      runtime: {
+        w1: {
+          chatId: 'w1',
+          title: 'Symposium PRs',
+          state: 'busy',
+          lastActivityAt: at,
+          telosItemId: null,
+          prs: [],
+        },
+      },
+    });
+    const seat: Record<string, unknown> = { ...detail.seat };
+    delete seat.workerRotation;
+    route('GET', '/api/seats/mitzo', { ...detail, seat });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(
+      within(dialog).getByText(
+        /Automatic at 65% context, or after 1 compaction on Claude and 10 on other models/,
+      ),
+    ).toBeTruthy();
+    expect(within(dialog).getByText('Context unknown')).toBeTruthy();
+    // No rotation read either: said once, never shown as a guessed limit.
+    expect(within(dialog).getByText(/Rotation limits couldn’t be read/)).toBeTruthy();
+    expect(within(dialog).queryByText(/^Continues/)).toBeNull();
+    expect(within(dialog).getByRole('region', { name: 'Charter' })).toBeTruthy();
+  });
+
   it('binds a chosen chat as the next term only after confirmation, with a stable request id', async () => {
     route('POST', '/api/seats/mitzo/terms', { term: { term: 4 } }, 201);
     render(

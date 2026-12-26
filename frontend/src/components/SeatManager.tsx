@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
+  DEFAULT_SEAT_WORKER_ROTATION_POLICY,
   READONLY_REVIEWER_PROFILE_ID,
   READONLY_REVIEWER_PROFILE_REVISION,
   SEAT_REPOSITORIES_MAX,
@@ -14,7 +15,9 @@ import {
   type SeatRecord,
   type SeatRotationPolicy,
   type SeatSummary,
+  type SeatWorkerRotationPolicy,
 } from '@mitzo/protocol';
+import { SeatWorkerRotationFields } from './SeatWorkerRotationFields';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
 import {
@@ -338,6 +341,7 @@ interface Draft {
   /** Work seats only: whether the seat also reads personal data. */
   readsPersonal: boolean;
   rotation: SeatRotationPolicy;
+  workerRotation: SeatWorkerRotationPolicy;
   reviewerAutoStart: ReviewerAutoStartDraft;
   symposiumProfileId: string;
   /** Paths are edited as comma-separated text. */
@@ -401,6 +405,7 @@ function draftFrom(seat: SeatRecord | null): Draft {
     seatClass: seat?.seatClass ?? 'work',
     readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+    workerRotation: { ...DEFAULT_SEAT_WORKER_ROTATION_POLICY, ...seat?.workerRotation },
     reviewerAutoStart: seat?.reviewerAutoStart
       ? {
           enabled: true,
@@ -623,6 +628,7 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       scope: draft.scope.trim(),
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
+      workerRotation: draft.workerRotation,
       reviewerAutoStart: reviewerAutoStartFor(draft.reviewerAutoStart),
       symposiumProfileId: draft.symposiumProfileId || null,
       // The Telos item is the seat's own (created at its first handover);
@@ -758,6 +764,10 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
           </label>
         </div>
       </fieldset>
+      <SeatWorkerRotationFields
+        value={draft.workerRotation}
+        onChange={(value) => update('workerRotation', value)}
+      />
       <fieldset className="seat-fieldset">
         <legend>Reviewer auto-start</legend>
         <label className="seat-choice">
