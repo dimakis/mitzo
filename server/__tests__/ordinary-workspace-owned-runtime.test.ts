@@ -256,28 +256,33 @@ it('keeps native bootstrap uncertainty and original identities across a failed o
   await expect(lstat(first.reserved.directory)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('admits an explicit continuation into the original native owner and refuses a profile substitution', async () => {
-  const f = await ownedOrdinaryRuntimeFixture(cleanup),
-    first = f.first,
-    driver = first.create();
-  await driver.admitPreparedFirst(first.receipt.allocationOperationId, first.request);
-  const next = {
-    ...structuredClone(first.request),
-    clientMsgId: randomUUID(),
-    payload: { text: 'Continue the retained report', intent: 'Continue' },
-  };
-  const changed = {
-    ...next,
-    clientMsgId: randomUUID(),
-    selection: { ...next.selection, agent: { ...next.selection.agent, revision: 99 } },
-  };
-  await expect(driver.admitContinuation(changed)).rejects.toThrow();
-  expect(f.events.getSendCommand(changed.clientMsgId)).toBeUndefined();
-  await expect(driver.admitContinuation(next)).resolves.toEqual({ dispatched: true });
-  await expect(driver.admitContinuation(next)).resolves.toEqual({ dispatched: false });
-  expect(first.dispatchContinuation).toHaveBeenCalledOnce();
-  expect(first.launch).toHaveBeenCalledOnce();
-  expect(f.events.getOrdinaryLocalCommandAdmission(next.clientMsgId)?.state).toBe('consumed');
-  expect(f.events.getSession(first.receipt.sessionId)?.ordinaryWorkspaceId).toBe(first.reserved.id);
-  expect(f.legacyLookup).not.toHaveBeenCalled();
-});
+it.each([false, true])(
+  'admits an explicit continuation into the original native owner and refuses a profile substitution (API account: %s)',
+  async (api) => {
+    const f = await ownedOrdinaryRuntimeFixture(cleanup, { api }),
+      first = f.first,
+      driver = first.create();
+    await driver.admitPreparedFirst(first.receipt.allocationOperationId, first.request);
+    const next = {
+      ...structuredClone(first.request),
+      clientMsgId: randomUUID(),
+      payload: { text: 'Continue the retained report', intent: 'Continue' },
+    };
+    const changed = {
+      ...next,
+      clientMsgId: randomUUID(),
+      selection: { ...next.selection, agent: { ...next.selection.agent, revision: 99 } },
+    };
+    await expect(driver.admitContinuation(changed)).rejects.toThrow();
+    expect(f.events.getSendCommand(changed.clientMsgId)).toBeUndefined();
+    await expect(driver.admitContinuation(next)).resolves.toEqual({ dispatched: true });
+    await expect(driver.admitContinuation(next)).resolves.toEqual({ dispatched: false });
+    expect(first.dispatchContinuation).toHaveBeenCalledOnce();
+    expect(first.launch).toHaveBeenCalledOnce();
+    expect(f.events.getOrdinaryLocalCommandAdmission(next.clientMsgId)?.state).toBe('consumed');
+    expect(f.events.getSession(first.receipt.sessionId)?.ordinaryWorkspaceId).toBe(
+      first.reserved.id,
+    );
+    expect(f.legacyLookup).not.toHaveBeenCalled();
+  },
+);

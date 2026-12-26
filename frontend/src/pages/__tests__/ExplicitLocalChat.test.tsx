@@ -553,57 +553,65 @@ for (const [name, Screen] of [
         expect(legacySend).not.toHaveBeenCalled();
       },
     );
-  it(`${name}: sends the ordinary prepared first command and refreshes into continuation without a repository`, async () => {
-    const { store, ordinarySend, localSend, legacySend, setOrdinaryConversation } = setup(
-      Screen,
-      false,
-      false,
-      true,
-      false,
-      false,
-      undefined,
-      'prepared',
-    );
-    const trigger = await screen.findByRole('button', { name: /^Workspace controls/ });
-    if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger);
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Test send' })).toBeEnabled());
-    expect(screen.getByRole('combobox', { name: 'Account' })).toBeDisabled();
-    expect(screen.getByRole('combobox', { name: 'Model' })).toBeDisabled();
-    expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Test send' }));
-    expect(ordinarySend).toHaveBeenCalledOnce();
-    const [request, phase, observers] = ordinarySend.mock.calls[0];
-    expect(phase).toBe('first');
-    expect(request).toMatchObject({
-      version: 2,
-      sessionId: 'bound-session',
-      workspace: { kind: 'ordinary', workspaceId: readyId },
-      selection: { model: 'luna-fixture', thinking: 'low' },
-      payload: { text: 'hello' },
-    });
-    expect(request).not.toHaveProperty('repositoryWorkspaceId');
-    expect(observers).not.toHaveProperty('onSessionAssigned');
-    setOrdinaryConversation();
-    act(() =>
-      store.setState({
-        localCommand: {
-          request,
-          ordinaryPhase: 'first',
-          state: 'consumed',
-          sessionId: 'bound-session',
-        },
-      }),
-    );
-    await waitFor(() =>
-      expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeEnabled(),
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Test send' }));
-    expect(ordinarySend.mock.calls[1][1]).toBe('continue');
-    expect(ordinarySend.mock.calls[1][0].clientMsgId).not.toBe(request.clientMsgId);
-    expect(localSend).not.toHaveBeenCalled();
-    expect(legacySend).not.toHaveBeenCalled();
-    expect(store.getState().sessions.active).toBe('bound-session');
-  });
+  it.each([
+    ['ChatGPT', false],
+    ['OpenAI API', true],
+  ])(
+    `${name}: sends the ordinary prepared first command and refreshes into continuation without a repository on a %s account`,
+    async (_account, apiHost) => {
+      const { store, ordinarySend, localSend, legacySend, setOrdinaryConversation } = setup(
+        Screen,
+        false,
+        false,
+        true,
+        false,
+        false,
+        undefined,
+        'prepared',
+        undefined,
+        apiHost,
+      );
+      const trigger = await screen.findByRole('button', { name: /^Workspace controls/ });
+      if (trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger);
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Test send' })).toBeEnabled());
+      expect(screen.getByRole('combobox', { name: 'Account' })).toBeDisabled();
+      expect(screen.getByRole('combobox', { name: 'Model' })).toBeDisabled();
+      expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Test send' }));
+      expect(ordinarySend).toHaveBeenCalledOnce();
+      const [request, phase, observers] = ordinarySend.mock.calls[0];
+      expect(phase).toBe('first');
+      expect(request).toMatchObject({
+        version: 2,
+        sessionId: 'bound-session',
+        workspace: { kind: 'ordinary', workspaceId: readyId },
+        selection: { model: 'luna-fixture', thinking: 'low' },
+        payload: { text: 'hello' },
+      });
+      expect(request).not.toHaveProperty('repositoryWorkspaceId');
+      expect(observers).not.toHaveProperty('onSessionAssigned');
+      setOrdinaryConversation();
+      act(() =>
+        store.setState({
+          localCommand: {
+            request,
+            ordinaryPhase: 'first',
+            state: 'consumed',
+            sessionId: 'bound-session',
+          },
+        }),
+      );
+      await waitFor(() =>
+        expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Test send' }));
+      expect(ordinarySend.mock.calls[1][1]).toBe('continue');
+      expect(ordinarySend.mock.calls[1][0].clientMsgId).not.toBe(request.clientMsgId);
+      expect(localSend).not.toHaveBeenCalled();
+      expect(legacySend).not.toHaveBeenCalled();
+      expect(store.getState().sessions.active).toBe('bound-session');
+    },
+  );
   it(`${name}: an older draft cannot disable an existing conversation's initial send`, async () => {
     const { store, ordinarySend } = setup(
       Screen,
