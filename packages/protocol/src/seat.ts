@@ -673,6 +673,8 @@ export interface NeedsYouItem {
    *   period, with no live member watching them to take them over.
    * worker_held: a worker held for its rotation for 15 min or more while its
    *   successor cannot start; `cancel` ends the rotation and releases it.
+   * seat_authority: seat automation (rotation and check-in timers) stops
+   *   within 12 h, or has stopped, because no newer operator login exists.
    */
   kind:
     | 'approval'
@@ -682,7 +684,8 @@ export interface NeedsYouItem {
     | 'disk'
     | 'merge_ready'
     | 'orphaned_prs'
-    | 'worker_held';
+    | 'worker_held'
+    | 'seat_authority';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -735,7 +738,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held' | 'seat_authority'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;

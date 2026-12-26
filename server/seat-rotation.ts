@@ -107,8 +107,10 @@ export interface SeatRotationPorts {
   seats: SeatStore;
   launcher: SeatTermLauncher;
   observe(chatId: string, termStartedAt: number): SeatTermObservation;
-  /** A current operator login for the seat's automatic work, or null. The
-   * chats are the old term and, once committed, the new one (timers move). */
+  /** A current operator login for the seat's automatic work, or null: the
+   * operator's newest current login when the seat has consent
+   * (seat-authority.ts). The chats are the old term and, once committed, the
+   * new one (timers move). */
   authority(seatId: string, chatIds: string[]): AuthSession | null;
   /** handoverSeat bound to the host's Telos snapshot sink and Needs you. */
   handover(input: {
@@ -1741,7 +1743,7 @@ export class SeatRotationService {
       if (!auth)
         throw new SeatRotationFailure(
           'login_required',
-          'No current operator login for this seat. Sign in to Mitzo, then use Start it now.',
+          'No current operator login for this seat. Sign in to Mitzo on any device; the rotation retries on its own.',
         );
       if (rotation.state === 'planned') {
         const frozen = this.freeze(rotation, seat);

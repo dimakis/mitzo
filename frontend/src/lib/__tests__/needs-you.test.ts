@@ -5,6 +5,8 @@ import {
   entryFromSeatItem,
   formatAge,
   formatExpiry,
+  needsYouType,
+  needsYouUnavailableCopy,
   respondFailureCopy,
   resumeOutcomeCopy,
   sortNeedsYou,
@@ -82,6 +84,36 @@ describe('entryFromSeatItem', () => {
       target: '/inbox?notice=permission%3Ap1',
       respond: null,
     });
+  });
+
+  it('shows the seat sign-in warning as a Sign-in row with its deadline and term chat', () => {
+    const entry = entryFromSeatItem(
+      seatItemFixture(now, {
+        id: 'seat-authority:cos',
+        kind: 'seat_authority',
+        title: 'Seat automation stops in 5 h unless you sign in',
+        relation: 'seat',
+        chat: { id: 'term-1', title: 'Mitzo seat', href: '/chat/term-1' },
+        expiresAt: now + 5 * 3_600_000,
+        respond: null,
+      }),
+      new Map(),
+    );
+    expect(entry).toMatchObject({
+      kind: 'seat_authority',
+      asked: 'Seat automation stops in 5 h unless you sign in',
+      expiresAt: now + 5 * 3_600_000,
+      target: '/chat/term-1',
+      respond: null,
+    });
+    expect(needsYouType(entry)).toBe('Sign-in');
+  });
+
+  it('names each seat source that could not be checked, including seat sign-in', () => {
+    expect(needsYouUnavailableCopy(undefined)).toBe('');
+    expect(needsYouUnavailableCopy(['worker_held', 'seat_authority'])).toBe(
+      ' · held workers couldn’t be checked · seat sign-in couldn’t be checked',
+    );
   });
 });
 

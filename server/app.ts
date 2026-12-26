@@ -229,6 +229,7 @@ import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { sessionSeatRetired } from './seat-retired-chats.js';
 import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
 import { createSeatRuntimeViews } from './seat-runtime-views.js';
+import { resolveSeatAuthority, seatAuthorityItems, seatAuthorityPorts } from './seat-authority.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
@@ -6493,6 +6494,25 @@ const seatRuntimeViews = createSeatRuntimeViews({
       return [];
     }
   },
+  // Warns before seat automation stops for want of a current login. Before the
+  // prompt queue starts, only the seat's pinned consent is known.
+  authorityItems: (seatId, now) =>
+    seatAuthorityItems({
+      seats: seatStore,
+      seatId,
+      now,
+      resolve: (id, chatIds) =>
+        resolveSeatAuthority(
+          seatAuthorityPorts({
+            seats: seatStore,
+            timers: (chatId) => peekSessionPrompts()?.store.timerConsents(chatId) ?? [],
+            newest: () => newestOperatorSession(),
+            isCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+          }),
+          id,
+          chatIds,
+        ),
+    }),
   diskFloor: () => currentDiskFloor(),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
@@ -6585,6 +6605,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
     launchPort: async () => (await import('./session-launch-runtime.js')).createSessionLaunchPort(),
     bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+    // Seat work acts under the operator's newest current login (seat-authority.ts).
+    operatorLogin: () => newestOperatorSession(),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
   });
   prompts.setSeatHooks(runtime.hooks);
