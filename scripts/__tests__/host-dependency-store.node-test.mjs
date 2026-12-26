@@ -8,6 +8,7 @@ import {
   scheduledSeed,
   seedDependencyStore,
 } from '../prepare-development-host.mjs';
+import { restoreSharedCache } from '../lib/dependency-store.mjs';
 import { seedRustCaches } from '../lib/rust-dependency-seed.mjs';
 
 const toolchainKey = 'a'.repeat(64);
@@ -347,7 +348,7 @@ printf config > "$CARGO_HOME/config.toml"
   await executable(
     join(bin, 'rustup'),
     `echo "rustup $*" >> '${log}'
-[ "$1 $2 $4 $5 $6" = "toolchain install --profile minimal --no-self-update" ] || exit 9
+[ "$1 $2 $4 $5 $6 $7 $8 $9 \${10}" = "toolchain install --profile minimal --component clippy --component rustfmt --no-self-update" ] || exit 9
 date=2026-11-01
 case "$3" in
   stable) version="$(cat '${bin}/stable-version')";;
@@ -459,6 +460,22 @@ it('seeds a pinned Rust toolchain and the registry subset of the default branch 
     'cargo-registry': 'current',
   });
   assert.equal(await f.installs(), 1);
+  // A copy without the components every pin is promised is never served, and
+  // the next run replaces it.
+  assert.deepEqual(entry.components, ['clippy', 'rustfmt']);
+  await chmod(toolchain, 0o755);
+  await chmod(join(toolchain, 'entry.json'), 0o644);
+  await writeFile(
+    join(toolchain, 'entry.json'),
+    JSON.stringify({ ...entry, components: undefined }),
+  );
+  const task = join(await realpath(join(f.store, '..')), 'task-toolchain');
+  const restore = { store: f.store, kind: 'rust-toolchain', selector: '1.96.1', target: task };
+  assert.deepEqual(await restoreSharedCache(restore), { status: 'miss' });
+  const replaced = await seedDependencyStore(options);
+  assert.equal(replaced.rust.toolchains['1.96.1'], 'published');
+  assert.equal(await f.installs(), 2);
+  assert.equal((await restoreSharedCache(restore)).status, 'hit');
   // A new default-branch lockfile is fetched with the seeded toolchain's own
   // cargo: rustup is gone, and the existing key is never reinstalled.
   await writeFile(join(source, 'Cargo.lock'), 'next-lock');

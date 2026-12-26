@@ -662,12 +662,32 @@ const sharedRetention = {
 // channel a repository pins (`1.96.1`, `stable`). A key starts with a digit, so
 // it can never name the usage ledger, a hidden file or a parent directory.
 const rustToolchainKey = /^[0-9][a-z0-9._-]{0,127}$/;
+// Components a seeded toolchain carries beyond rustup's minimal profile. A task
+// pin asking only for these is served from the store.
+export const SEEDED_TOOLCHAIN_COMPONENTS = ['clippy', 'rustfmt'];
+/** Whether a stored toolchain carries every promised component. One that does
+ * not is neither served nor counted as seeded, and is replaced when reseeded. */
+export const hasSeededComponents = (metadata) =>
+  SEEDED_TOOLCHAIN_COMPONENTS.every((name) => metadata?.components?.includes?.(name));
 export const rustChannelPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const sharedKey = (kind) => (kind === 'rust-toolchain' ? rustToolchainKey : keyPattern);
 const sharedSelector = (kind) => (kind === 'rust-toolchain' ? rustChannelPattern : keyPattern);
 
+async function outdatedToolchain(kind, entry) {
+  if (kind !== 'rust-toolchain' || !(await exists(entry))) return false;
+  try {
+    return !hasSeededComponents(JSON.parse(await readFile(join(entry, 'entry.json'), 'utf8')));
+  } catch (cause) {
+    // An unreadable entry is never served either, for example after an
+    // interrupted replacement.
+    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return true;
+    throw cause;
+  }
+}
+
 /** Host-only, from a fresh trusted build. An existing key is never replaced
- * while a task could be cloning it; retention removes superseded keys. */
+ * while a task could be cloning it; retention removes superseded keys. Only a
+ * toolchain without the promised components, which no task is served, is. */
 export async function publishSharedCache({
   store = dependencyStoreRoot(),
   kind,
@@ -690,7 +710,8 @@ export async function publishSharedCache({
   return withWriter(store, async () => {
     const parent = await ownedDirectory(store, join(store, 'shared', kind));
     const destination = join(parent, key);
-    if (!(await exists(destination))) {
+    const outdated = await outdatedToolchain(kind, destination);
+    if (outdated || !(await exists(destination))) {
       const pending = await mkdtemp(join(store, '.pending-'));
       let primary;
       try {
@@ -703,6 +724,7 @@ export async function publishSharedCache({
           kind,
           key,
           ...(selector ? { selector } : {}),
+          ...(kind === 'rust-toolchain' ? { components: SEEDED_TOOLCHAIN_COMPONENTS } : {}),
           inventory: rows,
           modes,
           createdAt: now,
@@ -710,6 +732,7 @@ export async function publishSharedCache({
         await writeFile(join(pending, 'entry.json'), JSON.stringify(metadata), { flag: 'wx' });
         await permissions(pending, await inventory(pending), false);
         await chmod(pending, 0o755);
+        if (outdated) await removeOwned(destination);
         await rename(pending, destination);
         await chmod(destination, 0o555);
       } catch (cause) {
@@ -800,6 +823,7 @@ export async function restoreSharedCache({
       try {
         const metadata = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
         if (selector !== undefined && metadata?.selector !== selector) continue;
+        if (kind === 'rust-toolchain' && !hasSeededComponents(metadata)) continue;
         if (Number.isFinite(metadata?.createdAt) && metadata.createdAt > newest)
           [newest, selected] = [metadata.createdAt, name];
       } catch (cause) {
