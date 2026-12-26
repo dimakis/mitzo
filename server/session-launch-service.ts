@@ -1,4 +1,5 @@
-import type { SessionLaunchConfig } from '@mitzo/protocol';
+import { diskFloorTitle, type SessionLaunchConfig } from '@mitzo/protocol';
+import { DiskSpaceFloorError } from './disk-guard.js';
 import {
   SessionLaunchStore,
   SessionLaunchError,
@@ -8,6 +9,16 @@ import {
   type SessionLaunchApprovalEffect,
 } from './session-launch-store.js';
 import { recordSessionLaunchFailure } from './session-launch-diagnostics.js';
+import { findReportableRuntimeFailure } from './session-runtime-error.js';
+
+/** "Not enough disk: 19 GB free, need 20 GB" when free space refused this launch. */
+function diskRefusal(cause: unknown): string | undefined {
+  const failure = findReportableRuntimeFailure(cause);
+  if (failure?.code !== 'disk_space_below_floor') return;
+  return failure.cause instanceof DiskSpaceFloorError
+    ? diskFloorTitle(failure.cause)
+    : 'Not enough disk space';
+}
 
 /** Supplied only by authenticated controller composition. */
 export interface SessionLaunchAuthority {
@@ -75,6 +86,8 @@ export class SessionLaunchService {
     readonly store: SessionLaunchStore,
     readonly port: SessionLaunchPort,
     readonly work?: TelosSessionLaunchPort,
+    /** Throws when a new workspace would be refused, before anything is reserved. */
+    private readonly assertSpace: () => void = () => {},
   ) {}
   private workPort() {
     if (!this.work)
@@ -200,6 +213,8 @@ export class SessionLaunchService {
       try {
         if (existing.telos) await this.workPort().validate(existing, edits, authority);
         else await this.port.validate(edits.configuration, authority);
+        // Adopting an existing chat allocates no workspace.
+        if (!existing.telos?.adoption) this.assertSpace();
       } catch (cause) {
         authority.assertCurrent();
         authority.signal.throwIfAborted();
@@ -214,6 +229,13 @@ export class SessionLaunchService {
           );
         const known = cause instanceof SessionLaunchError;
         if (!known) recordSessionLaunchFailure(current, 'preflight', cause);
+        const noSpace = diskRefusal(cause);
+        if (noSpace)
+          throw new SessionLaunchPreflightError(
+            `${noSpace}. Nothing was started. Free space (see the Disk page), then approve again.`,
+            507,
+            { cause },
+          );
         throw new SessionLaunchPreflightError(
           known
             ? cause.message
@@ -292,14 +314,15 @@ export class SessionLaunchService {
         cause,
       );
       // Startup can fail after workspace/provider effects. Never infer absence
-      // from an exception or allocate a replacement on the next approval.
-      return this.store.fail(
-        id,
-        record.telos
-          ? `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`
-          : 'Launch acknowledgement is unavailable. The retained session and command must be reconciled before another launch.',
-        true,
-      );
+      // from an exception or allocate a replacement on the next approval. A disk
+      // refusal names its remedy, but the retained startup is still the one to resume.
+      const noSpace = diskRefusal(cause);
+      const outcome = record.telos
+        ? `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`
+        : noSpace
+          ? 'Startup did not finish. Free space (see the Disk page), then resume this request; do not start a replacement.'
+          : 'Launch acknowledgement is unavailable. The retained session and command must be reconciled before another launch.';
+      return this.store.fail(id, noSpace ? `${noSpace}. ${outcome}` : outcome, true);
     } finally {
       this.inFlight.delete(id);
     }

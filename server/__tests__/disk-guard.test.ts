@@ -6,8 +6,10 @@ import {
   DiskSpaceFloorError,
   readRetentionJournal,
   assertDiskSpaceForAllocation,
+  assertDiskSpaceForLaunch,
   currentDiskFloor,
   diskFloorBytes,
+  diskWarnBytes,
   measureBucket,
   subagentDiskAdmission,
   sampleDiskUsage,
@@ -38,6 +40,29 @@ describe('free-space floor', () => {
     };
     expect(currentDiskFloor({ path: '/volume', space: unreadable })).toBeUndefined();
     expect(currentDiskFloor({ space: space(1) })).toBeUndefined();
+  });
+
+  it('warns from twice the floor, or from the configured size', () => {
+    expect(diskWarnBytes(20 * GiB, {})).toBe(40 * GiB);
+    expect(diskWarnBytes(0, {})).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '60' })).toBe(60 * GiB);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '0' })).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: 'x' })).toBe(40 * GiB);
+    const space = () => ({ freeBytes: 31 * GiB, totalBytes: 926 * GiB });
+    expect(currentDiskFloor({ path: '/volume', space, env: {} })).toMatchObject({
+      belowFloor: false,
+      warnBytes: 40 * GiB,
+    });
+  });
+
+  it('refuses a launch exactly when its workspace allocation would be refused', () => {
+    const space = (freeBytes: number) => () => ({ freeBytes, totalBytes: 926 * GiB });
+    const launch = (freeBytes: number, path?: string) => () =>
+      assertDiskSpaceForLaunch({ path, space: space(freeBytes), env: {}, log: { warn: () => {} } });
+    expect(launch(19 * GiB, '/volume')).toThrow(DiskSpaceFloorError);
+    expect(launch(20 * GiB, '/volume')).not.toThrow();
+    // No registered volume: the allocation's own check still applies.
+    expect(launch(1)).not.toThrow();
   });
 
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {

@@ -1,3 +1,4 @@
+import { assertDiskSpaceForLaunch } from './disk-guard.js';
 import { SessionLaunchDefaultsStore } from './session-launch-defaults.js';
 import { SessionLaunchStore } from './session-launch-store.js';
 import { SessionLaunchService } from './session-launch-service.js';
@@ -22,7 +23,12 @@ export function initializeSessionLaunches(
   const telos = createTelos?.(store);
   active = {
     defaults,
-    launches: new SessionLaunchService(store, createSessionLaunchPort(), telos),
+    launches: new SessionLaunchService(
+      store,
+      createSessionLaunchPort(),
+      telos,
+      assertDiskSpaceForLaunch,
+    ),
     ...(telos ? { telos } : {}),
     changed,
   };

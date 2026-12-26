@@ -15,6 +15,7 @@ message that names the free space and the floor.
 | Repository preparation, task claim, host task claim | `RepositoryWorkspaces.prepare`, `claim`, `claimReservedHostTask` |
 | Ordinary chat workspace                             | `OrdinaryWorkspaceCustody.claim`                                 |
 | Claude sub-agent (`Agent`/`Task` tool)              | the SDK permission callback in `chat.ts`                         |
+| Approved chat, worker or reviewer launch            | `SessionLaunchService.approve`, before it reserves anything      |
 
 The floor is `MITZO_DISK_FLOOR_GB`, or by default the smaller of 20 GiB and 5%
 of the volume. `MITZO_DISK_FLOOR_GB=0` disables it. If free space cannot be read,
@@ -35,6 +36,14 @@ looks like a broken chat:
   retained send shows "Not enough disk space" with its reference. A Claude chat
   whose first command never started reads as an empty chat with that failure,
   not "Could not load this conversation".
+- **A refused launch:** a StartSession, worker or reviewer card stays pending with
+  "Not enough disk: N GB free, need 20 GB" and can be approved again once there is space. If space
+  runs out while a launch is starting, it stays unconfirmed (it may have reserved
+  something) but names the disk; resume it instead of proposing a replacement. The
+  `Session launch failed` log line carries `runtimeFailureCode`. On 23 December 2026
+  such refusals only read "Launch acknowledgement is unavailable".
+- **Needs you, early:** below `MITZO_DISK_WARN_GB` (default twice the floor, `0`
+  disables) one `disk:low` item warns before anything is refused.
 - **Needs you:** one `disk` item (`disk:below-floor`) leads the list in both
   seat scopes while below the floor. Without a seat, the Inbox fallback adds the
   same row from the live reading.
@@ -42,6 +51,23 @@ looks like a broken chat:
   what the latest retention sweep (or its dry run) would drop, retire or prune,
   keep counts, bucket sizes, and the manual `scripts/reclaim-nested-clones.mjs`
   step.
+
+### Reclaiming build output by hand
+
+The sweep drops build output after 12 idle hours. To see all of it now, run this
+on the Mac (a dry run; it deletes nothing):
+
+```sh
+node scripts/reclaim-build-output.mjs --events-db <repo>/.mitzo/events.db \
+  --container <repo>/.claude/repository-tasks [--usage]
+```
+
+Each line has the size, what would happen and why, live or offline, clean or
+dirty, pushed or unpushed, the owning chats and the path. `--usage` adds totals
+for the main disk consumers. `--apply` instead removes tagged, Git-ignored
+output, only of checkouts that are offline, clean and pushed to a network remote,
+and inspects each one again first. Whatever it cannot prove is kept, and a failed
+removal is listed and makes it exit 1.
 
 Tools that allocate a workspace still return the floor refusal to the model as a
 tool error; they do not end the turn.

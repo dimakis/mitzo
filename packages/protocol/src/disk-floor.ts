@@ -3,6 +3,8 @@ export interface DiskFloorReading {
   freeBytes: number;
   floorBytes: number;
   belowFloor: boolean;
+  /** Below this, Needs you warns before the floor refuses anything. */
+  warnBytes?: number;
 }
 
 const GiB = 1024 ** 3;
@@ -25,13 +27,25 @@ export const DISK_FLOOR_DETAIL =
 /** The page that shows what can be reclaimed. */
 export const DISK_PAGE_PATH = '/disk';
 
-/** Needs you item ID while the disk is below the floor (one item, not per refusal). */
-export const DISK_FLOOR_ITEM_ID = 'disk:below-floor';
+/** The one Needs you item for this reading, or null while there is enough space.
+ * The two states have their own IDs, so hiding the warning never hides the refusal. */
+export function diskNotice(
+  reading: DiskFloorReading,
+): { id: string; title: string; detail: string } | null {
+  if (reading.belowFloor)
+    return { id: 'disk:below-floor', title: diskFloorTitle(reading), detail: DISK_FLOOR_DETAIL };
+  if (reading.warnBytes === undefined || reading.freeBytes >= reading.warnBytes) return null;
+  return {
+    id: 'disk:low',
+    title: `Disk space is low: ${formatDiskGb(reading.freeBytes)} free`,
+    detail: `Below ${formatDiskGb(reading.floorBytes)}, Mitzo refuses new chats, workers, reviewers and sub-agents. Free space now to keep them starting.`,
+  };
+}
 
 /** Parses the `floor` field of GET /api/disk; anything malformed is not a reading. */
 export function parseDiskFloorReading(value: unknown): DiskFloorReading | null {
   if (!value || typeof value !== 'object') return null;
-  const { freeBytes, floorBytes, belowFloor } = value as Record<string, unknown>;
+  const { freeBytes, floorBytes, belowFloor, warnBytes } = value as Record<string, unknown>;
   if (
     typeof freeBytes !== 'number' ||
     typeof floorBytes !== 'number' ||
@@ -40,5 +54,11 @@ export function parseDiskFloorReading(value: unknown): DiskFloorReading | null {
     !Number.isFinite(floorBytes)
   )
     return null;
-  return { freeBytes, floorBytes, belowFloor };
+  return {
+    freeBytes,
+    floorBytes,
+    belowFloor,
+    // Absent from an older server; the reading itself is still valid.
+    ...(typeof warnBytes === 'number' && Number.isFinite(warnBytes) ? { warnBytes } : {}),
+  };
 }
