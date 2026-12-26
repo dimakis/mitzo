@@ -6590,7 +6590,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
     // Worker rotation activation (docs/features/worker-rotation.md, step 5):
-    // each seat's worker policy (default auto at 65% or 10 compactions) decides.
+    // each seat's worker policy decides (default auto at 65%, or after 1
+    // compaction on Claude and 10 on other models).
     workerRotation: true,
   });
   prompts.setSeatHooks(runtime.hooks);

@@ -208,6 +208,56 @@ describe('worker rotation triggers', () => {
   });
 });
 
+describe('switching worker rotation on', () => {
+  it('never counts compactions from before it, for any generation', async () => {
+    const activatedAt = clock.value - 10 * MIN;
+    workers.activatedAt = activatedAt;
+    await service.tick();
+    for (const chatId of ['w1', 'w2', 'w3']) {
+      const since = observe.mock.calls.filter(([id]) => id === chatId).map(([, at]) => at);
+      // They registered an hour earlier; the count starts at the activation.
+      expect(since).toEqual([activatedAt]);
+      expect(open(chatId)).toBeNull();
+    }
+    service.workerStatus('cos');
+    expect(new Set(observe.mock.calls.map(([, at]) => at)).has(1_000_000)).toBe(true); // the term's own start
+    expect(
+      observe.mock.calls.filter(([id]) => id.startsWith('w')).every(([, at]) => at === activatedAt),
+    ).toBe(true);
+  });
+
+  it('a later generation counts from its own start', async () => {
+    workers.activatedAt = 5;
+    await service.tick();
+    expect(observe.mock.calls.find(([id]) => id === 'w1')![1]).toBe(1_000_000);
+  });
+
+  it('records the activation once and keeps it across restarts', () => {
+    const first = seats.workerRotationActivatedAt();
+    expect(first).toBe(clock.value);
+    clock.value += HOUR;
+    expect(seats.workerRotationActivatedAt()).toBe(first);
+    seats.close();
+    seats = new SeatStore(join(dir, 'seats.db'), () => clock.value);
+    expect(seats.workerRotationActivatedAt()).toBe(first);
+  });
+
+  it('rotates a Claude worker after one compaction, an open model only at the seat limit', async () => {
+    observations.set('w1', { claude: true, compacted: true, compactions: 1 });
+    observations.set('w2', { claude: false, compacted: true, compactions: 9 });
+    await service.tick();
+    expect(open('w1')).toMatchObject({ trigger: 'compaction' });
+    expect(open('w2')).toBeNull();
+    const limits = service.workerStatus('cos').map((row) => [row.chatId, row.compactionLimit]);
+    expect(limits).toEqual(
+      expect.arrayContaining([
+        ['w1', 1],
+        ['w2', 10],
+      ]),
+    );
+  });
+});
+
 describe('worker flush outcome', () => {
   const start = async () => {
     observations.set('w1', { context: 0.9 });

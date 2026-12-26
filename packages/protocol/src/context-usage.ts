@@ -1,8 +1,10 @@
+import type { ModelTokenLimits } from './token-limits.js';
 import type { SessionContextUsage } from './types.js';
 
 export interface ContextUsageReading {
   used: number;
-  /** Smallest valid reported capacity, or null when no current limit is known. */
+  /** What the chat can hold: the runtime's compaction point when it reports
+   * one, else the smallest valid model limit; null when none is known. */
   ceiling: number | null;
   percentage: number | null;
   /** used / ceiling (0..1, unrounded), null when no current limit is known. */
@@ -29,6 +31,34 @@ export interface ChatContextReading {
 }
 
 /**
+ * The one limit every context percentage is measured against: the smallest of
+ * the runtime's own compaction point and the model's limits. 100% therefore
+ * means "compacts now", and a 65% rotation rule fires before the runtime does.
+ * Null when no current limit is known.
+ */
+export function effectiveContextLimit(
+  limits: ModelTokenLimits | null | undefined,
+  now = Date.now(),
+): number | null {
+  if (
+    !limits ||
+    limits.source === 'unknown' ||
+    limits.stale ||
+    (limits.expiresAt != null && limits.expiresAt <= now)
+  )
+    return null;
+  const capacities = [
+    limits.autoCompactThreshold,
+    limits.contextWindow,
+    limits.inputTokenLimit,
+  ].filter(
+    (value): value is number =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
+  );
+  return capacities.length ? Math.min(...capacities) : null;
+}
+
+/**
  * One reading of a session's context use; null when usage was never observed.
  * Shared by the UI meters and the seat's rotation trigger, so both agree.
  */
@@ -38,18 +68,7 @@ export function readContextUsage(
 ): ContextUsageReading | null {
   const used = usage?.used;
   if (used == null || !Number.isSafeInteger(used) || used <= 0) return null;
-  const limits = usage?.limits;
-  const capacities = [limits?.contextWindow, limits?.inputTokenLimit].filter(
-    (value): value is number =>
-      typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
-  );
-  const valid =
-    limits &&
-    limits.source !== 'unknown' &&
-    !limits.stale &&
-    (limits.expiresAt == null || limits.expiresAt > now) &&
-    capacities.length > 0;
-  const ceiling = valid ? Math.min(...capacities) : null;
+  const ceiling = effectiveContextLimit(usage?.limits, now);
   return {
     used,
     ceiling,

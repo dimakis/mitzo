@@ -848,12 +848,12 @@ Each seat's rotation policy (slice 6, `seat.rotation`) governs them:
 never starts a term by itself. It shows the rotation as due (`waiting: manual`,
 the banner's Start it now) for the same conditions, including a stuck turn.
 
-| Trigger      | When                                                                                                                                      |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                                                     |
-| `context`    | Context at the seat's `contextPercent` (default 65% since 7 Dec 2026, was 75%; the same reading the meters show), at a check-in boundary. |
-| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                                               |
-| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                                            |
+| Trigger      | When                                                                                                                                                                                                                                                                                  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                                                                                                                                                                                                 |
+| `context`    | Context at the seat's `contextPercent` (default 65% since 7 Dec 2026, was 75%) of the point where the chat's runtime compacts, else the model window; the same reading the meters show ([basis](worker-rotation.md#the-basis-the-runtimes-compaction-point)). At a check-in boundary. |
+| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                                                                                                                                                                                           |
+| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                                                                                                                                                                                        |
 
 - **Check-in boundary:** the term is idle (no turn running, no approval
   pending). A rotation never starts mid-turn, so never mid-merge or mid-deploy.

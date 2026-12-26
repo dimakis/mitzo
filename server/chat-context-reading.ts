@@ -1,7 +1,7 @@
 import { readContextUsage, type ChatContextReading, type SessionMeta } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import { sessionListMetadata } from './session-list-metadata.js';
-import { compactionLifecycle } from './compaction-history.js';
+import { compactionLifecycle, splitCompactionIds } from './compaction-history.js';
 
 /** The bounded compaction read: enough for any real chat, never a full scan. */
 export const CHAT_COMPACTION_READ_LIMIT = 512;
@@ -18,10 +18,11 @@ type ChatCompactions = Pick<
 
 /**
  * Completed compactions from at most CHAT_COMPACTION_READ_LIMIT lifecycle
- * events, by the compaction history's own rule (`compactionLifecycle`). Only the
- * Claude SDK query loop records compactions, so for other runtimes the count is
- * null (not reported) unless compaction events exist. Throws when the store or
- * a stored runtime binding cannot be read; callers degrade and log.
+ * events, by the compaction history's own rules (`compactionLifecycle`,
+ * `splitCompactionIds`). Only the Claude SDK query loop records compactions, so
+ * for other runtimes the count is null (not reported) unless compaction events
+ * exist. Throws when the store or a stored runtime binding cannot be read;
+ * callers degrade and log.
  */
 export function readChatCompactions(events: ChatContextEvents, chatId: string): ChatCompactions {
   const read = readChatCompactionsSince(events, chatId);
@@ -53,9 +54,12 @@ export function readChatCompactionsSince(
   const completed = new Set<string>();
   const recent = new Set<string>();
   let lastCompactedAt: number | null = null;
-  for (const event of lifecycle.slice(0, CHAT_COMPACTION_READ_LIMIT)) {
+  const bounded = lifecycle.slice(0, CHAT_COMPACTION_READ_LIMIT);
+  const joined = splitCompactionIds([...bounded].reverse());
+  for (const event of bounded) {
     const valid = compactionLifecycle(event);
-    if (valid?.phase !== 'completed') continue;
+    // The second report of a compaction already counted under its first id.
+    if (valid?.phase !== 'completed' || joined.has(valid.id)) continue;
     completed.add(valid.id);
     if (since !== undefined && event.createdAt >= since) recent.add(valid.id);
     lastCompactedAt = Math.max(lastCompactedAt ?? 0, event.createdAt);

@@ -3408,6 +3408,19 @@ export class SeatStore {
     ).map(rotation);
   }
 
+  /** When automatic worker rotation first ran on this store; the first call records it. */
+  workerRotationActivatedAt(): number {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO seat_meta (key, value) VALUES ('worker_rotation_activated_at', ?)",
+      )
+      .run(String(this.now()));
+    const row = this.db
+      .prepare("SELECT value FROM seat_meta WHERE key='worker_rotation_activated_at'")
+      .get() as { value: string };
+    return Number(row.value);
+  }
+
   /**
    * The worker's current generation: 1 from its (latest) registration, or the
    * committed rotation that made it a successor. Compactions before
