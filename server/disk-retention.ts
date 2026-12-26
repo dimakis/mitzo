@@ -1,15 +1,13 @@
 import { constants, type Dirent } from 'node:fs';
 import { lstat, open, readdir, rm } from 'node:fs/promises';
-import { basename, dirname, join, relative } from 'node:path';
-import { foreignEntries } from '../scripts/lib/tagged-output.mjs';
+import { basename, join, relative } from 'node:path';
 import { measureBucket } from './disk-guard.js';
 import {
   GitRetirementError,
   REGENERABLE_DIRECTORY_NAMES,
-  findCheckoutInCache,
   gitIgnoredDirectories,
   inspectGitWorkspace,
-  inspectTaggedDirectory,
+  isTaggedCacheDirectory,
   removeTree,
   retireGitWorkspace,
   type GitWorkspaceInspection,
@@ -109,18 +107,10 @@ export interface RetentionDecision {
   snapshots?: string[];
   /** Checkouts in a chat's directory that were refused while others retired. */
   retained?: RetainedCheckout[];
-  /** Build output or caches left in place because they hold a file their tool did
-   * not write, or a Git checkout, with the first one found: Git ignores it, so it
-   * may be the only copy. */
-  keptBuildOutput?: KeptBuildOutput[];
   /** Why retirement was refused (`retire-refused:<code>`), first line, capped. */
   refusalDetail?: string;
   freedBytes?: number;
   error?: { code: string; stage: string; message?: string };
-}
-interface KeptBuildOutput {
-  path: string;
-  holds: string;
 }
 interface RetainedCheckout {
   path: string;
@@ -169,8 +159,6 @@ export function planWorkspaceRetention(
     checkouts?: number;
     /** Set in the build-output window: whether tagged build output exists. */
     hasBuildOutput?: boolean;
-    /** Set with it: whether some was left because it holds other files. */
-    keptBuildOutput?: boolean;
   },
   policy: RetentionPolicy,
 ): { action: RetentionAction; reason: string } {
@@ -180,10 +168,7 @@ export function planWorkspaceRetention(
     if (facts.idleDays * 24 < policy.buildOutputIdleHours)
       return { action: 'keep', reason: 'recently-active' };
     return facts.hasBuildOutput === false
-      ? {
-          action: 'keep',
-          reason: facts.keptBuildOutput ? 'build-output-holds-other-files' : 'no-build-output',
-        }
+      ? { action: 'keep', reason: 'no-build-output' }
       : { action: 'drop-caches', reason: BUILD_OUTPUT_REASON };
   }
   if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
@@ -210,8 +195,7 @@ const isCache = (name: string, parent: string) =>
   (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
 
 /** Newest modification outside caches, tagged build output and Git metadata,
- * in days: a build is not editing activity. Of build output that holds files its
- * tool did not write, only those files count. */
+ * in days: a build is not editing activity. */
 async function idleDays(
   directory: string,
   now: number,
@@ -221,29 +205,24 @@ async function idleDays(
   let newest = (await lstat(directory)).mtimeMs;
   let visited = 0;
   // Stops early once anything recent is seen: the workspace is kept either way.
-  const walk = async (
-    paths: Iterable<string> | AsyncIterable<string>,
-  ): Promise<'done' | 'recent' | 'truncated'> => {
-    for await (const path of paths) {
+  const walk = async (path: string): Promise<'done' | 'recent' | 'truncated'> => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
       if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
-      const name = basename(path);
-      if (name === '.git' || isCache(name, dirname(path))) continue;
-      const info = await lstat(path).catch(() => undefined);
+      if (entry.name === '.git' || isCache(entry.name, path)) continue;
+      const child = join(path, entry.name);
+      if (entry.isDirectory() && (await isTaggedCacheDirectory(child))) continue;
+      const info = await lstat(child).catch(() => undefined);
       if (!info) continue;
-      const tagged = info.isDirectory() ? await inspectTaggedDirectory(path) : undefined;
-      if (tagged?.regenerable) continue;
-      // A build changes the directory itself too, so only the other files count.
-      if (!tagged?.foreign) newest = Math.max(newest, info.mtimeMs);
+      newest = Math.max(newest, info.mtimeMs);
       if (newest > recent) return 'recent';
-      if (tagged) {
-        const result = await walk(tagged.foreign ? foreignEntries(path) : await children(path));
+      if (entry.isDirectory()) {
+        const result = await walk(child);
         if (result !== 'done') return result;
       }
     }
     return 'done';
   };
-  const children = async (path: string) => (await readdir(path)).map((name) => join(path, name));
-  if (newest <= recent && (await walk(await children(directory))) === 'truncated') return undefined;
+  if (newest <= recent && (await walk(directory)) === 'truncated') return undefined;
   return Math.max(0, (now - newest) / DAY_MS);
 }
 
@@ -322,55 +301,31 @@ async function findRetirableCheckouts(directory: string): Promise<{
   };
 }
 
-/** Whether a cache directory may go, looking inside it: also asked again right
- * before it is deleted. `holds` is what keeps it. */
-async function inspectCache(path: string): Promise<{ removable: boolean; holds?: string }> {
-  if (isCache(basename(path), dirname(path))) {
-    const holds = await findCheckoutInCache(path);
-    return holds ? { removable: false, holds } : { removable: true };
-  }
-  const { regenerable, foreign, checkout } = await inspectTaggedDirectory(path);
-  return { removable: regenerable, holds: foreign ?? checkout };
-}
-
 /** Cache directories that are safe to drop. `.mitzo-devtools` caches are
  * Mitzo's own setup output. Any other cache-named or tagged build-output
  * directory must be ignored by the Git repository that contains it: tracked
  * lookalikes and directories outside any repository are kept. With
  * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned.
- * One that holds a file its tool did not write, or a cache that holds a Git
- * checkout, is in `kept` instead; below it only pure build output still goes.
  * A repository Git cannot read keeps its own candidates (`error`) without
  * protecting caches elsewhere in the workspace. */
 async function findCaches(
   directory: string,
   { buildOutputOnly = false }: { buildOutputOnly?: boolean } = {},
-): Promise<{ paths: string[]; kept: KeptBuildOutput[]; error?: GitRetirementError }> {
+): Promise<{ paths: string[]; error?: GitRetirementError }> {
   const devtools: string[] = [];
-  const kept: KeptBuildOutput[] = [];
   const candidates = new Map<string, string[]>();
-  const walk = async (
-    path: string,
-    depth: number,
-    repository: string | undefined,
-    mixed = false,
-  ) => {
+  const walk = async (path: string, depth: number, repository: string | undefined) => {
     if (depth > CACHE_SCAN_DEPTH) return;
     const entries = await readdir(path, { withFileTypes: true });
     const owner = (await isRepository(path, entries)) ? path : repository;
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
-      const named = isCache(entry.name, path);
+      const tagged = await isTaggedCacheDirectory(child);
+      if (!tagged && !isCache(entry.name, path)) await walk(child, depth + 1, owner);
       // Named caches are never descended into, even when only build output goes.
-      // Beside somebody's own files a name proves nothing, so there they are.
-      if (named && buildOutputOnly && !mixed) continue;
-      const { removable, holds } =
-        named && mixed ? { removable: false, holds: undefined } : await inspectCache(child);
-      if (!removable) {
-        if (holds) kept.push({ path: child, holds });
-        if (!named || mixed) await walk(child, depth + 1, owner, mixed || !!holds);
-      } else if (named && basename(path) === '.mitzo-devtools') devtools.push(child);
+      else if (!tagged && buildOutputOnly) continue;
+      else if (!tagged && basename(path) === '.mitzo-devtools') devtools.push(child);
       else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
     }
   };
@@ -387,7 +342,7 @@ async function findCaches(
       unreadable ??= error;
     }
   }
-  return { paths: [...devtools, ...ignored], kept, ...(unreadable ? { error: unreadable } : {}) };
+  return { paths: [...devtools, ...ignored], ...(unreadable ? { error: unreadable } : {}) };
 }
 
 async function sizeOf(path: string): Promise<number> {
@@ -466,7 +421,6 @@ export async function runRetentionSweep(input: {
       return;
     }
     if (decision.error) logger.warn('disk retention workspace unreadable', fields);
-    if (decision.keptBuildOutput) logger.info('disk retention kept build output', fields);
     // The deletion record: every effect is logged here, readable or not.
     if (decision.action !== 'keep' && decision.outcome !== 'unchanged')
       logger.info('disk retention decision', fields);
@@ -475,7 +429,7 @@ export async function runRetentionSweep(input: {
   for (const target of input.targets) {
     const base: Pick<
       RetentionDecision,
-      'directory' | 'bucket' | 'error' | 'retained' | 'keptBuildOutput' | 'refusalDetail'
+      'directory' | 'bucket' | 'error' | 'retained' | 'refusalDetail'
     > = {
       directory: target.directory,
       bucket: target.bucket,
@@ -502,12 +456,7 @@ export async function runRetentionSweep(input: {
         // Only a workspace that has build output gets a decision in this window.
         // An unreadable repository may hold some: the drop then records the failure.
         const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
-        if (buildOutput.kept.length) base.keptBuildOutput = buildOutput.kept;
-        facts = {
-          ...facts,
-          hasBuildOutput: buildOutput.paths.length > 0 || !!buildOutput.error,
-          keptBuildOutput: buildOutput.kept.length > 0,
-        };
+        facts = { ...facts, hasBuildOutput: buildOutput.paths.length > 0 || !!buildOutput.error };
       }
       if (
         Math.min(idle, facts.usedDays ?? idle) >= input.policy.retireIdleDays &&
@@ -587,30 +536,15 @@ export async function runRetentionSweep(input: {
           reason: `disk-retention:${plan.reason}`,
         })
       ).snapshot.directory;
-    const effect: typeof base & typeof plan & { policy: string } = {
-      ...base,
-      ...plan,
-      policy: policyName,
-    };
+    const effect = { ...base, ...plan, policy: policyName };
     try {
       await input.assertStillEligible(target);
       if (plan.action === 'drop-caches') {
         const buildOutputOnly = plan.reason === BUILD_OUTPUT_REASON;
         const caches = await findCaches(target.directory, { buildOutputOnly });
-        if (caches.kept.length) effect.keptBuildOutput = caches.kept;
-        const kept = [...caches.kept];
         for (const cache of caches.paths) {
-          const bytes = await sizeOf(cache);
-          // Measuring and earlier deletions take time: ask again who uses the
-          // workspace and what the cache holds, right before it goes.
           await input.assertStillEligible(target);
-          const current = await inspectCache(cache);
-          if (!current.removable) {
-            kept.push({ path: cache, holds: current.holds ?? cache });
-            effect.keptBuildOutput = kept;
-            continue;
-          }
-          await input.assertStillEligible(target); // looking inside takes time too
+          const bytes = await sizeOf(cache);
           await removeTree(cache);
           deletedPaths.push(cache);
           freed += bytes;

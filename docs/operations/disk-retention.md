@@ -54,24 +54,6 @@ looks like a broken chat:
   keep counts, bucket sizes, and the manual `scripts/reclaim-nested-clones.mjs`
   step.
 
-### Listing build output
-
-The sweep drops build output after 12 idle hours. To see all of it now, run this
-on the Mac. It only reports; there is no option to delete:
-
-```sh
-node scripts/report-build-output.mjs --events-db <repo>/.mitzo/events.db \
-  --container <repo>/.claude/repository-tasks [--usage]
-```
-
-Each line has the size, whether it is removable and why not, live or offline,
-clean or dirty, pushed or unpushed, the owning chats and the path. `--usage` adds
-totals for the main disk consumers. Removable is tagged, Git-ignored output of a
-checkout that is offline, clean and pushed to a network remote, holding nothing
-its tool did not write (`holds_other_files` names the first such file). Whatever
-it cannot prove is reported as kept. Deleting is left to the sweep, which can ask
-the running server who uses a workspace.
-
 Tools that allocate a workspace still return the floor refusal to the model as a
 tool error; they do not end the turn.
 
@@ -101,8 +83,7 @@ such as one running at the repository root, does not make every workspace below
 it live. Each workspace's own chats are still checked through its claims.
 
 "Idle" is the newest modification outside caches, tagged build output and
-`.git`: a build is not editing activity. Where build output holds files its tool
-did not write, only those files count. A chat can also be used without
+`.git`: a build is not editing activity. A chat can also be used without
 changing a file, so retirement needs its last message to be 14 days old too
 (`chat-used-recently` otherwise). Chats older than that record rely on files alone.
 
@@ -157,39 +138,7 @@ cache, so build output never blocks retirement with `ignored_data_too_large`.
 A tag without the specification's signature is ordinary ignored data. A tagged
 directory that holds a Git checkout anywhere inside it (or more than 200,000
 entries to prove otherwise) is not build output either: retirement inspects and
-snapshots that checkout like any other nested clone.
-
-Neither is a tagged directory that holds a file its tool did not write, such as a
-scratch crate or a note in `target/`: Git ignores it, so it shows as neither
-uncommitted nor unpushed and may be the only copy. Known are the names Cargo
-writes into a target directory, its registry cache and a Python virtual
-environment (`scripts/lib/tagged-output.mjs`); anything else counts as such a
-file. An executable or library without a hash in its name (`debug/rescue`) counts
-as Cargo's only when that crate was built there, and rustdoc's `doc/` always
-counts as somebody's. Inside such a directory a cache name proves nothing either:
-`target/coverage` is kept by the sweep and archived by retirement.
-
-What this cannot see is a file the tool wrote and somebody edited or replaced
-afterwards: a dependency's source in the registry or a virtual environment, or a
-file inside a build unit (`build/<crate>-<hash>/out`). Those count as regenerable,
-like `node_modules`. Named caches elsewhere (`coverage`, `node_modules`) are
-regenerable by name, notes in them included; all but `node_modules` are kept when
-they hold a Git checkout.
-
-The sweep measures a cache first, then checks its owner, looks inside it again and
-checks the owner once more, directly before deleting it. A file written, or a turn
-started, after those last checks and before the deletion reaches it is not
-protected.
-
-The sweep leaves a directory with such a file in place at every idle time, drops only
-pure build output nested inside it, and logs `disk retention kept build output`
-with `keptBuildOutput` naming the first file (`build-output-holds-other-files`
-when nothing else was droppable in the 12-hour to 3-day window). Retirement
-archives the whole directory as ignored data, or refuses with
-`ignored_data_too_large`, naming the file. Move the file out to free the space. A
-directory that cannot be read is kept and the decision recorded as failed.
-
-In the 12-hour to 3-day
+snapshots that checkout like any other nested clone. In the 12-hour to 3-day
 window, a workspace without tagged build output is kept (`no-build-output`), so
 only workspaces that actually free space get a decision.
 

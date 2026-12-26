@@ -13,15 +13,9 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { measureBucket } from './disk-guard.js';
-import {
-  ALLOWED_GIT_CONFIG,
-  SAFE_GIT_OPTIONS,
-  isPublishedRemoteUrl,
-} from '../scripts/lib/git-safe-config.mjs';
-import { findForeignEntry } from '../scripts/lib/tagged-output.mjs';
 import { createLogger, type Logger } from './logger.js';
 import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
@@ -83,6 +77,21 @@ const MAX_PATCH_BYTES = 256 * 1024 * 1024;
 const MAX_NESTING = 3;
 const GIT_TIMEOUT_MS = 120_000;
 
+/** Repository-local config keys that cannot make our Git commands execute a
+ * program. Anything else (filter.*, diff.*.textconv, include*, credential.*,
+ * core.sshCommand, ...) refuses automatic retirement. */
+const ALLOWED_CONFIG = [
+  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|quotepath|checkstat|trustctime|longpaths|sharedrepository|commentchar|commentstring|abbrev|compression|loosecompression|bigfilethreshold|splitindex|untrackedcache|preloadindex|fsyncmethod|sparsecheckout|sparsecheckoutcone|worktree)$/,
+  // Overridden on every invocation by SAFE (hooks off, fsmonitor off).
+  /^core\.(hookspath|fsmonitor)$/,
+  /^extensions\.(worktreeconfig|objectformat|partialclone|preciousobjects|refstorage)$/,
+  /^remote\..+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|promisor|partialclonefilter|gh-resolved|mirror|skipdefaultupdate|skipfetchall)$/,
+  /^branch\..+\.[a-z0-9-]+$/,
+  /^(user\.(name|email)|init\.defaultbranch|commit\.gpgsign|tag\.gpgsign|rerere\.enabled)$/,
+  /^(pull|push|fetch|merge|rebase|status|log|index|feature|pack|advice|color|lfs|maintenance|gc|worktree|gui|column|help|blame|grep|clean|rerere)\.[a-z0-9-]+$/,
+  /^diff\.(algorithm|renames|colormoved|mnemonicprefix|noprefix|renamelimit|submodule)$/,
+];
+
 /** The subset of `paths` (relative to `repository`) that Git ignores. Tracked
  * paths are never reported, even when an ignore pattern matches them. */
 export async function gitIgnoredDirectories(
@@ -98,7 +107,9 @@ export async function gitIgnoredDirectories(
   return paths.filter((path) => ignored.has(path));
 }
 
-export { isPublishedRemoteUrl };
+export function isPublishedRemoteUrl(url: string): boolean {
+  return /^(https?|ssh|git):\/\/[^/]/i.test(url) || /^[\w.-]+@[\w.-]+:[^/]/.test(url);
+}
 
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -115,6 +126,7 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   if (!extra.GIT_INDEX_FILE) delete env.GIT_INDEX_FILE;
   return env;
 }
+const SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '--no-pager'];
 
 function git(
   cwd: string,
@@ -124,7 +136,7 @@ function git(
   return new Promise((done, fail) => {
     const child = execFile(
       'git',
-      ['-C', cwd, ...SAFE_GIT_OPTIONS, ...args],
+      ['-C', cwd, ...SAFE, ...args],
       {
         encoding: 'utf8',
         maxBuffer: 64 * 1024 * 1024,
@@ -169,7 +181,7 @@ async function gitToFile(
   const handle = await open(file, 'wx', 0o600);
   try {
     return await new Promise<number>((done, fail) => {
-      const child = spawn('git', ['-C', cwd, ...SAFE_GIT_OPTIONS, ...args], {
+      const child = spawn('git', ['-C', cwd, ...SAFE, ...args], {
         env: gitEnv(env),
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: GIT_TIMEOUT_MS,
@@ -258,10 +270,9 @@ const CACHEDIR_TAG_MAX_BYTES = 4096;
  * directory is not treated as a cache. */
 const TAGGED_SCAN_LIMIT = 200_000;
 
-/** The first `.git` (directory, or file of a linked worktree) at or below
- * `directory`, without following symlinks. Past the bound it is undecided, and
- * the entry reached is returned: nothing is proven then. */
-async function findGitMetadata(directory: string): Promise<string | undefined> {
+/** Whether any `.git` (directory, or file of a linked worktree) exists at or
+ * below `directory`, without following symlinks. Undecided past the bound. */
+async function holdsGitMetadata(directory: string): Promise<boolean> {
   let visited = 0;
   const pending = [directory];
   while (pending.length) {
@@ -274,46 +285,33 @@ async function findGitMetadata(directory: string): Promise<string | undefined> {
       },
     );
     for (const entry of entries) {
-      if (++visited > TAGGED_SCAN_LIMIT || entry.name === '.git') return join(current, entry.name);
+      if (++visited > TAGGED_SCAN_LIMIT || entry.name === '.git') return true;
       if (entry.isDirectory()) pending.push(join(current, entry.name));
     }
   }
-  return undefined;
+  return false;
 }
 
-/** Whether a directory is regenerable output its build tool tagged, such as
- * Cargo's `target/`. Callers still require Git to ignore it before treating it as
- * a cache. A missing or invalid tag is not a cache, nor is a tagged directory
- * that holds a Git checkout anywhere inside it, or a file its tool did not write
- * (`checkout`, `foreign`: the first one found). Either may be the only copy of some work, and
- * Git does not report it, so inspection walks the directory like other ignored
- * data. Other read failures throw, so the caller's decision fails visibly. */
-export async function inspectTaggedDirectory(
-  directory: string,
-): Promise<{ regenerable: boolean; foreign?: string; checkout?: string }> {
+/** A directory its build tool tagged as regenerable output, such as Cargo's
+ * `target/`. Callers still require Git to ignore it before treating it as a
+ * cache. A missing or invalid tag is not a cache, nor is a tagged directory
+ * that holds a Git checkout anywhere inside it (it may hold unpublished work;
+ * inspection then walks it like other ignored data). Other read failures
+ * throw, so the caller's decision fails visibly. */
+export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
   const tag = join(directory, 'CACHEDIR.TAG');
   let info;
   try {
     info = await lstat(tag);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { regenerable: false };
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
     throw error;
   }
-  if (
-    !info.isFile() ||
-    info.size > CACHEDIR_TAG_MAX_BYTES ||
-    !(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)
-  )
-    return { regenerable: false };
-  const checkout = await findGitMetadata(directory);
-  if (checkout) return { regenerable: false, checkout };
-  const foreign = await findForeignEntry(directory);
-  return foreign ? { regenerable: false, foreign } : { regenerable: true };
+  if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
+  if (!(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)) return false;
+  return !(await holdsGitMetadata(directory));
 }
-
-export const isTaggedCacheDirectory = async (directory: string): Promise<boolean> =>
-  (await inspectTaggedDirectory(directory)).regenerable;
 
 function isRegenerable(relativePath: string): boolean {
   const parts = relativePath.split('/').filter(Boolean);
@@ -322,15 +320,6 @@ function isRegenerable(relativePath: string): boolean {
     REGENERABLE_DIRECTORY_NAMES.has(name) ||
     (parts.at(-2) === '.mitzo-devtools' && REGENERABLE_DEVTOOLS.has(name))
   );
-}
-/** The first Git checkout in a directory that is a cache by name (`coverage`):
- * it may be unpublished work. Not looked for in `node_modules`, which npm itself
- * replaces, nor in Mitzo's own `.mitzo-devtools`, where tests keep fixtures. */
-export async function findCheckoutInCache(directory: string): Promise<string | undefined> {
-  const name = basename(directory);
-  return name === 'node_modules' || !REGENERABLE_DIRECTORY_NAMES.has(name)
-    ? undefined
-    : findGitMetadata(directory);
 }
 /** The regenerable directory containing `relativePath`, if any. */
 function regenerablePrefix(relativePath: string): string | undefined {
@@ -535,7 +524,7 @@ export async function inspectGitWorkspace(
     ).stdout.split('\n'))
       if (key) configKeys.add(key.toLowerCase());
   const unsafe = [...configKeys].filter(
-    (key) => !ALLOWED_GIT_CONFIG.some((pattern) => pattern.test(key)),
+    (key) => !ALLOWED_CONFIG.some((pattern) => pattern.test(key)),
   );
   if (unsafe.length || [...configKeys].some((key) => key.startsWith('submodule.')))
     return refusal(
@@ -655,7 +644,6 @@ export async function inspectGitWorkspace(
   const ignoredFiles: string[] = [];
   const fingerprintFiles: string[] = [];
   let ignoredBytes = 0;
-  let foreign: string | undefined;
   const statFingerprint = async (relativePath: string) => {
     const info = await lstat(join(directory, relativePath)).catch(() => undefined);
     fingerprintFiles.push(
@@ -663,40 +651,21 @@ export async function inspectGitWorkspace(
     );
     return info;
   };
-  const walkIgnored = async (relativePath: string, mixed: boolean): Promise<void> => {
+  const walkIgnored = async (relativePath: string): Promise<void> => {
     const entries = await readdir(join(directory, relativePath), { withFileTypes: true });
     for (const entry of entries) {
       const child = relativePath ? `${relativePath}/${entry.name}` : entry.name;
-      await visitIgnored(
-        child,
-        entry.isDirectory(),
-        entry.isFile() || entry.isSymbolicLink(),
-        mixed,
-      );
+      await visitIgnored(child, entry.isDirectory(), entry.isFile() || entry.isSymbolicLink());
     }
   };
-  /** `mixed`: inside build output that holds anything its tool did not write, where
-   * a name such as `coverage` proves nothing. */
-  const visitIgnored = async (
-    relativePath: string,
-    isDirectory: boolean,
-    isData: boolean,
-    mixed = false,
-  ) => {
-    if (
-      !mixed &&
-      isRegenerable(relativePath) &&
-      !(isDirectory && (await findCheckoutInCache(join(directory, relativePath))))
-    )
-      return;
+  const visitIgnored = async (relativePath: string, isDirectory: boolean, isData: boolean) => {
+    if (isRegenerable(relativePath)) return;
     const name = relativePath.split('/').at(-1)!;
     if (isDirectory) {
       // Tagged build output (Cargo's target/) is regenerated, never archived.
-      const tagged = await inspectTaggedDirectory(join(directory, relativePath));
-      if (tagged.regenerable) return;
-      foreign ??= tagged.foreign && relative(directory, tagged.foreign);
+      if (await isTaggedCacheDirectory(join(directory, relativePath))) return;
       if (await exists(join(directory, relativePath, '.git'))) nestedPaths.push(relativePath);
-      else await walkIgnored(relativePath, mixed || !!(tagged.foreign ?? tagged.checkout));
+      else await walkIgnored(relativePath);
       return;
     }
     if (!isData || IGNORED_FILE_NAMES.has(name)) return;
@@ -706,8 +675,7 @@ export async function inspectGitWorkspace(
     if (ignoredFiles.length > MAX_IGNORED_FILES || ignoredBytes > MAX_IGNORED_BYTES)
       throw new GitRetirementError(
         'ignored_data_too_large',
-        'Ignored files that are not regenerable caches exceed the retirement limit' +
-          (foreign ? `; build output holds a file its tool did not write: ${foreign}` : ''),
+        'Ignored files that are not regenerable caches exceed the retirement limit',
       );
   };
   try {
