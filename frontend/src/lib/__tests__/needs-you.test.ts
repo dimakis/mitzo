@@ -5,6 +5,8 @@ import {
   entryFromSeatItem,
   formatAge,
   formatExpiry,
+  needsYouType,
+  rotateFailure,
   respondFailureCopy,
   resumeOutcomeCopy,
   sortNeedsYou,
@@ -226,6 +228,99 @@ describe('ordering and time copy', () => {
     expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
     expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
     expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});
+
+describe('rotateFailure', () => {
+  it('says "not started" for every definite refusal, keeping the stable code', () => {
+    expect(
+      rotateFailure(409, { code: 'worker_rotation_conflict', message: 'No current login.' }),
+    ).toEqual({ code: 'worker_rotation_conflict', text: 'Not started: No current login.' });
+    expect(
+      rotateFailure(404, {
+        code: 'seat_not_found',
+        message: 'This chat is not a worker of the seat',
+      }),
+    ).toEqual({
+      code: 'seat_not_found',
+      text: 'Not started: This chat is not a worker of the seat',
+    });
+    expect(rotateFailure(503, { status: 'failed', code: 'seat_rotation_unavailable' })).toEqual({
+      code: 'seat_rotation_unavailable',
+      text: 'Not started: worker rotation isn’t available right now (seat_rotation_unavailable).',
+    });
+  });
+
+  it('never renders a non-string message, and keeps uncertainty only for a lost reply', () => {
+    expect(rotateFailure(409, { code: 'seat_archived', message: { nested: true } }).text).toBe(
+      'Not started (seat_archived).',
+    );
+    expect(rotateFailure(403, {})).toEqual({
+      code: 'http_403',
+      text: 'Sign in again to rotate this worker.',
+    });
+    expect(rotateFailure(0, undefined)).toEqual({
+      code: 'no_response',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
+    // An error page without a stable code: the server's state is unknown.
+    expect(rotateFailure(500, 'Internal Server Error')).toEqual({
+      code: 'http_500',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
+    // The catch-all 503 may come after the rotation was planned: uncertain, not refused.
+    expect(rotateFailure(503, { status: 'failed', code: 'seat_store_unavailable' })).toEqual({
+      code: 'seat_store_unavailable',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
+    expect(rotateFailure(502, { code: 'telos_unavailable', message: 'Telos is down' }).text).toBe(
+      'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    );
+  });
+});
+
+describe('worker rotation items', () => {
+  const due = (path = '/api/seats/mitzo/workers/w1/rotate') =>
+    seatItemFixture(now, {
+      id: 'worker-rotation-due:mitzo:w1',
+      kind: 'worker_rotation_due',
+      title: 'Worker due to rotate',
+      detail: 'context 68% (rule: 65%).',
+      relation: 'worker',
+      chat: { id: 'w1', title: 'Land #1518', href: '/chat/w1' },
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      rotate: { method: 'POST', path },
+    });
+
+  it('offers Rotate now on the seat route only', () => {
+    expect(entryFromSeatItem(due(), new Map())).toMatchObject({
+      kind: 'worker_rotation_due',
+      where: 'Land #1518',
+      target: '/chat/w1',
+      rotate: { path: '/api/seats/mitzo/workers/w1/rotate' },
+    });
+    expect(entryFromSeatItem(due('https://evil.example/rotate'), new Map()).rotate).toBe(undefined);
+    expect(entryFromSeatItem(due('/api/seats/mitzo/remove'), new Map()).rotate).toBe(undefined);
+  });
+
+  it('shows a Telos reassignment as a Workers item without an action', () => {
+    const entry = entryFromSeatItem(
+      seatItemFixture(now, {
+        id: 'worker-telos-reassign:mitzo:r1',
+        kind: 'worker_telos_reassign',
+        title: 'Reassign a rotated worker’s Telos item',
+        detail: 'Rotation leaves Telos item 9023 with w1.',
+        relation: 'worker',
+        chat: { id: 'w2', title: null, href: '/chat/w2' },
+        respond: null,
+      }),
+      new Map(),
+    );
+    expect(entry).toMatchObject({ kind: 'worker_telos_reassign', target: '/chat/w2' });
+    expect(entry.rotate).toBe(undefined);
+    expect(needsYouType(entry)).toBe('Workers');
   });
 });
 

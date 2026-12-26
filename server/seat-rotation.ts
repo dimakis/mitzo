@@ -10,6 +10,7 @@ import {
   SEAT_WORKER_ROTATIONS_IN_FLIGHT,
   seatHandoverId,
   STORED_SEAT_LEDGERS,
+  SEAT_CLAUDE_WORKER_COMPACTIONS,
   type NeedsYouItem,
   type SeatRecord,
   type SeatWorkerFlushOutcome,
@@ -21,6 +22,7 @@ import {
   type SeatRotationTrigger,
   type SeatSnapshotReceipt,
   type SeatTerm,
+  type SeatWorkerRotationStatus,
 } from '@mitzo/protocol';
 import {
   SeatError,
@@ -47,10 +49,16 @@ export const SEAT_PR_WATCH_MOVE_GRACE_MS = 30 * 60_000;
 
 /** What Mitzo can observe about the term chat, without reading its transcript. */
 export interface SeatTermObservation {
-  /** Context use (0..1); null when not reported. */
+  /** Context use (0..1) of the limit the meters show: where the chat's runtime
+   * compacts, else the model window; null when not reported. */
   context: number | null;
+  /** The chat runs on the Claude SDK (its first compaction rotates a worker). */
+  claude?: boolean;
   /** A compaction has happened in this chat since the term started. */
   compacted: boolean;
+  /** Completed compactions since the term (or worker generation) started;
+   * null or absent when the runtime does not report them (Codex). */
+  compactions?: number | null;
   /** A turn is running or waiting for an approval: not a check-in boundary. */
   busy: boolean;
   /** The term's turn has had an unconfirmed outcome since this time. */
@@ -157,6 +165,9 @@ export type SeatWorkerFlushState =
   'absent' | 'pending' | 'running' | 'settled' | 'failed' | 'uncertain' | 'refused';
 
 export interface SeatWorkerRotationPorts {
+  /** When automatic worker rotation was first switched on. Earlier compactions
+   * never count, so switching it on does not rotate every compacted worker. */
+  activatedAt?: number;
   /** What a successor would continue (no transcript is read). */
   facts(chatId: string): {
     chatExists: boolean;
@@ -184,6 +195,10 @@ export interface SeatWorkerRotationPorts {
   /** Close a prepared successor chat that ran nothing (its rotation was
    * superseded or deferred) through the ordinary close path, not removal. */
   closeChat(chatId: string, reason: string): void;
+  /** Close a retired predecessor's runtime once its moves landed, through the
+   * ordinary close path (not removal: its transcript stays readable). Only
+   * called while it runs no turn; idempotent. */
+  closePredecessor(chatId: string, reason: string): void;
 }
 
 interface FrozenPlan {
@@ -211,6 +226,8 @@ export class SeatRotationFailure extends Error {
 
 /** A held worker is named in Needs you once its hold has lasted this long. */
 export const WORKER_HELD_NEEDS_YOU_MS = 15 * 60_000;
+/** How long Needs you asks to reassign a rotated worker's Telos item. */
+export const SEAT_WORKER_TELOS_REASSIGN_MS = 24 * 60 * 60_000;
 
 /**
  * Needs you: one item per worker held for its rotation for 15 min or more
@@ -263,6 +280,11 @@ export function heldWorkerItems(input: {
   });
 }
 
+/** A rotation already open for this worker needs no Rotate tap. */
+function hasOpenRotation(worker: SeatWorkerRotationStatus) {
+  return !!worker.rotation && !['completed', 'superseded'].includes(worker.rotation.state);
+}
+
 /** Stable UUID-shaped id derived from a seed (deterministic retries). */
 export function derivedUuid(seed: string) {
   const hex = createHash('sha256').update(seed).digest('hex');
@@ -275,10 +297,26 @@ export function derivedUuid(seed: string) {
  *
  * - Stuck: SEAT_STUCK_ROTATION_MS after the turn became stuck, regardless of
  *   anything else. The stuck turn is never retried.
- * - Context at the seat's threshold (65% by default), or a compaction already happened: at the next check-in
+ * - Context at the seat's threshold (65% by default) of the point where the
+ *   chat's runtime compacts, or a compaction already happened: at the next check-in
  *   boundary (the term idle), once the term has run SEAT_MIN_TERM_MS. From the
  *   compaction guard (85%) the minimum term length no longer holds it back.
  */
+/** Worker-only rotation inputs (docs/features/worker-rotation.md). */
+export interface WorkerRotationOptions {
+  /** A called landing holds the context trigger up to the guard. */
+  landing: boolean;
+  /** Completed compactions in one generation that make it due (`workerCompactionLimit`). */
+  compactionLimit: number;
+}
+
+export function workerCompactionLimit(
+  seat: Pick<SeatRecord, 'workerRotation'>,
+  observation: Pick<SeatTermObservation, 'claude'> | null,
+): number {
+  return observation?.claude ? SEAT_CLAUDE_WORKER_COMPACTIONS : seat.workerRotation.compactions;
+}
+
 export function rotationDue(input: {
   observation: SeatTermObservation;
   /** When the term started, or (workers) when this worker's generation started. */
@@ -293,7 +331,7 @@ export function rotationDue(input: {
    * rotated (decision 7), and a called landing holds the context trigger up to
    * the guard. Absent for terms, whose behaviour is unchanged.
    */
-  worker?: { landing: boolean };
+  worker?: WorkerRotationOptions;
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
@@ -317,7 +355,7 @@ function automaticRotationDue(input: {
   termStartedAt: number;
   now: number;
   policy?: SeatRotationPolicy;
-  worker?: { landing: boolean };
+  worker?: WorkerRotationOptions;
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
@@ -339,13 +377,20 @@ function automaticRotationDue(input: {
       : { trigger: null, reason: 'turn stuck', rotatesAt, waiting: null };
   }
   const context = o.context ?? 0;
-  const due = context >= threshold || o.compacted;
+  // A term rotates after its first compaction; a worker once this generation
+  // reaches the seat's compaction limit (an unreported count never fires it).
+  const limit = input.worker?.compactionLimit;
+  const compacted =
+    limit === undefined ? o.compacted : o.compactions != null && o.compactions >= limit;
+  const due = context >= threshold || compacted;
   if (!due) return { trigger: null, reason: 'not due', rotatesAt: null, waiting: null };
   const trigger: SeatRotationTrigger = context >= threshold ? 'context' : 'compaction';
   const reason =
     trigger === 'context'
       ? `context ${Math.round(context * 100)}% (rule: ${Math.round(threshold * 100)}%)`
-      : 'a context compaction happened';
+      : limit === undefined
+        ? 'a context compaction happened'
+        : `${o.compactions} compaction${o.compactions === 1 ? '' : 's'} in this generation (rule: ${limit})`;
   if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
   // A called landing keeps its worker until the guard; a compaction has already
   // lost landing detail, so it rotates anyway (the handover carries `landing`).
@@ -462,6 +507,9 @@ export class SeatRotationService {
       for (const rotation of this.ports.seats.openRotations()) await this.advance(rotation.id);
       for (const rotation of this.ports.seats.prWatchPendingRotations())
         this.retryPrWatch(rotation);
+      if (this.ports.workers)
+        for (const rotation of this.ports.seats.predecessorClosePendingRotations())
+          this.closePredecessor(rotation);
       seats = this.ports.seats.seats();
     } catch (error) {
       log.error('Seat rotation tick failed', {
@@ -648,6 +696,11 @@ export class SeatRotationService {
    * nothing); it resolves once the worker can launch.
    */
   private launchable(seatId: string, chatId: string): boolean {
+    return this.launchBlocker(seatId, chatId) === null;
+  }
+
+  /** Why the successor cannot launch now (null: it can); see `launchable`. */
+  private launchBlocker(seatId: string, chatId: string): SeatRotationFailure | null {
     const key = `worker-rotation-unavailable-${chatId}`.slice(0, 160);
     let failure: SeatRotationFailure | null = null;
     if (!this.ports.authority(seatId, [chatId]))
@@ -681,10 +734,10 @@ export class SeatRotationService {
           },
           'Mitzo worker rotation',
         );
-      return true;
+      return null;
     }
     // Already reported for this cause: nothing to write or log again.
-    if (open && String(open.data.cause ?? '').startsWith(failure.code)) return false;
+    if (open && String(open.data.cause ?? '').startsWith(failure.code)) return failure;
     log.warn('Worker rotation cannot launch a successor; not rotating', {
       stage: 'worker_rotation_preflight',
       code: failure.code,
@@ -705,7 +758,7 @@ export class SeatRotationService {
       },
       'Mitzo worker rotation',
     );
-    return false;
+    return failure;
   }
 
   /** Due state for one worker row, or null when it is not eligible or not observable. */
@@ -715,8 +768,28 @@ export class SeatRotationService {
     landing: boolean,
     policy: SeatRotationPolicy,
   ) {
+    return this.assessWorker(seat, chatId, landing, policy).due;
+  }
+
+  /** The worker's observation (for the meters, even when ineligible) and its due state. */
+  /** Compactions count from here: the generation's start, or the activation. */
+  private workerCompactionsSince(generationStartedAt: number): number {
+    return Math.max(generationStartedAt, this.ports.workers?.activatedAt ?? 0);
+  }
+
+  private assessWorker(
+    seat: SeatRecord,
+    chatId: string,
+    landing: boolean,
+    policy: SeatRotationPolicy,
+  ): { observation: SeatTermObservation | null; due: ReturnType<typeof rotationDue> | null } {
     const seats = this.ports.seats;
-    const facts = this.ports.workers!.facts(chatId);
+    const generation = seats.workerGeneration(seat.id, chatId);
+    const facts = this.ports.workers?.facts(chatId);
+    // A chat that is gone is never observed (its read would fail every tick).
+    if (facts && !facts.chatExists) return { observation: null, due: null };
+    const observation = this.observe(chatId, this.workerCompactionsSince(generation.startedAt));
+    if (!facts) return { observation, due: null };
     const latest = seats.latestWorkerRotation(chatId);
     const eligibility = workerEligibility({
       ...facts,
@@ -727,17 +800,17 @@ export class SeatRotationService {
         .entries.filter((row) => row.data.ownerChatId === chatId).length,
       now: this.now(),
     });
-    if (!eligibility.eligible) return null;
-    const generation = seats.workerGeneration(seat.id, chatId);
-    const observation = this.observe(chatId, generation.startedAt);
-    if (!observation) return null;
-    return rotationDue({
+    if (!eligibility.eligible || !observation) return { observation, due: null };
+    return {
       observation,
-      termStartedAt: generation.startedAt,
-      now: this.now(),
-      policy,
-      worker: { landing },
-    });
+      due: rotationDue({
+        observation,
+        termStartedAt: generation.startedAt,
+        now: this.now(),
+        policy,
+        worker: { landing, compactionLimit: workerCompactionLimit(seat, observation) },
+      }),
+    };
   }
 
   private planWorker(
@@ -920,21 +993,34 @@ export class SeatRotationService {
       return false;
     };
     if (!row) return end('worker_rotation_conflict', 'The worker left the seat while deferred.');
-    if (seat.workerRotation.mode !== 'auto')
-      return end(
-        'worker_rotation_policy',
-        `The seat's worker rotation is ${seat.workerRotation.mode} now.`,
-      );
-    const due = this.evaluateWorker(seat, rotation.fromChatId, !!row.data.landing, {
-      mode: seat.workerRotation.mode,
-      contextPercent: seat.workerRotation.contextPercent,
-    });
-    // No longer eligible, or not due at all: the rotation ends.
-    if (!due || (!due.trigger && !due.waiting))
-      return end('worker_rotation_not_due', 'The worker was no longer due to rotate.');
+    // The operator started it (Rotate worker): it stands under any policy and
+    // whether or not the worker is due; only its row, safety and launch count.
+    const operator = rotation.trigger === 'manual';
+    let wait: boolean;
+    if (operator) {
+      const refusal = this.operatorRefusal(seat, rotation.fromChatId);
+      if (refusal) return end('worker_rotation_conflict', refusal.message);
+      // A running turn (or an unreadable one) waits; the flush never starts mid-turn.
+      const observation = this.observe(rotation.fromChatId, rotation.createdAt);
+      wait = !observation || observation.busy;
+    } else {
+      if (seat.workerRotation.mode !== 'auto')
+        return end(
+          'worker_rotation_policy',
+          `The seat's worker rotation is ${seat.workerRotation.mode} now.`,
+        );
+      const due = this.evaluateWorker(seat, rotation.fromChatId, !!row.data.landing, {
+        mode: seat.workerRotation.mode,
+        contextPercent: seat.workerRotation.contextPercent,
+      });
+      // No longer eligible, or not due at all: the rotation ends.
+      if (!due || (!due.trigger && !due.waiting))
+        return end('worker_rotation_not_due', 'The worker was no longer due to rotate.');
+      wait = !due.trigger;
+    }
     // Still due but waiting (a running turn, a called landing, too young),
     // or its successor cannot launch yet: stay deferred and check again later.
-    if (!due.trigger || !this.launchable(seat.id, rotation.fromChatId)) {
+    if (wait || !this.launchable(seat.id, rotation.fromChatId)) {
       const counted = seats.updateRotation(rotation.id, 'deferred', { attempt: true });
       seats.updateRotation(rotation.id, 'deferred', {
         nextAttemptAt: this.now() + this.deferralDelay(counted),
@@ -1481,6 +1567,234 @@ export class SeatRotationService {
    * releases its hold at once. A committed rotation (the successor is already
    * the worker) cannot be cancelled.
    */
+  /**
+   * Rotate worker (Seat info, or the Needs you item of a due manual rotation):
+   * the operator starts it now, due or not, under any worker policy (`off`
+   * only stops automatic evaluation). Their login becomes the seat's rotation
+   * authority. Idempotent: an open rotation is returned, never doubled. A
+   * successor that cannot launch is refused before any flush or hold.
+   */
+  rotateWorkerNow(seatId: string, chatId: string, auth: AuthSession): SeatRotation {
+    const seats = this.ports.seats;
+    const seat = seats.seat(seatId);
+    if (!this.ports.workers)
+      throw new SeatError('worker_rotation_conflict', 'Worker rotation is not enabled', {
+        seat: seatId,
+        cause: 'worker_rotation_disabled',
+      });
+    if (seat.archivedAt !== null)
+      throw new SeatError('seat_archived', 'This seat is archived', { seat: seatId });
+    if (!seats.ledger(seatId, 'workers').entries.some((row) => row.key === chatId))
+      throw new SeatError('seat_not_found', 'This chat is not a worker of the seat', {
+        seat: seatId,
+        chatId,
+      });
+    seats.setRotationAuthority(seatId, auth);
+    const open = seats.openWorkerRotation(chatId);
+    if (open) {
+      if (open.nextAttemptAt !== null)
+        seats.updateRotation(open.id, open.state, { nextAttemptAt: null });
+      void this.advance(open.id);
+      return seats.rotation(open.id);
+    }
+    const refusal = this.operatorRefusal(seat, chatId);
+    if (refusal)
+      throw new SeatError('worker_rotation_conflict', refusal.message, {
+        seat: seatId,
+        chatId,
+        cause: refusal.cause,
+      });
+    const blocker = this.launchBlocker(seatId, chatId);
+    if (blocker)
+      throw new SeatError('worker_rotation_conflict', blocker.message, {
+        seat: seatId,
+        chatId,
+        cause: blocker.code,
+      });
+    const rotation = this.planWorker(seatId, chatId, 'manual', 'started by the operator');
+    if (!rotation)
+      throw new SeatError('worker_rotation_conflict', 'This worker already has a successor', {
+        seat: seatId,
+        chatId,
+      });
+    void this.advance(rotation.id);
+    return rotation;
+  }
+
+  /**
+   * What an operator's Rotate must still respect (decision 7 and the
+   * eligibility rule): never a chat that holds a term anywhere, is gone or
+   * hidden, or already retired. Only "nothing pending" is waived for a tap.
+   */
+  private operatorRefusal(
+    seat: SeatRecord,
+    chatId: string,
+  ): { cause: string; message: string } | null {
+    const seats = this.ports.seats;
+    const facts = this.ports.workers!.facts(chatId);
+    const eligibility = workerEligibility({
+      ...facts,
+      termAnywhere: seats.chatMembership(chatId).memberships.some((m) => m.role === 'term'),
+      retired: seats.latestWorkerRotation(chatId)?.state === 'completed',
+      ownedMergeQueueRows: 0,
+      now: this.now(),
+    });
+    if (eligibility.eligible || eligibility.reason === 'nothing_pending') return null;
+    const messages: Record<string, string> = {
+      chat_missing: 'This worker chat no longer exists or is hidden.',
+      term: 'This chat holds a seat term; terms rotate through the seat, not as workers.',
+      retired: 'This worker was already rotated.',
+    };
+    log.info('Operator worker rotation refused', {
+      stage: 'worker_rotation_start',
+      code: `worker_rotation_${eligibility.reason}`,
+      seatId: seat.id,
+      chatId,
+    });
+    return {
+      cause: eligibility.reason,
+      message: messages[eligibility.reason] ?? 'This worker cannot rotate.',
+    };
+  }
+
+  /**
+   * Every worker of the seat with its meters, due state and rotation. One
+   * observation per worker; an unreadable worker is reported as `unavailable`
+   * (logged) and never hides its peers.
+   */
+  workerStatus(seatId: string): SeatWorkerRotationStatus[] {
+    const seats = this.ports.seats;
+    const seat = seats.seat(seatId);
+    return seats
+      .ledger(seatId, 'workers')
+      .entries.map((row) => this.workerStatusOf(seat, row.key, !!row.data.landing));
+  }
+
+  private workerStatusOf(
+    seat: SeatRecord,
+    chatId: string,
+    landing: boolean,
+  ): SeatWorkerRotationStatus {
+    const seats = this.ports.seats;
+    let rotation: SeatRotation | null = null;
+    try {
+      rotation = seats.openWorkerRotation(chatId) ?? seats.latestWorkerRotation(chatId);
+      const policy = seat.workerRotation;
+      const mode = policy.mode;
+      const assessed =
+        mode === 'off' || !this.ports.workers
+          ? {
+              observation: this.observe(
+                chatId,
+                this.workerCompactionsSince(seats.workerGeneration(seat.id, chatId).startedAt),
+              ),
+              due: undefined,
+            }
+          : this.assessWorker(seat, chatId, landing, {
+              mode,
+              contextPercent: policy.contextPercent,
+            });
+      const due = assessed.due;
+      return {
+        chatId,
+        context: assessed.observation?.context ?? null,
+        compactions: assessed.observation?.compactions ?? null,
+        compactionLimit: workerCompactionLimit(seat, assessed.observation),
+        trigger: due?.trigger ?? null,
+        reason: due && due.reason !== 'not due' ? due.reason : null,
+        waiting: due === null ? 'ineligible' : (due?.waiting ?? null),
+        rotation,
+      };
+    } catch (error) {
+      log.error('Worker rotation status unavailable', {
+        stage: 'worker_rotation_status',
+        code: error instanceof SeatError ? error.code : 'worker_rotation_status_unavailable',
+        seatId: seat.id,
+        chatId,
+        err: error,
+      });
+      return {
+        chatId,
+        context: null,
+        compactions: null,
+        trigger: null,
+        reason: 'Worker state could not be read.',
+        waiting: 'unavailable',
+        rotation,
+      };
+    }
+  }
+
+  /**
+   * Seat-derived Needs you items: a worker due under a manual policy (Rotate
+   * now), and for a day after a rotation, a Telos item still naming the
+   * predecessor (decision 6: the operator reassigns it through the reviewed
+   * replace-owner flow; rotation never moves Telos ownership itself).
+   * `unavailable`: a worker could not be read (logged in workerStatus), so
+   * its item may be missing; Needs you names the source instead of hiding it.
+   */
+  dueWorkerItems(seatId: string, now: number): { items: NeedsYouItem[]; unavailable: boolean } {
+    const seats = this.ports.seats;
+    const base = `/api/seats/${encodeURIComponent(seatId)}/workers`;
+    // Only a manual policy makes a rotation wait for the operator: skip the
+    // per-worker reads otherwise (Needs you runs on every seat read).
+    const manual = seats.seat(seatId).workerRotation.mode === 'manual';
+    const statuses = manual ? this.workerStatus(seatId) : [];
+    const unavailable = statuses.some((worker) => worker.waiting === 'unavailable');
+    const due = statuses
+      .filter((worker) => worker.waiting === 'manual' && !hasOpenRotation(worker))
+      .map((worker): NeedsYouItem => ({
+        id: `worker-rotation-due:${seatId}:${worker.chatId}`,
+        kind: 'worker_rotation_due',
+        title: 'Worker due to rotate',
+        detail: `${worker.reason ?? 'Due'}. The seat's worker rotation is manual: Rotate now hands its PRs, Watches and timers to a fresh successor.`,
+        relation: 'worker',
+        chat: {
+          id: worker.chatId,
+          title: null,
+          href: `/chat/${encodeURIComponent(worker.chatId)}`,
+        },
+        createdAt: now,
+        ageMs: 0,
+        expiresAt: null,
+        expiresInMs: null,
+        respond: null,
+        inboxHref: null,
+        rotate: { method: 'POST', path: `${base}/${encodeURIComponent(worker.chatId)}/rotate` },
+      }));
+    const rows = seats.ledger(seatId, 'workers').entries;
+    const telos = seats
+      .workerRotationReceipts(seatId)
+      .filter((receipt) => now < receipt.completedAt + SEAT_WORKER_TELOS_REASSIGN_MS)
+      .flatMap((receipt): NeedsYouItem[] => {
+        const itemId = rows.find((row) => row.key === receipt.toChatId)?.data.telosItemId;
+        if (typeof itemId !== 'string') return [];
+        const expiresAt = receipt.completedAt + SEAT_WORKER_TELOS_REASSIGN_MS;
+        return [
+          {
+            id: `worker-telos-reassign:${seatId}:${receipt.rotationId}`,
+            kind: 'worker_telos_reassign',
+            title: 'Reassign a rotated worker’s Telos item',
+            detail: `Rotation leaves Telos item ${itemId} with ${receipt.fromChatId}. If it is still assigned there, reassign it to the successor with the reviewed replace-owner flow (TelosCreateSession, replaceOwner). Handover ${receipt.handoverId}.`,
+            relation: 'worker',
+            chat: {
+              id: receipt.toChatId,
+              title: null,
+              href: `/chat/${encodeURIComponent(receipt.toChatId)}`,
+            },
+            createdAt: receipt.completedAt,
+            ageMs: Math.max(0, now - receipt.completedAt),
+            expiresAt,
+            expiresInMs: Math.max(0, expiresAt - now),
+            respond: null,
+            inboxHref: null,
+            telos: { itemId, fromChatId: receipt.fromChatId, toChatId: receipt.toChatId },
+          },
+        ];
+      });
+    return { items: [...due, ...telos], unavailable };
+  }
+
   cancelWorkerRotation(seatId: string, chatId: string): SeatRotation {
     const seats = this.ports.seats;
     const open = seats.openWorkerRotation(chatId);
@@ -2016,6 +2330,55 @@ export class SeatRotationService {
    * Past SEAT_PR_WATCH_MOVE_GRACE_MS it opens an Incident and keeps retrying;
    * the Incident resolves when the move lands. Never blocks any trigger.
    */
+  /**
+   * Retirement's last step: the predecessor's runtime closes once every move
+   * landed, so a retired chat holds no memory. A running turn is never
+   * stopped (checked again next tick); a failed close is logged and retried.
+   */
+  private closePredecessor(rotation: SeatRotation) {
+    const from = rotation.fromChatId;
+    try {
+      if (!this.ports.workers!.facts(from).chatExists) {
+        // Gone or hidden (removed): nothing runs and nothing is written, so a
+        // deleted chat never comes back as a stub session.
+        this.ports.seats.recordRotationMoves(rotation.id, { predecessorClosedAt: this.now() });
+        log.info('Retired worker chat is gone; nothing to close', {
+          stage: 'worker_rotation_retire',
+          code: 'worker_predecessor_gone',
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          chatId: from,
+        });
+        return;
+      }
+      // Unreadable (null) or running: never close on a guess; next tick retries.
+      const observation = this.observe(from, rotation.createdAt);
+      if (!observation || observation.busy) return;
+      this.ports.workers!.closePredecessor(
+        from,
+        `Rotated to ${rotation.newChatId} (handover ${rotation.handoverId})`,
+      );
+      this.ports.seats.recordRotationMoves(rotation.id, { predecessorClosedAt: this.now() });
+      log.info('Retired worker runtime closed', {
+        stage: 'worker_rotation_retire',
+        code: 'worker_predecessor_closed',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: from,
+        successor: rotation.newChatId,
+      });
+    } catch (error) {
+      log.error('Retired worker runtime could not be closed; retrying', {
+        stage: 'worker_rotation_retire',
+        code: 'worker_predecessor_close_failed',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: from,
+        err: error,
+      });
+    }
+  }
+
   private retryPrWatch(rotation: SeatRotation) {
     const seats = this.ports.seats;
     try {

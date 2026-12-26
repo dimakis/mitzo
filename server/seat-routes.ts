@@ -2,6 +2,8 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import {
   NeedsYouScope,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
   SeatCreateInput,
   SeatLedgerName,
   SeatOrderInput,
@@ -170,7 +172,14 @@ export function seatInvalidBody(error: z.ZodError) {
     code: 'seat_invalid' as const,
     message: issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'Invalid seat',
     ...(field ? { field } : {}),
-    ...(field === 'workerRotation' ? { min: 50, max: 90 } : {}),
+    ...(field === 'workerRotation'
+      ? {
+          min: 50,
+          max: 90,
+          compactionsMin: SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
+          compactionsMax: SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+        }
+      : {}),
     ...(field === 'workerRetirement' ? { min: 30, max: 7 * 24 * 60 } : {}),
   };
 }
@@ -621,11 +630,27 @@ export function seatRouter(deps: SeatRouteDeps) {
     try {
       deps.seats.seat(id);
       const rotation = deps.rotation?.();
+      // Worker state never hides the term's: a failure is flagged, not thrown.
+      let workers: ReturnType<NonNullable<typeof rotation>['workerStatus']> = [];
+      let workersUnavailable = false;
+      try {
+        workers = rotation?.workerStatus(id) ?? [];
+      } catch (error) {
+        workersUnavailable = true;
+        log.error('Worker rotation status unavailable', {
+          stage: 'worker_rotation_status',
+          code: 'worker_rotation_status_unavailable',
+          seatId: id,
+          err: error,
+        });
+      }
       res.json({
         status: rotation?.status(id) ?? null,
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
         workerReceipts: deps.seats.workerRotationReceipts(id),
+        workers,
+        ...(workersUnavailable ? { workersUnavailable: true } : {}),
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
@@ -663,6 +688,24 @@ export function seatRouter(deps: SeatRouteDeps) {
       deps.changed?.(id);
     } catch (error) {
       fail(res, error, 'worker_rotation_cancel', id);
+    }
+  });
+  /** Rotate worker (Seat info, Needs you due item): the operator starts the
+   * worker's rotation now; their login becomes the seat's rotation authority.
+   * Idempotent: an open rotation is returned, not doubled. */
+  router.post('/:id/workers/:chatId/rotate', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const chatId = String(req.params.chatId ?? '');
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    const login = operatorLogin(res);
+    if (!login) return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.status(202).json(rotation.rotateWorkerNow(id, chatId, login));
+      deps.changed?.(id);
+    } catch (error) {
+      fail(res, error, 'worker_rotation_start', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

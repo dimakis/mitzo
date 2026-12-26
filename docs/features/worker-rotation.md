@@ -179,11 +179,54 @@ read. Measured in the PR, not assumed.
 
 ## (b) Trigger and flush
 
+### The basis: the runtime's compaction point
+
+Every context percentage (the meters, the threshold tick, the 65% rules, the 85%
+guard, the rotation reason, AgentCommunication `list`) is measured against one
+limit, `effectiveContextLimit` (`packages/protocol/src/context-usage.ts`): the
+smallest of the point where the chat's own runtime compacts and the model's
+limits. 100% means "compacts now", so a rule below 100% fires first.
+
+Until 26 Dec 2026 the limit was the model's full window. Agent SDK 0.3.354
+(#1690) gave the Claude models a tuned auto-compact window, so the runtime
+compacted at 37% of what the meter showed and seats never reached 65%. Measured
+on 26 Dec 2026 with the real CLI against a fake local API:
+
+| Agent SDK | Model                | Model window | Compacts at | On the old meter |
+| --------- | -------------------- | ------------ | ----------- | ---------------- |
+| 0.3.322   | Opus 5.5             | 1,000,000    | 967,000     | 97%              |
+| 0.3.354   | Opus 5.5             | 1,000,000    | 367,000     | 37%              |
+| 0.3.354   | Opus 5.6, Sonnet 5.6 | 1,000,000    | 367,000     | 37%              |
+
+- **Read, never assumed.** The runtime calls the source of its window
+  `experiment`, so it can differ by version, model and account, and it can move
+  within a chat: a chat whose first request is already large (200,000 tokens in
+  the fake-API runs) gets a raised window, and reports the raised point. A chat
+  that grows turn by turn, resumed for each turn as Mitzo does, stays at 367,000.
+  The query loop asks the live query's context control
+  (`readRuntimeCompactionPoint`, `detail: 'summary'`, answered locally with no
+  model or token-count request) at the first parent response of each turn and
+  after each compaction. It never delays the turn. The point is stored as
+  `tokenLimits.autoCompactThreshold` in `token_update`.
+- **Fallback.** When the runtime reports no point (Codex, open models, automatic
+  compaction off, a failed or invalid answer), the model limits apply as before.
+  A failed read is logged once (`stage: compaction_point`) and keeps the last
+  point reported for the same model.
+- **Deploying it.** A chat keeps its old reading until its next turn on the new
+  release, so existing chats move to the new basis one by one.
+- **Not raised on purpose.** Mitzo does not set `autoCompactWindow`. A larger
+  window would match the old meter, but longer contexts cost more usage.
+- **Upgrades are guarded.** `claude-cli-compaction-point-offline.test.ts` runs
+  the pinned CLI and fails when an SDK upgrade moves the point or changes how
+  compactions are reported. It cannot see a value Anthropic changes remotely;
+  the per-turn read follows that.
+
 ### Seat setting
 
 `SeatRecord.workerRotation: SeatWorkerRotationPolicy | null` (null means the
 default). `SeatWorkerRotationPolicy` is a **separate** strict schema,
-`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. `SeatRotationPolicy`
+`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90, compactions: 1..50}`
+(`compactions` defaults to 10, so a policy stored before it existed keeps working). `SeatRotationPolicy`
 (terms) stays `auto | manual`, so no term can be switched off by accident. The
 default is `{auto, 65}` (decisions 1 and 2).
 
@@ -223,15 +266,34 @@ shows as due, and the operator starts it (see Approval).
 | Trigger      | When                                                                                             |
 | ------------ | ------------------------------------------------------------------------------------------------ |
 | `context`    | `fraction` at or above the seat's `workerRotation.contextPercent`, at an idle boundary           |
-| `compaction` | a completed compaction since the worker's generation started, at an idle boundary                |
+| `compaction` | Claude: 1 compaction; others: the seat's limit (default 10), at an idle boundary                 |
 | `stuck`      | not for workers (decision 7); a stuck worker is shown in its runtime state and Needs you instead |
 | `manual`     | the operator taps Rotate worker (Seat info, or the Needs you item for a due manual rotation)     |
 
+- **Compaction limit, Claude workers: 1** (`SEAT_CLAUDE_WORKER_COMPACTIONS`).
+  The context rule normally rotates them before the runtime compacts, so a
+  compaction means one long turn got there first. Dimitri's rule of 14 Dec 2026
+  ("Even with one compaction we'll start new ones"), relayed by the Mitzo seat
+  (term 16) on 26 Dec; the source message was not read back.
+- **Compaction limit, open-model workers (activation, 22 Dec 2026):** the
+  seat's `compactions` limit in one generation. Open models misreport their context window (Telos S9), so they compact
+  repeatedly while the meter reads 56–82% and the `context` trigger never fires;
+  the count catches them. The default, 10, is the seat's rule
+  `compaction-rotation-symposium-cap-2026-12-18` (Dimitri, 18 Dec 2026: "any
+  worker past 10 compactions rotates at its next boundary"). Codex chats report no compactions (`null`), so
+  only the `context` trigger applies to them. Terms are unchanged.
 - **Idle boundary:** no turn running, no approval pending (`busy` from the same
   observation). A rotation never starts mid-turn.
-- **Generation start:** the worker's registration time, or the moment its
-  predecessor's rotation committed it. Compactions before that never count, so
-  enabling the feature does not rotate every already-compacted worker at once.
+- **One compaction counts once.** Claude reports each one twice: status
+  `success`, then `compact_boundary` with the token counts. The query loop used
+  to store the second report under a new id, so every Claude count was double.
+  It now keeps one id, and `splitCompactionIds` joins the pairs already stored
+  when they are read (the count and the "Context compacted" rows).
+- **Counting starts** at the worker's generation (its registration, or the
+  moment its predecessor's rotation committed it), and never before automatic
+  worker rotation was first switched on (`SeatStore.workerRotationActivatedAt`,
+  recorded once). So switching it on does not rotate every already-compacted
+  worker, which a limit of 1 otherwise would.
 - **Compaction guard:** `max(threshold, 85%)`, the same rule `rotationDue`
   already applies to terms (`guard = Math.max(threshold,
 SEAT_ROTATION_COMPACTION_GUARD)`). For thresholds up to 85 the guard is 85%;
@@ -774,9 +836,22 @@ the same custody operation applies.
    table, the `rotation` author, the read-only guard and the `seatRetired`
    filter landed early, with idle retirement and orphaned-PR hand-over (term 8
    relaying Dimitri, 10 Dec 2026); see "Worker retirement, orphaned PRs and
-   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage and
-   the runtime close remain.
-5. **UI and activation:** Workers meters, Seat info lineage and the Worker
+   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage landed
+   with B1 (#1643); the activation PR adds its end-to-end test (a two-step
+   lineage) and the runtime close: each tick closes the predecessor of a
+   completed worker rotation once every move landed (PR Watch no longer
+   pending) and it runs no turn, through `closePredecessor` (stop the live
+   runtime, mark the chat inactive, `closedBy: 'auto'`; never removal), recorded
+   as `moves.predecessorClosedAt`. #1675's chat retirement fence joins that port
+   when it lands.
+5. **UI and activation:** server side in the activation PR: `workerRotation:
+true` in composition, the compaction limit, `POST
+/api/seats/:id/workers/:chatId/rotate` (Rotate worker; any policy, since
+   `off` only stops automatic evaluation), per-worker status on `GET
+/api/seats/:id/rotation` (`workers`), and the Needs you items
+   `worker_rotation_due` (manual policy) and `worker_telos_reassign` (for 24 h
+   after a rotation whose row carries a Telos item). The UI follows in its own PR.
+   Originally planned: Workers meters, Seat info lineage and the Worker
    rotation editor (mode and threshold, with the bounds and the warning above
    80%), the manual Rotate action and Needs you items (manual rotation, Telos
    reassignment); switch the default to `auto` at 65%. The schema bounds and

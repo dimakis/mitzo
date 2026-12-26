@@ -24,7 +24,7 @@ import type { SessionPromptSeatHooks, SessionPromptService } from './session-pro
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
-import { readChatContext } from './chat-context-reading.js';
+import { readChatContextSince } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -73,9 +73,10 @@ export function seatTermLaunchConfig(
 /**
  * Observe the term without reading its transcript.
  *
- * - context: the latest reported usage over the current model limits (the same
- *   reading the context meters show).
+ * - context: the latest reported usage over the point where the chat's runtime
+ *   compacts, else the model limits (the same reading the context meters show).
  * - compacted: a completed context compaction since the term started.
+ * - compactions: how many completed since then (null when not reported).
  * - stuck: the turn's execution is not terminal and no live runtime can finish
  *   it (or a Stop has not ended it), or a command's dispatch is unconfirmed with
  *   no live owner. Since: the execution's last transition.
@@ -88,10 +89,12 @@ export function observeSeatTerm(
   termStartedAt: number,
 ): SeatTermObservation {
   const meta = events.getSession(chatId);
-  const reading = meta && readChatContext(events, chatId);
+  const reading = meta && readChatContextSince(events, chatId, termStartedAt);
   if (!meta || !reading) throw Error('term_chat_unavailable');
   const context = reading.fraction;
   const compacted = reading.lastCompactedAt !== null && reading.lastCompactedAt >= termStartedAt;
+  // Workers rotate by this count (the seat's compaction limit).
+  const compactions = reading.compactionsSince;
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
@@ -101,7 +104,9 @@ export function observeSeatTerm(
     (!live && events.hasUncertainOrdinaryCommand(chatId));
   return {
     context,
+    claude: events.getSessionRuntimeBinding(chatId)?.harness.implementation === 'claude-sdk',
     compacted,
+    compactions,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
   };
@@ -129,12 +134,18 @@ export function seatWorkerHeld(
  * marking it abandoned (not removal, which would delete history).
  */
 export function createSeatWorkerRotationPorts(deps: {
+  /** `SeatStore.workerRotationActivatedAt`: compactions before it never count. */
+  activatedAt?: number;
   prompts: Pick<
     SessionPromptService['store'],
     'enqueueRotation' | 'cancelRotation' | 'delivery' | 'list'
   >;
   getSession(chatId: string): { isHidden?: boolean; lastSpeakerAt?: number | null } | undefined;
-  upsertSession(meta: { sessionId: string; isActive: boolean; closedBy: 'abandoned' }): void;
+  upsertSession(meta: {
+    sessionId: string;
+    isActive: boolean;
+    closedBy: 'abandoned' | 'auto';
+  }): void;
   /** Running PR Watch subscriptions of the chat. */
   prWatches(chatId: string): number;
   /** A turn is running or waiting for an approval in the chat. */
@@ -153,6 +164,7 @@ export function createSeatWorkerRotationPorts(deps: {
     }
   };
   return {
+    activatedAt: deps.activatedAt,
     facts(chatId) {
       const meta = deps.getSession(chatId);
       return {
@@ -203,6 +215,22 @@ export function createSeatWorkerRotationPorts(deps: {
       log.info('Prepared successor chat closed; it ran nothing', {
         stage: 'worker_rotation_commit',
         code: 'worker_successor_closed',
+        chatId,
+        reason,
+        stoppedRuntime: !!live,
+      });
+    },
+    closePredecessor(chatId, reason) {
+      // Its turn is idle (the service checks); stopping the runtime frees its
+      // memory and the chat stays readable, routed to its successor.
+      const live = deps.findLive(chatId);
+      if (live) deps.abort(live.clientId);
+      // Never insert: an upsert for a chat with no row would create a stub session.
+      if (deps.getSession(chatId))
+        deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'auto' });
+      log.info('Retired worker chat closed', {
+        stage: 'worker_rotation_retire',
+        code: 'worker_predecessor_runtime_closed',
         chatId,
         reason,
         stoppedRuntime: !!live,
@@ -464,6 +492,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     ...(deps.workerRotation
       ? {
           workers: createSeatWorkerRotationPorts({
+            activatedAt: seats.workerRotationActivatedAt(),
             prompts: prompts.store,
             getSession: (chatId) => events.getSession(chatId) ?? undefined,
             upsertSession: (meta) => events.upsertSession(meta),

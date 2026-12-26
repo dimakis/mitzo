@@ -6458,10 +6458,15 @@ scheduleSeatFeedSync(5000);
 // one indexed runtime snapshot per seat read, Needs you derivation or sweep.
 // The overview behind `activity` is a full recompute, so reading it once per
 // worker cost seconds per seat read from deploy-10 (15 Dec 2026).
+// Automatic term and worker rotation starts with the prompt queue it moves
+// check-ins in (startSeatRotation); Needs you reads its worker items once it runs.
+let seatRotation: SeatRotationService | undefined;
 const seatRuntimeViews = createSeatRuntimeViews({
   seats: seatStore,
   runtime: { ...seatChatRuntime, activities: () => overviewEmitter?.getSnapshot() ?? [] },
   inbox: notificationCenter,
+  rotationItems: (seatId, now) =>
+    seatRotation?.dueWorkerItems(seatId, now) ?? { items: [], unavailable: false },
   sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
   watchCurrent: seatWatchCurrent,
   watches: (chatId) =>
@@ -6568,8 +6573,6 @@ installSeatLedgerRuntime({
   },
 });
 installSeatTermGuard(seatStore);
-// Automatic term rotation starts with the prompt queue it moves check-ins in.
-let seatRotation: SeatRotationService | undefined;
 let seatRetirement: SeatWorkerRetirementService | undefined;
 export function startSeatRotation(prompts: SessionPromptService) {
   if (seatRotation) return seatRotation;
@@ -6586,6 +6589,10 @@ export function startSeatRotation(prompts: SessionPromptService) {
     bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
+    // Worker rotation activation (docs/features/worker-rotation.md, step 5):
+    // each seat's worker policy decides (default auto at 65%, or after 1
+    // compaction on Claude and 10 on other models).
+    workerRotation: true,
   });
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;

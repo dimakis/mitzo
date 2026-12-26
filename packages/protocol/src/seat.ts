@@ -84,7 +84,8 @@ export const DEFAULT_SEAT_SEEDS = [
   repositories: ReadonlyArray<{ repo: string; mergeOrder?: boolean }>;
 }>;
 /**
- * New term at this share of the context window, between turns (slice 4
+ * New term at this share of the chat's context limit (`effectiveContextLimit`:
+ * where its runtime compacts, else the model window), between turns (slice 4
  * automates it). 65% since 7 Dec 2026 (structured handoff, Dimitri: "Let's do
  * it"; was 75%): an earlier rotation leaves room for a clean handover. Seats
  * that stored their own `contextPercent` keep it.
@@ -111,7 +112,7 @@ export function seatLabelPolicy(
 
 /**
  * Rotation policy (slice 6). `auto`: a new term starts at `contextPercent` of
- * the context window or after a stuck turn (slice 4). `manual`: Mitzo shows the
+ * the chat's context limit or after a stuck turn (slice 4). `manual`: Mitzo shows the
  * rotation as due and the operator starts the new term.
  */
 export const SeatRotationPolicy = z.strictObject({
@@ -132,17 +133,46 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
  * editor warns above 80% (the flush itself uses context) and from 85% (the
  * guard is max(threshold, 85%), so a called landing no longer delays rotation).
  */
+export const SEAT_WORKER_ROTATION_COMPACTIONS_MIN = 1;
+export const SEAT_WORKER_ROTATION_COMPACTIONS_MAX = 50;
+/**
+ * Completed compactions in one worker generation that rotate an open-model
+ * worker at its next idle boundary. Open models misreport their context window
+ * (Telos S9), so they compact repeatedly while the meter reads 56-82% and the
+ * context trigger never fires; the count catches them. 10 is the seat's interim
+ * rule (decision compaction-rotation-symposium-cap-2026-12-18, Dimitri 18 Dec 2026).
+ */
+export const SEAT_WORKER_ROTATION_COMPACTIONS = 10;
+/**
+ * A Claude worker rotates after its first compaction, whatever the seat's
+ * open-model limit: its runtime reports where it compacts, so rotation normally
+ * runs before that, and a compaction means one long turn got there first
+ * (Dimitri, 14 Dec 2026, relayed by the Mitzo seat on 26 Dec: "Even with one
+ * compaction we'll start new ones").
+ */
+export const SEAT_CLAUDE_WORKER_COMPACTIONS = 1;
 export const SeatWorkerRotationPolicy = z.strictObject({
   mode: z.enum(['auto', 'manual', 'off']),
   contextPercent: z.number().int().min(50).max(90),
+  /** Open-model workers only (Claude: SEAT_CLAUDE_WORKER_COMPACTIONS). A policy
+   * stored before the limit existed reads as the default. */
+  compactions: z
+    .number()
+    .int()
+    .min(SEAT_WORKER_ROTATION_COMPACTIONS_MIN)
+    .max(SEAT_WORKER_ROTATION_COMPACTIONS_MAX)
+    .default(SEAT_WORKER_ROTATION_COMPACTIONS),
 });
 export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
+/** What a client may send: `compactions` may be omitted (the default). */
+export type SeatWorkerRotationPolicyInput = z.input<typeof SeatWorkerRotationPolicy>;
 /** The worker default (decision 9), separate from the term default: a seat
  * that never chose follows it, so a term-default change must not move it. */
 export const SEAT_WORKER_ROTATION_CONTEXT_PERCENT = 65;
 export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
   mode: 'auto',
   contextPercent: SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
+  compactions: SEAT_WORKER_ROTATION_COMPACTIONS,
 };
 
 /**
@@ -287,7 +317,8 @@ export const SeatUpdateInput = z.strictObject({
   /** Owned repositories and merge-order ownership; replaces the list. */
   repositories: SeatRepositories.optional(),
 });
-export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
+/** Input type: a worker policy may omit `compactions`; the store parses it. */
+export type SeatUpdateInput = z.input<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
 export const SeatOrderInput = z.strictObject({
   order: z.array(seatIdInput).max(200),
@@ -673,6 +704,10 @@ export interface NeedsYouItem {
    *   period, with no live member watching them to take them over.
    * worker_held: a worker held for its rotation for 15 min or more while its
    *   successor cannot start; `cancel` ends the rotation and releases it.
+   * worker_rotation_due: a worker due to rotate under a manual worker policy;
+   *   `rotate` starts it.
+   * worker_telos_reassign: a rotated worker's Telos item still names its
+   *   predecessor (decision 6); reassign it with the reviewed replace-owner flow.
    */
   kind:
     | 'approval'
@@ -682,7 +717,9 @@ export interface NeedsYouItem {
     | 'disk'
     | 'merge_ready'
     | 'orphaned_prs'
-    | 'worker_held';
+    | 'worker_held'
+    | 'worker_rotation_due'
+    | 'worker_telos_reassign';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -720,6 +757,10 @@ export interface NeedsYouItem {
   disk?: { freeBytes: number; floorBytes: number; href: string };
   /** kind `worker_held` only: POST `path` (operator) to cancel the rotation. */
   cancel?: { method: 'POST'; path: string };
+  /** kind `worker_rotation_due` only: POST `path` (operator) to rotate the worker now. */
+  rotate?: { method: 'POST'; path: string };
+  /** kind `worker_telos_reassign` only: the item and the chats to swap. */
+  telos?: { itemId: string; fromChatId: string; toChatId: string };
   /**
    * kind `question` only: its live card expired before anyone answered it.
    * Answer it in the chat; it stays here until dismissed in Inbox.
@@ -735,7 +776,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held' | 'worker_rotation'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -1028,7 +1069,7 @@ export function parseLedgerToolInput(
  * Term rotation contract (slice 4).
  *
  * A new term starts automatically, with no approval, when the current term
- * reaches SEAT_ROTATION_CONTEXT_THRESHOLD of its context window (before any
+ * reaches SEAT_ROTATION_CONTEXT_THRESHOLD of its context limit (before any
  * compaction), or SEAT_STUCK_ROTATION_MS after its turn became stuck. The
  * threshold trigger waits for a check-in boundary (the term idle, no approval
  * pending) and a minimum term length, unless the context is already at the
@@ -1100,6 +1141,9 @@ export interface SeatRotationMoves {
   prIncident?: boolean;
   /** Worker rotations: the flush Incident was resolved by the successor's first report. */
   flushResolved?: boolean;
+  /** Worker rotations: when the retired predecessor's runtime was closed
+   * (after every move landed and it was idle). */
+  predecessorClosedAt?: number | null;
 }
 export interface SeatRotationReceipt {
   /** Handover id shown in the new chat: h-<first 8 hex of the rotation id>. */
@@ -1173,6 +1217,30 @@ export interface SeatRotationStatus {
   rotation: SeatRotation | null;
   /** "Settle and continue" stays disabled until settling a stuck seat turn is supported. */
   settleAvailable: false;
+}
+/**
+ * One worker's rotation state (Seat info's Workers meters, the Rotate action
+ * and the Needs you item for a due manual rotation). Derived at read time.
+ */
+export interface SeatWorkerRotationStatus {
+  chatId: string;
+  /** Context use (0..1), null when not reported. */
+  context: number | null;
+  /** Completed compactions in this generation (and since automatic worker
+   * rotation was switched on); null when not reported. */
+  compactions: number | null;
+  /** How many of them rotate this worker: 1 for Claude, else the seat's limit. */
+  compactionLimit?: number;
+  /** Due now (automatic seats start it on the next tick). */
+  trigger: SeatRotationTrigger | null;
+  reason: string | null;
+  /** Why a due rotation waits; ineligible: nothing for a successor to continue
+   * (or not observable), so it is shown but never rotated automatically;
+   * unavailable: this worker's state could not be read (logged). */
+  waiting:
+    'min_term' | 'busy' | 'manual' | 'landing' | 'stuck' | 'ineligible' | 'unavailable' | null;
+  /** The open rotation, or the latest one when none is open. */
+  rotation: SeatRotation | null;
 }
 /**
  * A chat's place in a seat: the current term, a former (read-only) term, or a

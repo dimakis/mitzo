@@ -6,6 +6,7 @@ import {
   type DiskFloorReading,
   type MitzoNotification,
   type NeedsYouItem,
+  type NeedsYouView,
 } from '@mitzo/protocol';
 import { approvalPresentation } from './approval-presentation';
 import { inboxSource, inboxTitle } from './unified-inbox';
@@ -35,9 +36,28 @@ export interface NeedsYouEntry {
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
   /** kind `resume`: the exact blocked timers one tap resumes. */
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
+  /** kind `worker_rotation_due`: the seat route one tap starts the rotation with. */
+  rotate?: { path: string };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
 }
+
+type NeedsYouSource = NonNullable<NeedsYouView['unavailable']>[number];
+/** Every seat-derived source that can fail; a new one fails to compile until it has copy. */
+const UNAVAILABLE_COPY: Record<NeedsYouSource, string> = {
+  merge_ready: 'ready PRs couldn’t be checked',
+  orphaned_prs: 'offline workers’ PRs couldn’t be checked',
+  worker_held: 'held workers couldn’t be checked',
+  worker_rotation: 'worker rotations couldn’t be checked',
+};
+
+/** The Needs you caption's missing sources, so a failed source never disappears silently. */
+export function needsYouUnavailableCopy(unavailable: NeedsYouView['unavailable']): string {
+  return (unavailable ?? []).map((source) => ` · ${UNAVAILABLE_COPY[source]}`).join('');
+}
+
+/** Only the same-origin Rotate worker route is followed. */
+const ROTATE_PATH = /^\/api\/seats\/[^/?#]+\/workers\/[^/?#]+\/rotate$/;
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
@@ -47,6 +67,8 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   merge_ready: 'Merge queue',
   orphaned_prs: 'Workers',
   worker_held: 'Workers',
+  worker_rotation_due: 'Workers',
+  worker_telos_reassign: 'Workers',
   disk: 'Disk',
 };
 
@@ -146,12 +168,45 @@ export function entryFromSeatItem(
           },
         }
       : {}),
+    ...(item.kind === 'worker_rotation_due' && item.rotate && ROTATE_PATH.test(item.rotate.path)
+      ? { rotate: { path: item.rotate.path } }
+      : {}),
     ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
   };
 }
 
 export interface ResumeTimersResult {
   results?: Array<{ id: string; outcome: 'resumed' | 'refused'; error?: string }>;
+}
+
+const ROTATE_UNCERTAIN =
+  'Mitzo couldn’t confirm the rotation started. Refresh before trying again.';
+
+/**
+ * Rotate now that did not succeed: the diagnostic code (the server's stable
+ * code when it sent one) and the copy. A 4xx refusal with a stable code is
+ * definite, so it says "Not started", as does seat_rotation_unavailable (the
+ * route answers it before doing anything). A lost reply, a codeless error page
+ * or any other 5xx (seat_store_unavailable may follow a planned rotation)
+ * leaves the outcome unknown. A non-string message is never rendered.
+ */
+export function rotateFailure(status: number, body: unknown): { code: string; text: string } {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const serverCode = typeof record.code === 'string' ? record.code : null;
+  const message = typeof record.message === 'string' ? record.message.trim() : '';
+  const code = serverCode ?? (status ? `http_${status}` : 'no_response');
+  if (status === 401 || status === 403)
+    return { code, text: 'Sign in again to rotate this worker.' };
+  const definite =
+    !!serverCode && ((status >= 400 && status < 500) || serverCode === 'seat_rotation_unavailable');
+  if (!definite) return { code, text: ROTATE_UNCERTAIN };
+  if (message) return { code, text: `Not started: ${message}` };
+  if (serverCode === 'seat_rotation_unavailable')
+    return {
+      code,
+      text: `Not started: worker rotation isn’t available right now (${serverCode}).`,
+    };
+  return { code, text: `Not started (${serverCode}).` };
 }
 
 /** Stable copy after a one-tap resume; partial refusals name how many remain. */

@@ -1024,6 +1024,44 @@ describe('observeSeatTerm', () => {
     );
     expect(o).toMatchObject({ context: 0.75, busy: false, stuckSince: null, compacted: false });
   });
+  it('makes a term due before its own runtime compacts, and falls back without that point', () => {
+    const at = (agentContext: number, autoCompactThreshold?: number) => {
+      const observation = observeSeatTerm(
+        events(
+          {},
+          {
+            token_update: {
+              createdAt: 10,
+              payload: {
+                agentContext,
+                tokenLimits: {
+                  model: 'claude-opus-5-6',
+                  source: 'runtime',
+                  stale: false,
+                  contextWindow: 1_000_000,
+                  checkedAt: 10,
+                  ...(autoCompactThreshold ? { autoCompactThreshold } : {}),
+                },
+              },
+            },
+          },
+        ),
+        live,
+        'chat',
+        0,
+      );
+      return rotationDue({ observation, termStartedAt: 0, now: SEAT_MIN_TERM_MS });
+    };
+    // Agent SDK 0.3.354 compacts Opus 5.6 at 367k: 65% of that, never 65% of 1M.
+    expect(at(238_000, 367_000).trigger).toBeNull();
+    expect(at(239_000, 367_000)).toMatchObject({
+      trigger: 'context',
+      reason: 'context 65% (rule: 65%)',
+    });
+    // Not reported (Codex, open models, an older runtime): the full window, as before.
+    expect(at(366_000).trigger).toBeNull();
+    expect(at(650_000)).toMatchObject({ trigger: 'context' });
+  });
   it('treats an unfinished turn without a live owner as stuck since its last transition', () => {
     expect(
       observeSeatTerm(events({ executionPhase: 'RUNNING', executionUpdatedAt: 42 }), gone, 'c', 0),
@@ -1046,6 +1084,25 @@ describe('observeSeatTerm', () => {
     };
     expect(observeSeatTerm(events({}, compaction), live, 'c', 50).compacted).toBe(true);
     expect(observeSeatTerm(events({}, compaction), live, 'c', 150).compacted).toBe(false);
+  });
+  it('counts the distinct compactions completed since the generation started (worker limit)', () => {
+    const done = (id: string, createdAt: number) => ({
+      type: 'context_compaction',
+      createdAt,
+      payload: { id, phase: 'completed' },
+    });
+    const history = {
+      'context_compaction:history': [
+        done('c', 300),
+        done('b', 200),
+        done('b', 199),
+        done('a', 100),
+      ],
+    };
+    expect(observeSeatTerm(events({}, history), live, 'c', 150).compactions).toBe(2);
+    expect(observeSeatTerm(events({}, history), live, 'c', 0).compactions).toBe(3);
+    // A runtime that reports no compactions (Codex, nothing recorded) is unknown, not zero.
+    expect(observeSeatTerm(events({}), live, 'c', 0).compactions).toBeNull();
   });
   it('counts a completed compaction even when a newer one is still running', () => {
     const history = {

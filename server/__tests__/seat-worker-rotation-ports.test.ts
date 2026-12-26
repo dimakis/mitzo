@@ -151,4 +151,27 @@ describe('the production worker rotation port', () => {
       closedBy: 'abandoned',
     });
   });
+
+  it('closes a retired predecessor through its runtime, as an automatic close (never removal)', () => {
+    sessions.set('live', { lastSpeakerAt: 1 });
+    sessions.set('cold', { lastSpeakerAt: 1 });
+    ports.closePredecessor('live', 'Rotated to w1-next (handover h-1)');
+    expect(abort).toHaveBeenCalledWith('client-live');
+    expect(upsertSession).toHaveBeenCalledWith({
+      sessionId: 'live',
+      isActive: false,
+      closedBy: 'auto',
+    });
+    ports.closePredecessor('cold', 'Rotated to w1-next (handover h-1)');
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(upsertSession).toHaveBeenLastCalledWith({
+      sessionId: 'cold',
+      isActive: false,
+      closedBy: 'auto',
+    });
+    // A chat with no row is never recreated as a stub session.
+    upsertSession.mockClear();
+    ports.closePredecessor('deleted', 'Rotated to w1-next (handover h-1)');
+    expect(upsertSession).not.toHaveBeenCalled();
+  });
 });

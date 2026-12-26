@@ -15,6 +15,7 @@ import {
   needsYouType,
   respondFailureCopy,
   resumeOutcomeCopy,
+  rotateFailure,
   sortNeedsYou,
   type NeedsYouDecision,
   type NeedsYouEntry,
@@ -38,6 +39,7 @@ function Row({
   error,
   onRespond,
   onResume,
+  onRotate,
 }: {
   entry: NeedsYouEntry;
   /** The full Inbox record, needed to review the complete request before deciding. */
@@ -49,6 +51,7 @@ function Row({
   error?: string;
   onRespond: (decision: NeedsYouDecision) => void;
   onResume: () => void;
+  onRotate: () => void;
 }) {
   const id = useId();
   const left = entry.expiresAt === undefined ? undefined : entry.expiresAt - now;
@@ -106,6 +109,17 @@ function Row({
             {busy ? 'Resuming…' : 'Resume'}
           </button>
         )}
+        {entry.rotate && (
+          <button
+            type="button"
+            className="home-secondary needs-you-resume"
+            disabled={busy}
+            aria-label={`Rotate now: ${entry.where}`}
+            onClick={onRotate}
+          >
+            {busy ? 'Starting…' : 'Rotate now'}
+          </button>
+        )}
         <Link
           className="needs-you-jump"
           to={entry.target}
@@ -115,7 +129,7 @@ function Row({
           <UiIcon name="forward" size={20} />
         </Link>
       </div>
-      {error && entry.resume && !open && (
+      {error && (entry.resume || entry.rotate) && !open && (
         // One-tap actions report their failure without expanding the row.
         <p className="needs-you-error" role="alert">
           {error}
@@ -143,17 +157,21 @@ function Row({
                       ? 'These PRs pass every check PR Watch can see on their head. Their owner chat is not working on them: open it to merge through the exact-head gate, or hand the PRs to another worker.'
                       : entry.kind === 'worker_held'
                         ? 'This worker is held while Mitzo starts its successor, and the successor cannot start. The worker runs nothing until the successor takes over or the rotation is cancelled.'
-                        : entry.kind === 'orphaned_prs'
-                          ? 'This worker has been offline past the seat’s idle period and no live member watches these PRs, so Mitzo did not move them. Open the worker to continue, or ask the seat term to hand them to another worker.'
-                          : entry.kind === 'disk'
-                            ? 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
-                            : entry.kind === 'resume'
-                              ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
-                              : entry.respond
-                                ? 'Open the chat to review the full request.'
-                                : entry.kind === 'inbox'
-                                  ? 'Review this in Inbox.'
-                                  : 'This request is answered in its own chat.'}
+                        : entry.kind === 'worker_rotation_due'
+                          ? 'This worker reached the seat’s rotation rule, and the seat rotates workers only when you start it. Rotate now asks it to write its row and push, then hands its PRs, Watches and timers to a fresh successor; the worker becomes read-only.'
+                          : entry.kind === 'worker_telos_reassign'
+                            ? 'A rotation never moves Telos ownership. If the item still names the old worker, reassign it to the successor with the reviewed replace-owner flow from the successor’s chat.'
+                            : entry.kind === 'orphaned_prs'
+                              ? 'This worker has been offline past the seat’s idle period and no live member watches these PRs, so Mitzo did not move them. Open the worker to continue, or ask the seat term to hand them to another worker.'
+                              : entry.kind === 'disk'
+                                ? 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
+                                : entry.kind === 'resume'
+                                  ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
+                                  : entry.respond
+                                    ? 'Open the chat to review the full request.'
+                                    : entry.kind === 'inbox'
+                                      ? 'Review this in Inbox.'
+                                      : 'This request is answered in its own chat.'}
               </p>
               <Link className="home-secondary" to={entry.target}>
                 {entry.targetLabel}
@@ -310,6 +328,44 @@ export const NeedsYouList = forwardRef<
     }));
   }
 
+  /** Rotate now (manual worker policy): idempotent on the server, so a repeat
+   * after a lost reply returns the same open rotation. */
+  async function rotate(entry: NeedsYouEntry) {
+    if (busy || !entry.rotate) return;
+    const { id } = entry;
+    setBusy(id);
+    setNotice('');
+    setErrors(({ [id]: _cleared, ...rest }) => rest);
+    let status: number;
+    let body: unknown;
+    try {
+      const response = await apiFetch(entry.rotate.path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      status = response.status;
+      if (response.ok) {
+        setNotice(`Rotation started for ${entry.where}. Its successor takes over shortly.`);
+        return;
+      }
+      body = await response.json().catch(() => undefined);
+    } catch {
+      status = 0;
+    } finally {
+      setBusy(null);
+      seatView.refresh();
+    }
+    const failure = rotateFailure(status, body);
+    console.warn('Needs you worker rotation failed', {
+      stage: 'today_needs_you_rotate',
+      code: failure.code,
+      status,
+      item: id,
+    });
+    setErrors((old) => ({ ...old, [id]: failure.text }));
+  }
+
   return (
     <section className="needs-you" aria-labelledby="needs-you-title">
       <div className="needs-you-heading">
@@ -375,6 +431,7 @@ export const NeedsYouList = forwardRef<
                   error={errors[entry.id]}
                   onRespond={(decision) => void respond(entry, decision)}
                   onResume={() => void resume(entry)}
+                  onRotate={() => void rotate(entry)}
                 />
               ))}
             </ul>

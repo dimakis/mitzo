@@ -1168,4 +1168,36 @@ describe('Workers runtime and Needs you', () => {
     expect(view.items.map((item) => item.id)).toEqual(['merge-ready:mitzo:w']);
     expect(view.unavailable).toEqual(['orphaned_prs']);
   });
+
+  it('lists worker rotation items, and marks only that source when it fails', () => {
+    const due = { id: 'worker-rotation-due:mitzo:w', kind: 'worker_rotation_due', createdAt: 1 };
+    const base = {
+      seatId: 'mitzo',
+      seats: store,
+      inbox: { reconcile: () => undefined, store: { inboxFeed: () => ({ items: [], total: 0 }) } },
+      sessionTitle: () => undefined,
+      now: 10,
+    };
+    expect(
+      needsYouView({
+        ...base,
+        rotationItems: () => ({ items: [due as never], unavailable: false }),
+      }).items.map((item) => item.id),
+    ).toEqual(['worker-rotation-due:mitzo:w']);
+    // One unreadable worker: the readable items stay, and the source is named.
+    const partial = needsYouView({
+      ...base,
+      rotationItems: () => ({ items: [due as never], unavailable: true }),
+    });
+    expect(partial.items.map((item) => item.id)).toEqual(['worker-rotation-due:mitzo:w']);
+    expect(partial.unavailable).toEqual(['worker_rotation']);
+    const failed = needsYouView({
+      ...base,
+      rotationItems: () => {
+        throw new Error('observation unavailable');
+      },
+    });
+    expect(failed.items).toEqual([]);
+    expect(failed.unavailable).toEqual(['worker_rotation']);
+  });
 });

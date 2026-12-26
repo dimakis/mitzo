@@ -5,7 +5,7 @@ import {
   SEAT_WORKER_ROTATION_HOLD_MS,
   SEAT_STUCK_ROTATION_MS,
 } from '@mitzo/protocol';
-import { rotationDue, type SeatTermObservation } from '../seat-rotation.js';
+import { rotationDue, workerCompactionLimit, type SeatTermObservation } from '../seat-rotation.js';
 import {
   buildWorkerFlushPrompt,
   workerEligibility,
@@ -19,14 +19,19 @@ const idle: SeatTermObservation = { context: 0.2, compacted: false, busy: false,
 const due = (
   offset: number,
   o: Partial<SeatTermObservation>,
-  opts: { landing?: boolean; contextPercent?: number; mode?: 'auto' | 'manual' } = {},
+  opts: {
+    landing?: boolean;
+    contextPercent?: number;
+    mode?: 'auto' | 'manual';
+    compactions?: number;
+  } = {},
 ) =>
   rotationDue({
     observation: { ...idle, ...o },
     termStartedAt: start,
     now: start + offset,
     policy: { mode: opts.mode ?? 'auto', contextPercent: opts.contextPercent ?? 65 },
-    worker: { landing: opts.landing ?? false },
+    worker: { landing: opts.landing ?? false, compactionLimit: opts.compactions ?? 10 },
   });
 
 describe('rotationDue for a worker', () => {
@@ -54,8 +59,50 @@ describe('rotationDue for a worker', () => {
       waiting: 'busy',
     });
   });
-  it('rotates after a compaction in this generation, at an idle boundary', () => {
-    expect(due(40 * MIN, { context: 0.3, compacted: true }).trigger).toBe('compaction');
+  it('rotates once this generation reaches the seat compaction limit, at an idle boundary', () => {
+    // Open models compact while the meter reads 56-82% (Telos S9): the count
+    // rotates them although the context trigger never fires.
+    expect(due(40 * MIN, { context: 0.6, compacted: true, compactions: 9 }).trigger).toBeNull();
+    expect(due(40 * MIN, { context: 0.6, compacted: true, compactions: 10 })).toMatchObject({
+      trigger: 'compaction',
+      reason: '10 compactions in this generation (rule: 10)',
+      waiting: null,
+    });
+    expect(
+      due(40 * MIN, { context: 0.3, compacted: true, compactions: 3 }, { compactions: 3 }).trigger,
+    ).toBe('compaction');
+    // A limit of 1 is the original rule: the first compaction rotates.
+    expect(
+      due(40 * MIN, { context: 0.3, compacted: true, compactions: 1 }, { compactions: 1 }).trigger,
+    ).toBe('compaction');
+    expect(due(40 * MIN, { compacted: true, compactions: 12, busy: true })).toMatchObject({
+      trigger: null,
+      waiting: 'busy',
+    });
+    // Compactions not reported (Codex): only the context trigger applies.
+    expect(due(40 * MIN, { context: 0.3, compacted: true, compactions: null }).trigger).toBeNull();
+    // The minimum generation age still applies, so a fresh successor cannot flap.
+    expect(due(10 * MIN, { context: 0.3, compacted: true, compactions: 10 })).toMatchObject({
+      trigger: null,
+      waiting: 'min_term',
+    });
+  });
+  it('rotates a Claude worker after one compaction and an open model at the seat limit', () => {
+    const seat = { workerRotation: { mode: 'auto' as const, contextPercent: 65, compactions: 10 } };
+    expect(workerCompactionLimit(seat, { claude: true })).toBe(1);
+    expect(workerCompactionLimit(seat, { claude: false })).toBe(10);
+    expect(workerCompactionLimit(seat, null)).toBe(10);
+    expect(
+      due(40 * MIN, { context: 0.1, compacted: true, compactions: 1 }, { compactions: 1 }),
+    ).toMatchObject({
+      trigger: 'compaction',
+      reason: '1 compaction in this generation (rule: 1)',
+    });
+  });
+  it('a manual policy makes a compaction-limit rotation due for the operator', () => {
+    expect(
+      due(40 * MIN, { context: 0.3, compacted: true, compactions: 10 }, { mode: 'manual' }),
+    ).toMatchObject({ trigger: null, waiting: 'manual' });
   });
   it('holds a called landing for the context trigger, up to the guard max(threshold, 85%)', () => {
     expect(due(40 * MIN, { context: 0.7 }, { landing: true })).toMatchObject({
@@ -64,9 +111,9 @@ describe('rotationDue for a worker', () => {
     });
     expect(due(40 * MIN, { context: 0.85 }, { landing: true }).trigger).toBe('context');
     // Compaction already loses landing detail: it rotates anyway.
-    expect(due(40 * MIN, { context: 0.3, compacted: true }, { landing: true }).trigger).toBe(
-      'compaction',
-    );
+    expect(
+      due(40 * MIN, { context: 0.3, compacted: true, compactions: 10 }, { landing: true }).trigger,
+    ).toBe('compaction');
     // At 88 the guard is the threshold itself: the landing hold has no effect.
     expect(due(40 * MIN, { context: 0.88 }, { landing: true, contextPercent: 88 }).trigger).toBe(
       'context',

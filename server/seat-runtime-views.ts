@@ -1,5 +1,6 @@
 import type {
   DiskFloorReading,
+  NeedsYouItem,
   NeedsYouScope,
   NeedsYouView,
   SeatLedgerView,
@@ -34,6 +35,8 @@ export interface SeatRuntimeViewDeps {
   liveTimers(chatId: string): number;
   blockedTimers?(seatId: string): SessionTimer[];
   diskFloor?(): DiskFloorReading | undefined;
+  /** Worker rotation's Needs you items (manual rotation due, Telos reassign). */
+  rotationItems?(seatId: string, now: number): { items: NeedsYouItem[]; unavailable: boolean };
   changed?(seatId: string): void;
   now?(): number;
 }
@@ -68,6 +71,10 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
           withSpan('seat.needs_you.held_workers', {}, () =>
             heldWorkerItems({ seats: deps.seats, seatId, now }),
           ),
+        rotationItems: deps.rotationItems
+          ? (now) =>
+              withSpan('seat.needs_you.worker_rotation', {}, () => deps.rotationItems!(seatId, now))
+          : undefined,
         blockedTimers: deps.blockedTimers ? () => deps.blockedTimers!(seatId) : undefined,
         diskFloor: deps.diskFloor,
         scope: view,
@@ -86,7 +93,13 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
     needsYouChats: (seatId) =>
       new Set(
         needsYou(seatId, 'seat')
-          .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
+          // A Telos reassignment names the successor and must not keep it from retiring.
+          .items.filter(
+            (item) =>
+              item.kind !== 'merge_ready' &&
+              item.kind !== 'orphaned_prs' &&
+              item.kind !== 'worker_telos_reassign',
+          )
           .flatMap((item) => (item.chat ? [item.chat.id] : [])),
       ),
     changed: deps.changed,

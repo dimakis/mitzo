@@ -54,6 +54,7 @@ import {
   runtimeTokenLimits,
   tokenLimitCeiling,
 } from './model-token-limits.js';
+import { readRuntimeCompactionPoint } from './runtime-compaction-point.js';
 import type { AccountUseBinding } from './account-use-store.js';
 import { providerFailureTelemetry } from './provider-failure.js';
 import { findSessionRuntimeError } from './session-runtime-error.js';
@@ -664,12 +665,33 @@ async function _runQueryLoopInner(
   let nativeUsage = false;
   let observedSessionTokens: number | undefined;
   let compactionPhase: ContextCompaction['phase'] | undefined;
+  // Where this runtime compacts by itself: read once per turn and again after
+  // each compaction, because it can move. The meters and seat rotation measure
+  // context against it (effectiveContextLimit).
+  let compactionPoint: { tokens: number; checkedAt: number } | null = null;
+  let compactionPointDue = true;
+  let compactionPointFailure: string | undefined;
+  const emittedLimits = (): ModelTokenLimits | null => {
+    if (!compactionPoint || !tokenModel) return tokenLimits;
+    // Catalog evidence expires and can be stale; the runtime's own point is neither.
+    return {
+      ...(tokenLimits?.source === 'runtime'
+        ? tokenLimits
+        : {
+            model: tokenModel,
+            source: 'runtime' as const,
+            checkedAt: compactionPoint.checkedAt,
+            stale: false,
+          }),
+      autoCompactThreshold: compactionPoint.tokens,
+    };
+  };
   const emitTokenUpdate = (data: Record<string, unknown>, sessionId?: string) =>
     emit(
       v2('token_update', {
         ...(compactionPhase ? { compactionPhase, numCompactions } : {}),
         ...data,
-        tokenLimits,
+        tokenLimits: emittedLimits(),
       }),
       sessionId,
     );
@@ -684,6 +706,9 @@ async function _runQueryLoopInner(
   let numCompactions = 0; // counts successful compaction events from SDK
   let activeCompactionId: string | null = null;
   let boundaryAwaitingStatus = false;
+  // The pinned runtime reports success first; the boundary after it is the same
+  // compaction, and carries its token counts.
+  let successAwaitingBoundary: string | null = null;
   let lastContextMessageId: string | null = null;
   const completedCompactions = new Set<string>();
   let liveSessionTokens = 0; // cumulative total across all API calls in this query
@@ -713,6 +738,44 @@ async function _runQueryLoopInner(
     );
   }
 
+  /** Asked at a parent turn's message_start, when the native query is alive.
+   * Never awaited by the stream; an answer for a replaced model is dropped. */
+  function observeCompactionPoint() {
+    if (!compactionPointDue || nativeUsage || !tokenModel) return;
+    compactionPointDue = false;
+    const generation = limitGeneration;
+    void readRuntimeCompactionPoint(q, tokenModel).then((point) => {
+      if (
+        loopFinished ||
+        abortController.signal.aborted ||
+        !currentOwnerSession() ||
+        generation !== limitGeneration
+      )
+        return;
+      const failure = point.state === 'unavailable' ? point.code : undefined;
+      // One line per change: a chat whose control keeps failing logs it once.
+      if (failure && failure !== compactionPointFailure)
+        log.warn('Runtime compaction point unavailable; context is read against the model window', {
+          stage: 'compaction_point',
+          code: failure,
+          sessionId: resolvedSessionId,
+        });
+      compactionPointFailure = failure;
+      // A failed read keeps the last reported point of this model.
+      if (point.state === 'unavailable') return;
+      const previous = compactionPoint?.tokens;
+      compactionPoint =
+        point.state === 'reported' ? { tokens: point.tokens, checkedAt: Date.now() } : null;
+      if (compactionPoint?.tokens === previous) return;
+      emitTokenUpdate({
+        agentContext: agentContextTokens,
+        contextCeiling,
+        turnIndex,
+        ...compactionFields(),
+      });
+    });
+  }
+
   function modelLimitScope(model: string) {
     const binding = currentOwnerSession()?.accountBinding;
     return JSON.stringify([
@@ -730,6 +793,8 @@ async function _runQueryLoopInner(
       tokenModel = model;
       limitGeneration++;
       tokenLimits = null;
+      compactionPoint = null;
+      compactionPointDue = true;
       contextCeiling = 0;
       agentContextTokens = 0;
       emitTokenUpdate({
@@ -1353,6 +1418,7 @@ async function _runQueryLoopInner(
           pendingParentInputUuid = undefined;
           parentInputCorrelationAmbiguous = false;
           parentTurnActive = false;
+          compactionPointDue = true;
           if (tokenModel && result.modelUsage && Object.hasOwn(result.modelUsage, tokenModel)) {
             const usage = result.modelUsage[tokenModel];
             const reported = runtimeTokenLimits(
@@ -1848,6 +1914,9 @@ async function _runQueryLoopInner(
               // OpenAI Responses starts the stream with zero usage and supplies the
               // authoritative counters in message_delta.
               if (msg.renderer_only !== true) turnIndex++;
+              // A boundary after this belongs to a later compaction.
+              successAwaitingBoundary = null;
+              observeCompactionPoint();
               const totalContext = msgInput + msgCacheRead + msgCacheCreation;
               if (totalContext > 0) {
                 agentContextTokens = totalContext;
@@ -2316,7 +2385,10 @@ async function _runQueryLoopInner(
             boundary ||
             (subtype === 'status' && (compactResult === 'success' || compactResult === 'failed'));
           if (starting || finishing) {
-            if (starting) boundaryAwaitingStatus = false;
+            if (starting) {
+              boundaryAwaitingStatus = false;
+              successAwaitingBoundary = null;
+            }
             const duplicateStatus =
               !boundary && compactResult === 'success' && boundaryAwaitingStatus;
             if (duplicateStatus) boundaryAwaitingStatus = false;
@@ -2324,13 +2396,17 @@ async function _runQueryLoopInner(
               const id: string =
                 typeof msg.compaction_id === 'string'
                   ? msg.compaction_id
-                  : (activeCompactionId ?? randomUUID());
+                  : (activeCompactionId ??
+                    (boundary ? successAwaitingBoundary : null) ??
+                    randomUUID());
               const phase = starting
                 ? 'compacting'
                 : compactResult === 'failed'
                   ? 'failed'
                   : 'completed';
-              if (!(phase === 'completed' && completedCompactions.has(id))) {
+              const counted = phase === 'completed' && completedCompactions.has(id);
+              // The boundary of a counted compaction only adds its token counts.
+              if (!counted || (boundary && id === successAwaitingBoundary)) {
                 compactionPhase = phase;
                 const metadata = (msg.compact_metadata ?? {}) as Record<string, unknown>;
                 const retained = metadata.preserved_messages as { uuids?: unknown } | undefined;
@@ -2355,12 +2431,14 @@ async function _runQueryLoopInner(
                       : {}),
                   }),
                 );
-                if (phase === 'completed') {
+                if (phase === 'completed' && !counted) {
                   completedCompactions.add(id);
                   numCompactions++;
+                  compactionPointDue = true;
                 }
+                successAwaitingBoundary = phase === 'completed' && !boundary ? id : null;
                 activeCompactionId = starting ? id : null;
-                if (boundary) boundaryAwaitingStatus = true;
+                if (boundary) boundaryAwaitingStatus = !counted;
                 emitTokenUpdate({
                   agentContext: agentContextTokens,
                   contextCeiling,

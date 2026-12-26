@@ -14,6 +14,8 @@ import {
   describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
   DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
   DEFAULT_SEAT_WORKER_RETIREMENT_POLICY,
   DEFAULT_SEAT_SEEDS,
   SEAT_ADDRESS_PREFIX,
@@ -22,6 +24,7 @@ import {
   SeatRepositories,
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
+  type SeatWorkerRotationPolicyInput,
   SeatWorkerRetirementPolicy,
   SeatReviewerAutoStartPolicy,
   type SeatWorkerRetirement,
@@ -575,8 +578,14 @@ export class SeatStore {
     if (!parsed.success)
       throw new SeatError(
         'seat_invalid',
-        'Worker rotation is auto, manual or off, at a whole percentage from 50 to 90',
-        { field: 'workerRotation', min: 50, max: 90 },
+        'Worker rotation is auto, manual or off, at a whole percentage from 50 to 90 and after 1 to 50 compactions',
+        {
+          field: 'workerRotation',
+          min: 50,
+          max: 90,
+          compactionsMin: SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
+          compactionsMax: SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+        },
       );
     return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_ROTATION_POLICY)
       ? null
@@ -1211,7 +1220,7 @@ export class SeatStore {
     seatClass?: SeatClass;
     readableLabels?: SeatCreateInput['readableLabels'];
     rotation?: SeatRotationPolicy;
-    workerRotation?: SeatWorkerRotationPolicy;
+    workerRotation?: SeatWorkerRotationPolicyInput;
     workerRetirement?: SeatWorkerRetirementPolicy;
     reviewerAutoStart?: SeatReviewerAutoStartPolicy | null;
     symposiumProfileId?: string | null;
@@ -3190,6 +3199,9 @@ export class SeatStore {
             add.prPendingSince !== undefined ? add.prPendingSince : (moves.prPendingSince ?? null),
           prIncident: add.prIncident ?? moves.prIncident ?? false,
           ...((add.flushResolved ?? moves.flushResolved) ? { flushResolved: true } : {}),
+          ...((add.predecessorClosedAt ?? moves.predecessorClosedAt)
+            ? { predecessorClosedAt: add.predecessorClosedAt ?? moves.predecessorClosedAt }
+            : {}),
         };
         this.db
           .prepare('UPDATE seat_rotations SET moves=?, updated_at=? WHERE id=?')
@@ -3259,6 +3271,18 @@ export class SeatStore {
         return this.rotation(id);
       })
       .immediate();
+  }
+
+  /** Completed worker rotations whose every move landed and whose predecessor
+   * runtime is not closed yet (retirement's last step). */
+  predecessorClosePendingRotations(): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='worker' AND state='completed' AND json_extract(moves, '$.prPendingSince') IS NULL AND json_extract(moves, '$.predecessorClosedAt') IS NULL",
+        )
+        .all() as RotationRow[]
+    ).map(rotation);
   }
 
   /** Completed rotations (term or worker) whose PR Watch has not bound the new chat yet. */
@@ -3382,6 +3406,19 @@ export class SeatStore {
         )
         .all(seatId) as RotationRow[]
     ).map(rotation);
+  }
+
+  /** When automatic worker rotation first ran on this store; the first call records it. */
+  workerRotationActivatedAt(): number {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO seat_meta (key, value) VALUES ('worker_rotation_activated_at', ?)",
+      )
+      .run(String(this.now()));
+    const row = this.db
+      .prepare("SELECT value FROM seat_meta WHERE key='worker_rotation_activated_at'")
+      .get() as { value: string };
+    return Number(row.value);
   }
 
   /**
