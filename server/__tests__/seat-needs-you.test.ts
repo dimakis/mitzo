@@ -99,6 +99,7 @@ it('aggregates pending approvals across chats with title, ask, age, expiry, deep
     kind: 'approval',
     title: 'Merge #1496',
     detail: 'gh pr merge 1496',
+    fingerprint: 'row',
     relation: 'unlinked',
     chat: { id: 'e109a6fa', title: 'Merge train', href: '/chat/e109a6fa' },
     createdAt: NOW - 600_000,
@@ -335,6 +336,110 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(
       false,
     );
+});
+
+it('keys the timers dismissal by its timer set, so a full-set dismissal hides a seat subset', () => {
+  // worker-a is in the Workers ledger (beforeEach); other-chat is unlinked.
+  let timers = [blockedTimer('t1', 'worker-a'), blockedTimer('t2', 'other-chat')];
+  const read = (scope: 'all' | 'seat') =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      blockedTimers: () => timers,
+      scope,
+      now: NOW,
+    });
+  const timersItem = (scope: 'all' | 'seat') =>
+    read(scope).items.find((item) => item.kind === 'resume');
+  const all = timersItem('all')!;
+  expect(timersItem('seat')!.fingerprint).not.toBe(all.fingerprint);
+  notifications.dismissNeedsYou({
+    itemId: all.id,
+    fingerprint: all.fingerprint!,
+    title: all.title,
+    actor: 'operator',
+  });
+  // Hidden in both scopes: the seat's timers are a subset of the dismissed set.
+  expect(timersItem('all')).toBeUndefined();
+  expect(timersItem('seat')).toBeUndefined();
+  expect(read('seat').dismissed?.map((item) => item.id)).toEqual([all.id]);
+  // A re-blocked timer has a new revision: the item shows again, and the
+  // dismissal is kept (it may belong to another scope) until the 14-day prune.
+  timers = [{ ...blockedTimer('t1', 'worker-a'), revision: 10 }, timers[1]!];
+  expect(timersItem('all')).toBeDefined();
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual([all.id]);
+});
+
+it('hides dismissed items until a derived item changes; the disk item has no dismissal', () => {
+  approval('p1', 'worker-a');
+  approval('p2', 'worker-a');
+  let since = NOW - 1000;
+  const orphan = (detail: string) => ({
+    id: 'orphaned-prs:cos:w1',
+    kind: 'orphaned_prs' as const,
+    title: 'Worker offline: 1 PR without a live owner',
+    detail,
+    relation: 'worker' as const,
+    chat: null,
+    createdAt: since,
+    ageMs: 1000,
+    expiresAt: null,
+    expiresInMs: null,
+    respond: null,
+    inboxHref: null,
+  });
+  let detail = '#102 Fix the lane.';
+  const GiB = 1024 ** 3;
+  const read = () =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      orphanedItems: () => [orphan(detail)],
+      diskFloor: () => ({ freeBytes: 1 * GiB, floorBytes: 20 * GiB, belowFloor: true }),
+      now: NOW,
+    });
+  const first = read();
+  expect(first.items.find((item) => item.kind === 'disk')?.fingerprint).toBeUndefined();
+  const item = first.items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: 'permission:p1',
+    fingerprint: 'row',
+    title: 'x',
+    actor: 'operator',
+  });
+  notifications.dismissNeedsYou({
+    itemId: item.id,
+    fingerprint: item.fingerprint!,
+    title: item.title,
+    actor: 'operator',
+  });
+  const hiddenView = read();
+  expect(hiddenView.items.map((entry) => entry.id)).toEqual(['disk:below-floor', 'permission:p2']);
+  expect(hiddenView.count).toBe(2);
+  // The view lists what its dismissals hide now, titled from current state.
+  expect(hiddenView.dismissed?.map((entry) => entry.id).sort()).toEqual([
+    'orphaned-prs:cos:w1',
+    'permission:p1',
+  ]);
+  // A new occurrence (same text, later start) shows again and its stale
+  // dismissal is dropped.
+  since = NOW - 500;
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual(['permission:p1']);
+  // Changed content shows too, even after a fresh dismissal of the old text.
+  const again = read().items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: again.id,
+    fingerprint: again.fingerprint!,
+    title: again.title,
+    actor: 'operator',
+  });
+  detail = '#102 Fix the lane, #103 Docs.';
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
 });
 
 // 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.

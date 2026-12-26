@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { NotificationFilter, NotificationPreferences } from '@mitzo/protocol';
+import { DISK_FLOOR_ITEM_ID, NotificationFilter, NotificationPreferences } from '@mitzo/protocol';
 import type { NotificationCenter } from './notification-center.js';
 import { operatorAuthMiddleware } from './auth.js';
 import {
@@ -16,6 +16,7 @@ import {
   validNativeNotificationAction,
 } from './native-notification-action.js';
 import type { NotificationResponseReceipt } from './notification-response-receipts.js';
+import { ROW_FINGERPRINT } from './notification-store.js';
 import { createLogger } from './logger.js';
 const log = createLogger('notification-response');
 const responseBody = z
@@ -85,6 +86,82 @@ export function notificationRouter(center: NotificationCenter): Router {
     const archived = center.store.archiveResolved();
     center.changed();
     res.json({ ok: true, archived });
+  });
+  // Needs-you Dismiss: hides an item only. It never responds, resolves,
+  // archives or cancels delivery, so a pending request stays answerable in
+  // its chat. Every action is appended to needs_you_dismissal_log.
+  const dismissBody = z
+    .object({
+      itemId: z.string().min(1).max(400),
+      fingerprint: z.string().min(1).max(64),
+      // Audit copy only (the list reads titles from the rows): a long question
+      // is truncated, never refused.
+      title: z
+        .string()
+        .min(1)
+        .max(64_000)
+        .transform((title) => title.slice(0, 240)),
+    })
+    .strict();
+  const actor = (locals: Record<string, unknown>) => {
+    const session = locals.authSession as { id?: unknown } | undefined;
+    return typeof session?.id === 'string' ? `operator:${session.id.slice(0, 12)}` : 'operator';
+  };
+  // Rows a dismissal hides now, titled from the row under the current Inbox
+  // read policy (the stored title is audit only). Derived items are listed by
+  // the seat view's `dismissed`, in the seat's own scope.
+  router.get('/needs-you/dismissed', (_req, res) => {
+    center.reconcile();
+    const at = new Map(center.store.needsYouDismissals().map((d) => [d.itemId, d.dismissedAt]));
+    res.json({
+      items: center.store.dismissedNeedsRows().map((row) => ({
+        itemId: row.id,
+        title: row.title,
+        dismissedAt: at.get(row.id) ?? row.createdAt,
+      })),
+    });
+  });
+  router.post('/needs-you/dismiss', operatorAuthMiddleware, (req, res) => {
+    const parsed = dismissBody.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid dismissal' });
+    const { itemId, fingerprint } = parsed.data;
+    // The disk item blocks every new chat and clears by itself.
+    if (itemId === DISK_FLOOR_ITEM_ID)
+      return res
+        .status(400)
+        .json({ error: 'This item cannot be dismissed', code: 'not_dismissable' });
+    // A notification row is dismissed only as a row, and must exist; a derived
+    // item hides only while its fingerprint matches, so new state shows again.
+    const row = center.store.get(itemId);
+    if (row && fingerprint !== ROW_FINGERPRINT)
+      return res.status(400).json({ error: 'Invalid dismissal', code: 'row_fingerprint' });
+    if (!row && fingerprint === ROW_FINGERPRINT)
+      return res.status(404).json({ error: 'Needs you item not found', code: 'not_found' });
+    const by = actor(res.locals);
+    center.store.dismissNeedsYou({ ...parsed.data, actor: by });
+    log.info('Needs you item dismissed', {
+      stage: 'needs_you_dismiss',
+      code: 'needs_you_dismissed',
+      itemId,
+      actor: by,
+    });
+    center.changed();
+    res.json({ ok: true });
+  });
+  router.post('/needs-you/restore', operatorAuthMiddleware, (req, res) => {
+    const parsed = dismissBody.pick({ itemId: true }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid restore' });
+    const by = actor(res.locals);
+    if (!center.store.restoreNeedsYou(parsed.data.itemId, by))
+      return res.status(404).json({ error: 'Not dismissed', code: 'not_dismissed' });
+    log.info('Needs you item restored', {
+      stage: 'needs_you_dismiss',
+      code: 'needs_you_restored',
+      itemId: parsed.data.itemId,
+      actor: by,
+    });
+    center.changed();
+    res.json({ ok: true });
   });
   router.post('/:id/archive', reconcileSources, operatorAuthMiddleware, (req, res) => {
     const id = req.params.id;

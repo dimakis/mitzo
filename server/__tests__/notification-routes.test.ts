@@ -13,7 +13,7 @@ import { NotificationCenter } from '../notification-center.js';
 import { UnifiedInbox } from '../unified-inbox.js';
 import { notificationRouter } from '../notification-routes.js';
 import { INTERNAL_TOKEN } from '../internal-token.js';
-import { registerPending, removePending } from '../permissions.js';
+import { hasPending, registerPending, removePending } from '../permissions.js';
 import { interactiveRespondRequest } from '@mitzo/protocol';
 
 async function setup(path = ':memory:') {
@@ -40,6 +40,75 @@ async function setup(path = ':memory:') {
     },
   };
 }
+describe('Needs you Dismiss', () => {
+  it('hides a live approval without answering it; it stays answerable and restorable', async () => {
+    const s = await setup();
+    const resolver = vi.fn();
+    const permId = 'dismiss-live';
+    const id = `permission:${permId}`;
+    const request0 = { permId, toolName: 'Bash', toolInput: 'npm test', sessionId: 's1' };
+    registerPending(permId, 'Bash', resolver, { command: 'npm test' }, 'elevated', 's1', request0);
+    const auth = { Authorization: `Bearer ${s.token}` };
+    const needs = () => s.store.feed('needs').items.map((item) => item.id);
+    try {
+      expect(needs()).toEqual([id]);
+      const body = { itemId: id, fingerprint: 'row', title: 'Run tests?' };
+      expect(
+        (await request(s.app).post('/api/notifications/needs-you/dismiss').send(body)).status,
+      ).toBe(401);
+      const missing = { ...body, itemId: 'permission:nope' };
+      expect(
+        (await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(missing))
+          .status,
+      ).toBe(404);
+      // A row is dismissed only as a row; the disk item never.
+      const post = (payload: object) =>
+        request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(payload);
+      expect((await post({ ...body, fingerprint: 'abc123' })).body.code).toBe('row_fingerprint');
+      expect(
+        (await post({ itemId: 'disk:below-floor', fingerprint: 'abc123', title: 'Disk' })).body
+          .code,
+      ).toBe('not_dismissable');
+      expect(needs()).toEqual([id]);
+      // A long question's full text is accepted and kept as a 240-character
+      // audit copy, never refused.
+      const dismissed = await request(s.app)
+        .post('/api/notifications/needs-you/dismiss')
+        .set(auth)
+        .send({ ...body, title: 'q'.repeat(2000) });
+      expect(dismissed.status).toBe(200);
+      expect(s.store.needsYouDismissals()[0]?.title).toHaveLength(240);
+      // Hidden from Needs you and the badge, but nothing was decided.
+      expect(needs()).toEqual([]);
+      expect(s.store.needsAttentionCount()).toBe(0);
+      expect(hasPending(permId)).toBe(true);
+      expect(resolver).not.toHaveBeenCalled();
+      expect(s.store.get(id)).toMatchObject({ resolvedAt: null, archivedAt: null });
+      const list = await request(s.app).get('/api/notifications/needs-you/dismissed').set(auth);
+      // Titled from the row itself, never the client-supplied audit copy.
+      expect(list.body.items).toEqual([
+        { itemId: id, title: s.store.get(id)!.title, dismissedAt: expect.any(Number) },
+      ]);
+      const restored = await request(s.app)
+        .post('/api/notifications/needs-you/restore')
+        .set(auth)
+        .send({ itemId: id });
+      expect(restored.status).toBe(200);
+      expect(needs()).toEqual([id]);
+      // Dismiss again: the request is still answered from its chat as usual.
+      await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(body);
+      const answer = await request(s.app)
+        .post(`/api/notifications/${id}/respond`)
+        .set(auth)
+        .send({ sessionId: 's1', decision: 'once' });
+      expect(answer.status).toBe(200);
+      expect(resolver).toHaveBeenCalledOnce();
+    } finally {
+      removePending(permId);
+      s.close();
+    }
+  });
+});
 describe('notification API', () => {
   it('rechecks a replaced live permission scope instead of trusting the stored banner', async () => {
     const s = await setup();

@@ -132,6 +132,12 @@ export {
   type PrWatchCoverageDecision,
   type PrWatchCoverageOutcome,
 } from './pr-watch-coverage-api.js';
+export {
+  NeedsYouDismissalApiClient,
+  NeedsYouDismissalSchema,
+  type NeedsYouDismissal,
+  type NeedsYouDismissalOutcome,
+} from './needs-you-dismissal-api.js';
 
 export {
   MessageReactionsApiClient,

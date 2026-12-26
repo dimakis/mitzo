@@ -15,6 +15,23 @@ const live = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_
 /** Needs you: live requests plus questions whose card expired unanswered. Those
  * grant nothing; they stay until the operator dismisses (archives) them. */
 const needs = `((${live}) OR unanswered=1)`;
+/** Notification rows the operator dismissed from Needs you (a row's
+ * fingerprint is always ROW_FINGERPRINT). Kept out of `needs`, which also
+ * defines a partial index and so cannot hold a subquery. */
+const notDismissed = 'id NOT IN (SELECT item_id FROM needs_you_dismissals)';
+/** The fingerprint of a Needs-you item backed by a notification row. */
+export const ROW_FINGERPRINT = 'row';
+/** A derived item (orphaned or merge-ready PRs, held worker, timers) still
+ * present this long after its dismissal shows again. */
+export const DERIVED_DISMISSAL_MS = 14 * 24 * 60 * 60_000;
+/** One dismissed Needs-you item, as the reversible Dismissed view lists it. */
+export interface NeedsYouDismissal {
+  itemId: string;
+  fingerprint: string;
+  title: string;
+  actor: string;
+  dismissedAt: number;
+}
 
 /** inbox_ref: 0 = no inbox source (visible), 1 = named source (current policy
  * decides), anything else (malformed record or filename, NULL) = never visible.
@@ -128,6 +145,14 @@ export class NotificationStore {
     );
     CREATE INDEX IF NOT EXISTS notifications_created ON notifications(created_at DESC, id);
     CREATE TABLE IF NOT EXISTS notification_preferences (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS needs_you_dismissals (
+      item_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, title TEXT NOT NULL,
+      actor TEXT NOT NULL, dismissed_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS needs_you_dismissal_log (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, action TEXT NOT NULL,
+      fingerprint TEXT, actor TEXT NOT NULL, at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS notification_delivered_devices (
       notification_id TEXT NOT NULL, device TEXT NOT NULL, PRIMARY KEY(notification_id, device)
     );`);
@@ -286,6 +311,9 @@ export class NotificationStore {
           archiveTransition ? 1 : 0,
           input.id,
         );
+      // Renewed (reopened, escalated to critical, fresh critical content):
+      // a dismissal of the earlier state must not hide the new one.
+      if (renewed) this.dropDismissal(input.id, 'renew', 'system', at);
     }
     if (input.inbox?.status === 'resolved') this.resolveInbox(input.id);
     return true;
@@ -324,7 +352,7 @@ export class NotificationStore {
     const values: (string | number)[] = [];
     // Search intentionally crosses the named views while respecting refinements.
     if (!query.query.trim()) {
-      if (query.view === 'needs') clauses.push(needs);
+      if (query.view === 'needs') clauses.push(needs, notDismissed);
       if (query.view === 'briefings') clauses.push("inbox_category='briefing'");
       if (query.view === 'proposals') clauses.push("inbox_category='proposal'");
     } else {
@@ -566,12 +594,110 @@ export class NotificationStore {
         .changes > 0
     );
   }
+  /**
+   * Hide one Needs-you item from Needs you, the Inbox Needs view and the badge.
+   * It answers, approves, resolves and archives nothing: a pending request
+   * stays answerable in its chat. A derived item (no row) hides only while its
+   * fingerprint is unchanged, so new state shows again. Every dismissal and
+   * restore is appended to needs_you_dismissal_log.
+   */
+  dismissNeedsYou(
+    input: { itemId: string; fingerprint: string; title: string; actor: string },
+    now = Date.now(),
+  ): void {
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO needs_you_dismissals (item_id, fingerprint, title, actor, dismissed_at)
+           VALUES (?, ?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+           title=excluded.title, actor=excluded.actor, dismissed_at=excluded.dismissed_at`,
+        )
+        .run(input.itemId, input.fingerprint, input.title.slice(0, 240), input.actor, now);
+      this.logDismissal(input.itemId, 'dismiss', input.fingerprint, input.actor, now);
+    })();
+  }
+  /** Show a dismissed item again; false when it was not dismissed. */
+  restoreNeedsYou(itemId: string, actor: string, now = Date.now()): boolean {
+    return this.dropDismissal(itemId, 'restore', actor, now);
+  }
+  /** Forget a dismissal that can no longer hide anything (its item changed,
+   * recurred or went away), so the stored set never outgrows what it hides. */
+  forgetNeedsYouDismissal(itemId: string, now = Date.now()): boolean {
+    return this.dropDismissal(itemId, 'expire', 'system', now);
+  }
+  /**
+   * Drop dismissals that no longer hide anything: a row that left Needs you
+   * (resolved, archived or deleted), and a derived item dismissed more than
+   * DERIVED_DISMISSAL_MS ago (it shows again). Each is logged as expired.
+   */
+  pruneNeedsYouDismissals(now = Date.now()): number {
+    const stale = this.db
+      .prepare(
+        `SELECT item_id FROM needs_you_dismissals d WHERE
+         (fingerprint=? AND NOT EXISTS (SELECT 1 FROM notifications n
+           WHERE n.id=d.item_id AND n.archived_at IS NULL AND ${needs}))
+         OR (fingerprint<>? AND dismissed_at <= ?)`,
+      )
+      .all(ROW_FINGERPRINT, ROW_FINGERPRINT, now - DERIVED_DISMISSAL_MS) as { item_id: string }[];
+    return stale.filter((row) => this.forgetNeedsYouDismissal(row.item_id, now)).length;
+  }
+  /** Dismissals, newest first (derived items are matched by the seat view). */
+  needsYouDismissals(): NeedsYouDismissal[] {
+    return this.db
+      .prepare(
+        `SELECT item_id AS itemId, fingerprint, title, actor, dismissed_at AS dismissedAt
+         FROM needs_you_dismissals ORDER BY dismissed_at DESC, item_id`,
+      )
+      .all() as NeedsYouDismissal[];
+  }
+  /** Rows a dismissal hides right now: still in Needs you and visible under
+   * the current Inbox read policy. Titles come from the rows, never from the
+   * stored audit copy. */
+  dismissedNeedsRows(now = Date.now()): MitzoNotification[] {
+    this.refreshInboxPolicy();
+    this.expire(now);
+    return (
+      this.db
+        .prepare(
+          `SELECT n.* FROM notifications n JOIN needs_you_dismissals d ON d.item_id=n.id
+           WHERE d.fingerprint=? AND n.archived_at IS NULL AND ${needs} AND ${visible}
+           ORDER BY d.dismissed_at DESC, n.id LIMIT 100`,
+        )
+        .all(ROW_FINGERPRINT) as Row[]
+    ).map(item);
+  }
+  private dropDismissal(
+    itemId: string,
+    action: 'restore' | 'expire' | 'renew',
+    actor: string,
+    now: number,
+  ): boolean {
+    return this.db.transaction(() => {
+      const removed =
+        this.db.prepare('DELETE FROM needs_you_dismissals WHERE item_id=?').run(itemId).changes > 0;
+      if (removed) this.logDismissal(itemId, action, null, actor, now);
+      return removed;
+    })();
+  }
+  private logDismissal(
+    itemId: string,
+    action: 'dismiss' | 'restore' | 'expire' | 'renew',
+    fingerprint: string | null,
+    actor: string,
+    at: number,
+  ): void {
+    this.db
+      .prepare(
+        'INSERT INTO needs_you_dismissal_log (item_id, action, fingerprint, actor, at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(itemId, action, fingerprint, actor, at);
+  }
   feed(filter: NotificationFilter = 'all', now = Date.now(), limit = 100, offset = 0) {
     this.refreshInboxPolicy();
     this.expire(now);
     const category =
       filter === 'needs'
-        ? needs
+        ? `${needs} AND ${notDismissed}`
         : filter === 'sessions'
           ? "kind='session'"
           : filter === 'updates'
@@ -605,7 +731,7 @@ export class NotificationStore {
     return (
       this.db
         .prepare(
-          `SELECT COUNT(*) AS n FROM notifications WHERE archived_at IS NULL AND (${needs}) AND ${visible}`,
+          `SELECT COUNT(*) AS n FROM notifications WHERE archived_at IS NULL AND (${needs}) AND ${notDismissed} AND ${visible}`,
         )
         .get() as { n: number }
     ).n;

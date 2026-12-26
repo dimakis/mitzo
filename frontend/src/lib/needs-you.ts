@@ -37,6 +37,8 @@ export interface NeedsYouEntry {
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
+  /** Dismiss identity (NeedsYouItem.fingerprint); absent when it cannot be dismissed (disk). */
+  fingerprint?: string;
 }
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
@@ -51,6 +53,8 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
 };
 
 const DISK_TARGET_LABEL = 'See what can be reclaimed';
+/** The fingerprint of an item backed by a notification row (server ROW_FINGERPRINT). */
+const ROW_FINGERPRINT = 'row';
 
 /** The "Not enough disk" row: from the seat view, or from the live reading when
  * Needs you falls back to Inbox (no seat). One row either way. */
@@ -147,6 +151,7 @@ export function entryFromSeatItem(
         }
       : {}),
     ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
+    ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
   };
 }
 
@@ -208,6 +213,7 @@ export function entryFromNotification(
         : `/inbox?notice=${encodeURIComponent(item.id)}`,
       targetLabel: 'Open in Inbox',
       respond: null,
+      fingerprint: ROW_FINGERPRINT,
     };
   const request = item.request;
   const question = item.kind === 'question' || !!request?.questions?.length;
@@ -245,6 +251,7 @@ export function entryFromNotification(
       : `/inbox?notice=${encodeURIComponent(item.id)}`,
     targetLabel: item.sessionId ? 'Open chat' : 'Open in Inbox',
     respond: answerable ? { sessionId: item.sessionId!, decisions: [...DECISIONS] } : null,
+    fingerprint: ROW_FINGERPRINT,
   };
 }
 
