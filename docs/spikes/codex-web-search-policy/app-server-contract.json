@@ -1,5 +1,5 @@
 {
-  "codexCliVersion": "0.171.0",
+  "codexCliVersion": "0.178.0",
   "generatedWith": "codex app-server generate-json-schema --experimental",
   "serverRequestMethods": [
     "item/commandExecution/requestApproval",

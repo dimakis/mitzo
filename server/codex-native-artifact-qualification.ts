@@ -1,7 +1,7 @@
-/** Official aarch64-apple-darwin 0.171.0 artifact exercised by the no-model
+/** Official aarch64-apple-darwin 0.178.0 artifact exercised by the no-model
  * native/kernel fixtures. Version text alone cannot qualify executable bytes. */
 const QUALIFIED_NATIVE_MAC_ARTIFACT =
-  'fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42';
+  '0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532';
 export const NATIVE_MAC_ARTIFACT_UNAVAILABLE =
   'Native Mac execution is unavailable for this unqualified Codex artifact.';
 export class NativeMacExecutionUnavailableError extends Error {

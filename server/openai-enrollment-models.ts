@@ -7,6 +7,9 @@ const frontierEfforts = [...ordinaryEfforts, 'ultra'];
 /** Availability comes from this account; labels and capability bounds remain code-owned. */
 export const REVIEWED_OPENAI_ENROLLMENT_MODELS: readonly CatalogModel[] = Object.freeze(
   [
+    // Codex 0.178.0 also offers a Codex-only `persistent` level for Astra 6.3;
+    // it is not a reviewed API-key capability, so the bound stays at ultra.
+    { id: 'gpt-6.3-astra', label: 'Astra 6.3', reasoningEfforts: frontierEfforts },
     { id: 'gpt-6.2-sol', label: 'Sol 6.2', reasoningEfforts: frontierEfforts },
     { id: 'gpt-6.2-astra', label: 'Astra 6.2', reasoningEfforts: frontierEfforts },
     { id: 'gpt-6.1-sol', label: 'Sol 6.1', reasoningEfforts: frontierEfforts },

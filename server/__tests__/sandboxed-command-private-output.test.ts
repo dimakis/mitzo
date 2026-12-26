@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { agentProcessCommand } from '../agent-process-tier.js';
 import { executeSandboxedCommand } from '../sandboxed-command.js';
 
 vi.mock('node:child_process', async (original) => ({
@@ -63,6 +64,10 @@ it('separates bounded structured stdout from interpreter warnings only for the p
 it('preserves the existing merged result shape and ordering by default', async () => {
   child('out', 'err');
   expect(await run()).toEqual({ content: 'outerr', isError: false });
+  // Agent commands run below the server's tier.
+  const [command, args] = vi.mocked(spawn).mock.lastCall!;
+  const [launcher, prefix] = agentProcessCommand(process.execPath, []);
+  expect([command, args.slice(0, prefix.length)]).toEqual([launcher, prefix]);
 });
 it('counts both streams against the same output cap and never returns overflowing chunks', async () => {
   child('1234', '5678');

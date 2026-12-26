@@ -449,6 +449,7 @@ export {
 
 export * from './chat-input-limits.js';
 export * from './codex-steering.js';
+export * from './model-modality.js';
 
 export {
   MessageReplyIdSchema,

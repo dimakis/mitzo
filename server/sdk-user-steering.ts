@@ -63,6 +63,10 @@ export class SdkUserSteering {
       activeCommandId(): string | undefined;
       ordinaryCommandId?(): string | undefined;
       push(input: SDKUserMessage): void;
+      /** Whether the session's selected model accepts image blocks. Images
+       * are refused only on an explicit `false`; an owner that cannot answer
+       * keeps its existing (permissive) behavior. */
+      modelAcceptsImages?(): boolean;
     },
   ) {}
   async steer(raw: CodexSteerInput, authorize: () => void): Promise<UserSteerResult> {
@@ -72,6 +76,18 @@ export class SdkUserSteering {
     const { events, sessionId, operator } = this.owner;
     const previous = events.userSteering.read(sessionId, operator, input);
     if (previous) return { status: this.settledStatus(input, previous) };
+    // Refuse image blocks the selected model cannot read before they are
+    // retained or pushed into the live query's stdin. The settled-duplicate
+    // check above runs first so a retried correction keeps its receipt.
+    if (input.images?.length && this.owner.modelAcceptsImages?.() === false) {
+      log.warn('SDK correction images refused for a model without image input', {
+        code: 'model_input_modality_unsupported',
+        stage: 'steer_admission',
+        sessionId,
+        requestId: input.requestId,
+      });
+      return { status: 'rejected' };
+    }
     if (this.owner.activeCommandId() !== input.targetCommandId) return { status: 'stale_target' };
     const reserved = events.userSteering.reserve(
       sessionId,

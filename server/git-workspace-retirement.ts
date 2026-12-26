@@ -10,12 +10,14 @@ import {
   readdir,
   realpath,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { measureBucket } from './disk-guard.js';
 import { createLogger, type Logger } from './logger.js';
+import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
 const log = createLogger('workspace-retirement');
 
@@ -57,7 +59,8 @@ export const REGENERABLE_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
   '.mypy_cache',
   '.ruff_cache',
 ]);
-/** Regenerable children of the per-workspace `.mitzo-devtools` directory. */
+/** Regenerable children of the per-workspace `.mitzo-devtools` directory,
+ * including the build caches cloned from the host store (workspace-build-caches.ts). */
 export const REGENERABLE_DEVTOOLS: ReadonlySet<string> = new Set([
   'tmp',
   'cache',
@@ -65,6 +68,7 @@ export const REGENERABLE_DEVTOOLS: ReadonlySet<string> = new Set([
   'browsers',
   'toolchains',
   'prefix',
+  ...BUILD_CACHE_DIRECTORIES,
 ]);
 const IGNORED_FILE_NAMES = new Set(['.DS_Store']);
 const MAX_IGNORED_BYTES = 256 * 1024 * 1024;
@@ -394,6 +398,70 @@ export interface GitInspectionOptions {
   allowWorktrees?: ReadonlySet<string>;
 }
 
+const MAX_ALTERNATE_DEPTH = 5; // Git ignores alternates nested deeper than this.
+const C_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  '\\': 92,
+};
+
+/** Git's C-style quoting (`"a\"b\303\251"`), used for unusual bytes in paths.
+ * Undefined when malformed. */
+function unquoteC(line: string): string | undefined {
+  const bytes: number[] = [];
+  for (let index = 1; index < line.length; index++) {
+    const char = line[index];
+    if (char === '"') return index === line.length - 1 ? Buffer.from(bytes).toString() : undefined;
+    if (char !== '\\') {
+      bytes.push(...Buffer.from(char));
+      continue;
+    }
+    const next = line[++index];
+    const octal = line.slice(index, index + 3);
+    if (/^[0-3][0-7]{2}$/.test(octal)) {
+      bytes.push(parseInt(octal, 8));
+      index += 2;
+    } else if (next in C_ESCAPES) bytes.push(C_ESCAPES[next]);
+    else return undefined;
+  }
+  return undefined;
+}
+
+/** The first object directory reachable through `objects/info/alternates`
+ * (followed transitively, as Git does) that does not exist. Objects borrowed
+ * from it are gone, so Git reports them as bad. */
+async function findMissingAlternate(
+  objects: string,
+  depth = 0,
+  seen = new Set<string>(),
+): Promise<string | undefined> {
+  if (depth > MAX_ALTERNATE_DEPTH || seen.has(objects)) return undefined;
+  seen.add(objects);
+  const list = await readFile(join(objects, 'info', 'alternates'), 'utf8').catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    },
+  );
+  for (const raw of list.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const entry = line.startsWith('"') ? unquoteC(line) : line;
+    const path = resolve(objects, entry ?? line);
+    if (entry === undefined || !(await stat(path).catch(() => undefined))?.isDirectory())
+      return path;
+    const missing = await findMissingAlternate(path, depth + 1, seen);
+    if (missing) return missing;
+  }
+  return undefined;
+}
+
 /** Read-only inspection. Never writes to the repository (optional locks off). */
 export async function inspectGitWorkspace(
   directory: string,
@@ -430,6 +498,13 @@ export async function inspectGitWorkspace(
     return refusal(base, 'external_git_directory', 'Workspace Git directory is external');
   if (kind === 'linked' && (await exists(join(gitDir, 'locked'))))
     return refusal(base, 'worktree_locked', 'Locked worktrees are retained');
+  const missingAlternate = await findMissingAlternate(join(commonDir, 'objects'));
+  if (missingAlternate)
+    return refusal(
+      { ...base, kind, gitDirectory: gitDir, commonDirectory: commonDir },
+      'alternates_missing',
+      `Object alternates point at a missing directory: ${missingAlternate}`,
+    );
 
   const configKeys = new Set(
     (
@@ -439,7 +514,11 @@ export async function inspectGitWorkspace(
       .filter(Boolean)
       .map((key) => key.toLowerCase()),
   );
-  if (configKeys.has('extensions.worktreeconfig'))
+  // Git exits 128 listing per-worktree config when the worktree has none.
+  if (
+    configKeys.has('extensions.worktreeconfig') &&
+    (await exists(join(gitDir, 'config.worktree')))
+  )
     for (const key of (
       await git(directory, ['config', '--worktree', '--list', '--name-only'], { allowExit: [1] })
     ).stdout.split('\n'))
@@ -757,15 +836,48 @@ async function entry(directory: string, name: string) {
   return { name, sha256: await sha256File(path), bytes: (await lstat(path)).size };
 }
 
+export interface SnapshotOptions {
+  /** Largest uncommitted patch kept; a larger one refuses the snapshot. */
+  maxPatchBytes?: number;
+}
+
 /** Write bundle/patch/ignored tar and a manifest for an inspected workspace into
- * a fresh private directory. Each artefact is verified before it counts. */
+ * a fresh private directory. Each artefact is verified before it counts. A
+ * snapshot that fails is removed: it preserves nothing, and the workspace is
+ * still there. */
 export async function snapshotInspectedWorkspace(
   inspection: GitWorkspaceInspection,
   destination: string,
+  options: SnapshotOptions = {},
 ): Promise<GitSnapshotManifest> {
   if (inspection.refusal)
     throw new GitRetirementError(inspection.refusal.code, inspection.refusal.detail);
   await mkdir(destination, { mode: 0o700 });
+  try {
+    return await writeSnapshot(inspection, destination, options);
+  } catch (error) {
+    await discardSnapshot(destination, 'snapshot');
+    throw error;
+  }
+}
+
+/** Remove a snapshot that preserves nothing. A failure to remove it is logged
+ * and never replaces the failure that made it useless. */
+async function discardSnapshot(destination: string, stage: 'snapshot' | 'before-remove') {
+  await removeTree(destination).catch((error: unknown) =>
+    log.warn('failed snapshot not removed', {
+      destination,
+      stage,
+      code: (error as NodeJS.ErrnoException).code ?? 'unknown',
+    }),
+  );
+}
+
+async function writeSnapshot(
+  inspection: GitWorkspaceInspection,
+  destination: string,
+  options: SnapshotOptions,
+): Promise<GitSnapshotManifest> {
   const { directory } = inspection;
   const manifest: GitSnapshotManifest = {
     version: 2,
@@ -825,7 +937,7 @@ export async function snapshotInspectedWorkspace(
         ],
         patch,
         { GIT_INDEX_FILE: index },
-        MAX_PATCH_BYTES,
+        options.maxPatchBytes ?? MAX_PATCH_BYTES,
       );
       if ((await lstat(patch)).size > 0) {
         await git(directory, inspection.head ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], {
@@ -877,7 +989,11 @@ export async function snapshotInspectedWorkspace(
     manifest.nested.push({
       path: nested.path.slice(inspection.path ? inspection.path.length + 1 : 0),
       directory: nestedDirectory,
-      manifest: await snapshotInspectedWorkspace(nested, join(destination, nestedDirectory)),
+      manifest: await snapshotInspectedWorkspace(
+        nested,
+        join(destination, nestedDirectory),
+        options,
+      ),
     });
   }
   await writeFile(join(destination, 'manifest.json'), JSON.stringify(manifest, null, 2), {
@@ -921,6 +1037,8 @@ export interface WorkspaceDeletionRecord {
   /** Empty the directory instead of removing it (see RetireGitWorkspaceOptions). */
   keepDirectory?: boolean;
   log?: Pick<Logger, 'info'>;
+  /** Called after the fresh inspection matches, just before anything is deleted. */
+  onDeleting?(): void;
 }
 
 /** Every workspace deletion is logged here, whichever owner requested it. */
@@ -935,6 +1053,7 @@ export async function removeInspectedWorkspace(
       'Workspace changed after it was inspected; it was retained',
     );
   const measured = await measureBucket({ name: 'retirement', path: inspection.directory });
+  deletion.onDeleting?.();
   if (inspection.kind === 'linked') {
     // Before, not after a failure: Git drops the worktree's record even when it
     // cannot delete every file, so the removal cannot be retried.
@@ -974,7 +1093,7 @@ export async function removeInspectedWorkspace(
   });
 }
 
-export interface RetireGitWorkspaceOptions {
+export interface RetireGitWorkspaceOptions extends SnapshotOptions {
   archiveRoot: string;
   operationId: string;
   /** Owner fence, called before each effect. Throwing retains the workspace. */
@@ -1011,19 +1130,30 @@ export async function retireGitWorkspace(
     );
   await options.assertCurrent?.('inspected');
   const destination = join(archiveRoot, options.operationId);
-  await snapshotInspectedWorkspace(inspection, destination);
-  const snapshot: GitSnapshotReceipt = {
-    directory: destination,
-    manifestSha256: await sha256File(join(destination, 'manifest.json')),
-    clean: inspection.cleanAndPushed,
-  };
-  await options.assertCurrent?.('before-remove');
-  await removeInspectedWorkspace(inspection, {
-    reason: options.reason ?? 'retirement',
-    snapshot: destination,
-    keepDirectory: options.keepDirectory,
-    log: options.log,
-  });
+  await snapshotInspectedWorkspace(inspection, destination, options);
+  let snapshot: GitSnapshotReceipt;
+  let deleting = false;
+  try {
+    snapshot = {
+      directory: destination,
+      manifestSha256: await sha256File(join(destination, 'manifest.json')),
+      clean: inspection.cleanAndPushed,
+    };
+    await options.assertCurrent?.('before-remove');
+    await removeInspectedWorkspace(inspection, {
+      reason: options.reason ?? 'retirement',
+      snapshot: destination,
+      keepDirectory: options.keepDirectory,
+      log: options.log,
+      onDeleting: () => (deleting = true),
+    });
+  } catch (error) {
+    // Nothing was deleted yet, so the workspace keeps its own work and a sweep
+    // will try again with a fresh snapshot. Once deletion has begun the snapshot
+    // may be the only copy, so it stays.
+    if (!deleting) await discardSnapshot(destination, 'before-remove');
+    throw error;
+  }
   return { snapshot, inspection };
 }
 

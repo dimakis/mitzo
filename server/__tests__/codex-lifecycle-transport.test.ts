@@ -171,6 +171,16 @@ it.each([
   },
 );
 
+it('reports why the executable could not start instead of the launcher exit', async () => {
+  const { child } = setup();
+  const client = new CodexAppServerClient(child, { launchedExecutable: '/nonexistent/codex' });
+  const rejected = expect(client.initialize()).rejects.toMatchObject({
+    diagnostic: { reason: 'process_error', causeCode: 'ENOENT' },
+  });
+  child.emit('exit', 66, null);
+  await rejected;
+});
+
 it('retains a typed stdin write-callback failure before a subsequent stream error', async () => {
   const { child, sent, reply } = setup();
   const closed = vi.fn();

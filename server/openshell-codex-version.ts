@@ -17,12 +17,16 @@
  * Shaped like Local Codex's REVIEWED_V2_CLI_UPGRADES, but a separate review.
  * Dimitri accepted renewal across 0.160.0 -> 0.171.0 for Deploy 3 on 2026-11-30
  * (PR #1491) and chose to keep retained 0.160.0 sandboxes continuable after
- * the image rebuild. See docs/features/codex-runtime-0.171.0.md. Unlisted
- * versions stay refused; add an entry only with a new review.
+ * the image rebuild. See docs/features/codex-runtime-0.171.0.md. The image
+ * was never rebuilt on 0.171.0, so the deployed image still runs 0.160.0; the
+ * 0.178.0 upgrade (docs/features/codex-runtime-0.178.0.md) keeps admitting
+ * both earlier versions so OpenShell chats keep working until the image is
+ * rebuilt on the pin. Unlisted versions stay refused; add an entry only with
+ * a new review.
  */
 const REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES: Readonly<Record<string, readonly string[]>> =
   Object.freeze({
-    '0.171.0': Object.freeze(['0.160.0']),
+    '0.178.0': Object.freeze(['0.171.0', '0.160.0']),
   });
 
 export function reviewedOpenShellCodexPriorVersions(current: string): readonly string[] {

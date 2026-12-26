@@ -216,6 +216,10 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { MessageReactionsStore } from './message-reactions-store.js';
+import { messageReactionContext } from './message-reactions-context.js';
+import { messageReactionsRouter } from './message-reactions-routes.js';
+import { setMessageTurnSink } from './message-turn-binding.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
@@ -6286,6 +6290,15 @@ try {
     code: 'seat_store_unavailable',
   });
 }
+// Operator reactions on agent messages: host-only evidence, never agent context.
+const messageReactions = new MessageReactionsStore(join(mitzoDir, 'message-reactions.db'));
+setMessageTurnSink((binding) => {
+  const profile = eventStore.getSession(binding.conversationId)?.agentProfile;
+  messageReactions.recordTurn({
+    ...binding,
+    agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
+  });
+});
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6619,6 +6632,18 @@ mountObservedRouter(
         request.id,
         bindingNoticeResolution(request),
       ),
+  }),
+);
+
+mountObservedRouter(
+  app,
+  '/api/message-reactions',
+  messageReactionsRouter({
+    store: messageReactions,
+    operatorAuth: operatorAuthMiddleware,
+    context: (chatId) => messageReactionContext(seatStore, chatId),
+    isAssistantMessage: (conversationId, messageId) =>
+      eventStore.hasAssistantMessage(conversationId, messageId),
   }),
 );
 

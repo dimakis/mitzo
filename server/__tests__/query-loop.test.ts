@@ -4637,6 +4637,56 @@ describe('runQueryLoop', () => {
       expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
     });
 
+    it('binds each assistant message to its turn trace for operator reactions', async () => {
+      const { tracer } = await import('../tracing.js');
+      const { setMessageTurnSink } = await import('../message-turn-binding.js');
+      const traceId = 'ab'.repeat(16);
+      const start = vi.spyOn(tracer, 'startSpan').mockImplementation(((name: string) => {
+        const s = createTestSpan(name);
+        s.spanContext = () => ({ traceId, spanId: 'cd'.repeat(8), traceFlags: 1 });
+        recordedSpans.push(s);
+        return s;
+      }) as never);
+      const sink = vi.fn();
+      setMessageTurnSink(sink);
+      try {
+        registry.setSessionId(clientId, 'sess-bind-1');
+        await runQueryLoop(
+          eventStream([
+            {
+              type: 'stream_event',
+              event: { type: 'message_start', message: { id: 'bind-turn' } },
+            },
+            { type: 'result', session_id: 'sess-bind-1', is_error: false },
+          ]),
+          clientId,
+          registry,
+          abortController,
+          undefined,
+          undefined,
+          {
+            turnTraceAttributes: () => ({
+              'gen_ai.request.model': 'claude-opus-5-5',
+              'mitzo.account.id': 'acct-1',
+            }),
+          },
+        );
+        expect(sink).toHaveBeenCalledTimes(1);
+        expect(sink).toHaveBeenCalledWith(
+          expect.objectContaining({
+            conversationId: 'sess-bind-1',
+            messageId: 'bind-turn',
+            traceId,
+            model: 'claude-opus-5-5',
+            accountId: 'acct-1',
+          }),
+        );
+      } finally {
+        setMessageTurnSink(undefined);
+        start.mockRestore();
+      }
+    });
+
     it('ends the turn span at message_delta for harness streams without message_stop', async () => {
       // Harness-backed runtimes (Responses, Gemini, adviser replay) never emit
       // message_stop; their parent message_delta is terminal and must close

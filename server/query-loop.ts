@@ -1,5 +1,6 @@
 import type { ContextCompaction, SourceSnapshot } from '@mitzo/protocol';
 import type { SubagentDiagnostic } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import { bindClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { isSdkQueryRetiredEvent } from './sdk-query-retirement.js';
 import { replayUnstreamedAssistantMessages } from './unstreamed-assistant-replay.js';
@@ -24,6 +25,7 @@ import {
 import { createLogger } from './logger.js';
 import type { SessionRegistry, MessageSnapshot } from './session-registry.js';
 import { MessageStreamState } from './message-stream-state.js';
+import { recordMessageTurn } from './message-turn-binding.js';
 import type { EventStore } from './event-store.js';
 import { updateSessionSdkId } from './session-index.js';
 import { sendTurnCompleteNotification as ntfyTurnComplete } from './notify.js';
@@ -286,6 +288,11 @@ export interface QueryLoopOptions {
   resolveTokenLimits?: (provider: string, model: string) => Promise<ModelTokenLimits>;
   initialClientMsgId?: string;
   initialImages?: string[];
+  /** Caller-owned delivery evidence for images this conversation has sent
+   * (initial prompt or tool results). A successful history repair clears it
+   * mid-loop so later failures are not misclassified as image-modality
+   * refusals; when absent, the loop keeps its own evidence for its lifetime. */
+  imagesInConversationHistory?: { current: boolean };
   initialContextBlocks?: string[];
   initialSourceSnapshots?: SourceSnapshot[];
   connRegistry?: ConnectionRegistry;
@@ -987,6 +994,13 @@ async function _runQueryLoopInner(
   };
   let terminalOutcomeReported = false;
   const claudeSignals = new ClaudeProviderSignals();
+  // Delivery evidence for modality classification: images that entered this
+  // conversation's history (initial prompt or tool results) are re-sent by
+  // every later turn. The flag persists until a successful history repair
+  // proves the transcript no longer carries image blocks.
+  const imagesInConversationHistory = options?.imagesInConversationHistory ?? {
+    current: !!options?.initialImages?.length,
+  };
   const runtimeNoticeIds = new Set<string>();
   const persistenceNotices = new Set<string>();
   const reportTerminalOutcome = (error?: Error) => {
@@ -1290,6 +1304,10 @@ async function _runQueryLoopInner(
           let resultDiagnosticId: string | undefined;
           if (result.is_error === true && resultTopLevel) {
             resultDiagnosticId = randomUUID();
+            // The serving model's id when the turn produced one, else the bound
+            // selection: a first-turn rejection carries no assistant message
+            // that would report the API's full model id.
+            const servingModel = tokenModel ?? currentSession.accountBinding?.model;
             const classified =
               !result.provider_failure &&
               currentSession.userInterruptRequested !== true &&
@@ -1298,6 +1316,10 @@ async function _runQueryLoopInner(
                 ? claudeSignals.classify({
                     correlationId: resultDiagnosticId,
                     accountLabel: currentSession.accountBinding?.accountLabel,
+                    imageInTurn: imagesInConversationHistory.current,
+                    modelTextOnly:
+                      !!servingModel &&
+                      !modelAcceptsImagesForBinding(currentSession.accountBinding, servingModel),
                   })
                 : undefined;
             if (classified) result.provider_failure = classified;
@@ -1778,6 +1800,13 @@ async function _runQueryLoopInner(
               'turn.message_id',
               currentSession.currentSnapshot.messageId,
             );
+            // Write-only trace binding so operator reactions can cite this turn.
+            recordMessageTurn({
+              conversationId: resolvedSessionId ?? currentSession.sessionId ?? undefined,
+              messageId: currentSession.currentSnapshot.messageId,
+              traceId: currentTurnSpan.spanContext().traceId,
+              attributes: currentTurnAttribution,
+            });
 
             emit(v2('message_start', { messageId: messageState.messageId }));
 
@@ -2521,6 +2550,7 @@ async function _runQueryLoopInner(
                     if (imgId) imageRefs.push({ id: imgId, mediaType: img.mediaType });
                   }
                   if (imageRefs.length === 0) imageRefs = undefined;
+                  if (imageRefs) imagesInConversationHistory.current = true;
                 }
 
                 // Check if this is a subagent tool result
