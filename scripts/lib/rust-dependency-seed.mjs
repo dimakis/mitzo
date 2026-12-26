@@ -23,6 +23,7 @@ import {
   removeAbandonedBuild,
   rustChannelPattern,
   SEEDED_TOOLCHAIN_COMPONENTS,
+  hasSeededComponents,
   sharedCacheRetention,
 } from './dependency-store.mjs';
 import { failureCode, git, snapshotCommit } from './host-commands.mjs';
@@ -135,7 +136,7 @@ async function seededToolchains(parent) {
   for (const key of (await exists(parent)) ? await readdir(parent) : []) {
     if (!/^\d/.test(key)) continue;
     const metadata = await readJson(join(parent, key, 'entry.json'));
-    if (metadata) seeded.push({ key, selector: metadata.selector });
+    if (hasSeededComponents(metadata)) seeded.push({ key, selector: metadata.selector });
   }
   return seeded;
 }

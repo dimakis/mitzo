@@ -184,6 +184,12 @@ describe('workspace build caches', () => {
         { 'rust-toolchain.toml': '[toolchain]\nchannel = "1.96.0"\ncomponents = ["rust-src"]\n' },
         'unsupported_pin',
       ],
+      // rustup's default profile also carries rust-docs, which the seed lacks.
+      [
+        'default-profile',
+        { 'rust-toolchain.toml': '[toolchain]\nchannel = "1.96.0"\nprofile = "default"\n' },
+        'unsupported_pin',
+      ],
       [
         'targets',
         {

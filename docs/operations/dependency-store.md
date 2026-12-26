@@ -139,7 +139,8 @@ protected build:
    with a private `RUSTUP_HOME` and `CARGO_HOME`, reads `rustc -vV` and
    publishes the toolchain under `<version>-<host triple>` (prerelease versions
    add the commit date, since every nightly reports the same `release`). An
-   existing key is never republished. A channel that resolves to a key stored
+   existing key is never republished, unless its `entry.json` does not record
+   both components; such a copy is not served to tasks either. A channel that resolves to a key stored
    under another channel is reported as `shared:<that channel>` on every run;
    tasks selecting
    it by channel miss until it moves to a version of its own. If a due
@@ -191,7 +192,7 @@ rustup's minimal profile plus `clippy` and `rustfmt`. So there is no toolchain
 without a pin (`unpinned`), for a pin with no seeded entry (`miss`), for
 conflicting pins (`ambiguous_pin`), or for a pin file it cannot use exactly
 (`unsupported_pin`): a `path` toolchain, `targets`, a profile other than
-`minimal` or `default`, `components` beyond `clippy` and `rustfmt`, an unusual
+`minimal`, `components` beyond `clippy` and `rustfmt`, an unusual
 channel, or an unreadable file. Removing the pin withdraws the toolchain.
 
 Only Mitzo task workspaces are provisioned: direct children of a repository's

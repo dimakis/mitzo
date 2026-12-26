@@ -53,13 +53,12 @@ export async function readTaskFile(path, limit = 4096) {
 }
 const readSmallFile = readTaskFile;
 
-/** A structured pin the seed can serve: no path or targets, the minimal or
- * default profile, and only components the seed installs (clippy, rustfmt). */
+/** A structured pin the seed can serve: no path or targets, no profile beyond
+ * minimal, and only components the seed installs (clippy, rustfmt). */
 function seededShape(text) {
   if (/^\s*(?:targets|path)\s*=/m.test(text)) return false;
   const profile = /^\s*profile\s*=\s*["']([^"'\n]*)["']\s*$/m.exec(text);
-  if (/^\s*profile\s*=/m.test(text) && !['minimal', 'default'].includes(profile?.[1] ?? ''))
-    return false;
+  if (/^\s*profile\s*=/m.test(text) && profile?.[1] !== 'minimal') return false;
   if (!/^\s*components\s*=/m.test(text)) return true;
   const list = /^\s*components\s*=\s*\[([^\]]*)\]/m.exec(text)?.[1];
   if (list === undefined) return false;
