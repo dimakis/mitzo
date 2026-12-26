@@ -23,6 +23,13 @@ it('classifies nested startup failures without returning provider text or secret
   expect(
     claudeLoginFailureReason(Object.assign(new Error('private/path'), { code: 'ENOENT' })),
   ).toBe('native_file_missing');
+  expect(
+    claudeLoginFailureReason(
+      new Error('Pinned Claude login CLI is not installed', {
+        cause: Object.assign(new Error('private/path'), { code: 'MODULE_NOT_FOUND' }),
+      }),
+    ),
+  ).toBe('native_login_cli_missing');
   expect(claudeLoginFailureReason(new Error('Native login exited (1)'))).toBe('native_exit_1');
   expect(claudeLoginFailureReason(new Error('private-token-provider-response'))).toBe(
     'unclassified_native_failure',

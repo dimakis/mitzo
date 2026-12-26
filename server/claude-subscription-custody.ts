@@ -91,7 +91,11 @@ export function claudeSdkExecutable(): string {
  * opaque link instead. Chats, discovery and verification use the SDK binary. */
 export function claudeLoginExecutable(): string {
   if (process.platform !== 'darwin') throw unavailable();
-  return createRequire(import.meta.url).resolve(`claude-login-cli-darwin-${process.arch}/claude`);
+  try {
+    return createRequire(import.meta.url).resolve(`claude-login-cli-darwin-${process.arch}/claude`);
+  } catch (cause) {
+    throw new Error('Pinned Claude login CLI is not installed', { cause });
+  }
 }
 /** This release's installed SDK binary. Only Darwin hosts install one; elsewhere
  * reopen keeps the retained identity, which must still match exactly. */

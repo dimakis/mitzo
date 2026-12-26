@@ -18,6 +18,7 @@ export function claudeLoginFailureReason(cause: unknown): string {
   const reasons: Record<string, string> = {
     'Native login did not provide a sign-in link': 'native_link_timeout',
     'Native login expired': 'native_login_expired',
+    'Pinned Claude login CLI is not installed': 'native_login_cli_missing',
     'Native login custody unavailable': 'native_custody_unavailable',
     'Native login custody changed': 'native_custody_changed',
     'Native login URL unsupported': 'native_url_unsupported',

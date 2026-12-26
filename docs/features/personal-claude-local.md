@@ -146,8 +146,9 @@ On Apple silicon it is
 `node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`; Intel Macs use
 the corresponding `darwin-x64` package. Sign-in and refresh remain owned by Claude
 Code. In this manual setup, codes go directly to the CLI. The managed private form
-above relays one authorization code to that same native command; Mitzo does not
-exchange or copy OAuth tokens.
+above relays one authorization code to the pinned sign-in CLI instead
+(`claude-login-cli-darwin-<arch>`, see [Sign-in CLI pin](#sign-in-cli-pin)); Mitzo
+does not exchange or copy OAuth tokens.
 
 Give the account a dedicated physical directory, owned by the Mac user with mode
 0700, for example `$HOME/.claude-mitzo-personal`. Keep it outside `.mitzo` and the
