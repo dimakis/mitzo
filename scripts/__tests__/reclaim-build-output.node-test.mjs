@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
-import { findForeignEntry } from '../lib/cargo-output.mjs';
+import { findForeignEntry } from '../lib/tagged-output.mjs';
 import {
   findCheckouts,
   inspectCheckout,
@@ -306,6 +306,22 @@ it('recognises the names Cargo and rustc write', async () => {
   await writeFile(join(target, 'debug', 'app-x'), '', { mode: 0o755 });
   await mkdir(join(target, 'tmp'));
   assert.equal(await findForeignEntry(target), null);
+});
+
+it('recognises a Cargo registry and a Python environment, but not a file beside them', async () => {
+  const tasks = await container();
+  const layouts = {
+    registry: ['index', 'cache', 'src'],
+    '.venv': ['bin', 'lib', 'pyvenv.cfg', '.gitignore'],
+  };
+  for (const [name, entries] of Object.entries(layouts)) {
+    const directory = join(tasks, name);
+    await mkdir(directory);
+    for (const entry of ['CACHEDIR.TAG', ...entries]) await writeFile(join(directory, entry), '');
+    assert.equal(await findForeignEntry(directory), null);
+    await writeFile(join(directory, 'notes.md'), 'by hand');
+    assert.equal(await findForeignEntry(directory), join(directory, 'notes.md'));
+  }
 });
 
 it('checks only HEAD of a linked worktree and never touches its siblings', async () => {

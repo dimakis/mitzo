@@ -1,9 +1,11 @@
 /**
- * Tells Cargo's own build output from anything else kept in a `target/`.
+ * Tells what a build tool wrote into a directory it tagged (CACHEDIR.TAG) from
+ * anything else kept there.
  *
  * Git ignores `target/`, so notes, scratch crates or stubs placed there show up
  * neither as uncommitted nor as unpushed work. A caller that removes the
- * directory has to look inside. Only names Cargo and rustc write are known;
+ * directory has to look inside. Known are the names Cargo and rustc write into a
+ * target directory, Cargo's registry cache and a Python virtual environment;
  * everything else counts as foreign, other tools' output included.
  */
 import { lstat, readdir } from 'node:fs/promises';
@@ -16,13 +18,28 @@ const ROOT_FILES = new Set([
   '.future-incompat-report.json',
   '.DS_Store',
 ]);
+/** Other tagged directories, by the names their tool writes at the top. */
+const OTHER_LAYOUTS = [
+  { marker: 'index', names: new Set(['CACHEDIR.TAG', 'index', 'cache', 'src', '.DS_Store']) },
+  {
+    marker: 'pyvenv.cfg',
+    names: new Set(
+      'CACHEDIR.TAG .gitignore .lock .DS_Store pyvenv.cfg bin include lib lib64 share'.split(' '),
+    ),
+  },
+];
 const PROFILE_FILES = /^\.(cargo-lock|cargo-build-lock|cargo-artifact-lock|DS_Store)$/;
 const HASHED = /-[0-9a-f]{16}(\.|$)/;
 const ARTIFACT = /\.(d|rlib|rmeta|a|o|so|dylib|dll|lib|exp|exe|pdb|wasm|dwp|dSYM)$/;
 /** `target/<triple>/<profile>`, itself possibly below a nested target directory. */
 const ROOT_DEPTH = 3;
 
-const list = (directory) => readdir(directory, { withFileTypes: true });
+/** Removed during the scan (a build cleaning up): nothing left to protect. */
+const unlessGone = (value) => (cause) => {
+  if (cause.code === 'ENOENT') return value;
+  throw cause;
+};
+const list = (directory) => readdir(directory, { withFileTypes: true }).catch(unlessGone([]));
 const has = (entries, name) => entries.some((entry) => entry.name === name);
 
 /** A final artifact or rustc intermediate, directly in a profile, deps or examples. */
@@ -30,7 +47,8 @@ async function isArtifact(directory, entry) {
   if (entry.isDirectory()) return entry.name.endsWith('.dSYM');
   if (HASHED.test(entry.name) || ARTIFACT.test(entry.name)) return true;
   if (entry.name.includes('.') || !entry.isFile()) return false;
-  return ((await lstat(join(directory, entry.name))).mode & 0o111) !== 0; // a binary
+  const info = await lstat(join(directory, entry.name)).catch(unlessGone(null));
+  return !info || (info.mode & 0o111) !== 0; // a binary
 }
 
 async function foreignInProfile(directory, entries) {
@@ -55,22 +73,31 @@ async function foreignInProfile(directory, entries) {
   return null;
 }
 
-/** Path of the first entry in a target directory that Cargo did not write, or null. */
-export async function findForeignEntry(directory, depth = 0) {
-  for (const entry of await list(directory)) {
+async function foreignInTarget(directory, entries, depth) {
+  for (const entry of entries) {
     const path = join(directory, entry.name);
     if (!entry.isDirectory()) {
       if (!ROOT_FILES.has(entry.name)) return path;
       continue;
     }
-    const entries = await list(path);
-    if (entry.name === 'doc' && has(entries, 'static.files')) continue; // rustdoc
-    const foreign = has(entries, '.fingerprint')
-      ? await foreignInProfile(path, entries)
+    const children = await list(path);
+    if (entry.name === 'doc' && has(children, 'static.files')) continue; // rustdoc
+    const foreign = has(children, '.fingerprint')
+      ? await foreignInProfile(path, children)
       : depth < ROOT_DEPTH
-        ? await findForeignEntry(path, depth + 1)
+        ? await foreignInTarget(path, children, depth + 1)
         : path;
     if (foreign) return foreign;
   }
   return null;
+}
+
+/** Path of the first entry in a tagged directory that its tool did not write, or
+ * null. A directory that cannot be read throws: nothing is proven then. */
+export async function findForeignEntry(directory) {
+  const entries = await list(directory);
+  const layout = OTHER_LAYOUTS.find(({ marker }) => has(entries, marker));
+  if (!layout) return foreignInTarget(directory, entries, 0);
+  const foreign = entries.find((entry) => !layout.names.has(entry.name));
+  return foreign ? join(directory, foreign.name) : null;
 }

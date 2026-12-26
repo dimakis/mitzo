@@ -477,12 +477,12 @@ describe('retention sweep', () => {
   /** Cargo's target/: ignored, tagged per the Cache Directory Tagging Specification. */
   async function addBuildOutput(path: string) {
     await writeFile(join(path, '.git', 'info', 'exclude'), 'target/\n');
-    await mkdir(join(path, 'target', 'debug'), { recursive: true });
+    await mkdir(join(path, 'target', 'debug', '.fingerprint'), { recursive: true });
     await writeFile(
       join(path, 'target', 'CACHEDIR.TAG'),
       'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
     );
-    await writeFile(join(path, 'target', 'debug', 'app'), 'x'.repeat(4096));
+    await writeFile(join(path, 'target', 'debug', 'app'), 'x'.repeat(4096), { mode: 0o755 });
   }
 
   it('drops tagged build output after the shorter build-output idle time, keeping other caches', async () => {
@@ -646,6 +646,101 @@ describe('retention sweep', () => {
     });
     return { report, log };
   }
+
+  /** Git ignores both layouts whole, so only looking inside finds the files. */
+  async function addHandWritten(f: Awaited<ReturnType<typeof fixture>>, name: string) {
+    const path = await f.workspace(name, 0);
+    await addBuildOutput(path);
+    const scratch = join(path, 'target', 'flows-lib');
+    await mkdir(scratch);
+    await writeFile(join(scratch, 'Cargo.toml'), 'by hand\n');
+    return { path, file: join(scratch, 'Cargo.toml') };
+  }
+
+  it('keeps tagged build output that holds a hand-written file, naming it', async () => {
+    const f = await fixture();
+    const window = await addHandWritten(f, 'cargo-window');
+    const idle = await addHandWritten(f, 'cargo-idle');
+    await age(window.path, 1);
+    await age(idle.path, 5);
+    const { report, log } = await sweep(f, [stopped(window.path), stopped(idle.path)]);
+    const kept = ({ path, file }: { path: string; file: string }) => [
+      { path: join(path, 'target'), holds: file },
+    ];
+    expect(report.decisions).toMatchObject([
+      {
+        action: 'keep',
+        reason: 'build-output-holds-other-files',
+        keptBuildOutput: kept(window),
+      },
+      {
+        action: 'drop-caches',
+        reason: 'idle',
+        outcome: 'applied',
+        deletedPaths: [join(idle.path, 'node_modules')],
+        keptBuildOutput: kept(idle),
+      },
+    ]);
+    for (const item of [window, idle]) {
+      expect(await readFile(item.file, 'utf8')).toBe('by hand\n');
+      expect(await exists(join(item.path, 'target', 'debug', 'app'))).toBe(true);
+      expect(log.info).toHaveBeenCalledWith(
+        'disk retention kept build output',
+        expect.objectContaining({ directory: item.path, keptBuildOutput: kept(item) }),
+      );
+    }
+  });
+
+  it('drops only the tagged folders nested in an untagged target, sparing files beside them', async () => {
+    const f = await fixture();
+    const { path, file } = await addHandWritten(f, 'cargo-nested');
+    const target = join(path, 'target');
+    await rm(join(target, 'debug'), { recursive: true });
+    const tag = await readFile(join(target, 'CACHEDIR.TAG'), 'utf8');
+    await rm(join(target, 'CACHEDIR.TAG'));
+    // The layout the live sweep met on 23 December 2026.
+    const registry = join(target, 'cargo-home', 'registry');
+    const build = join(target, 'flows-build');
+    const scratchBuild = join(target, 'flows-lib', 'target');
+    const mixed = join(target, 'mixed');
+    await mkdir(join(registry, 'index'), { recursive: true });
+    await mkdir(join(registry, 'src'));
+    for (const output of [build, scratchBuild, mixed])
+      await mkdir(join(output, 'debug', '.fingerprint'), { recursive: true });
+    await writeFile(join(mixed, 'debug', 'stub.rs'), 'by hand\n');
+    for (const output of [registry, build, scratchBuild, mixed])
+      await writeFile(join(output, 'CACHEDIR.TAG'), tag);
+    await age(path, 1);
+    const { report } = await sweep(f, [stopped(path)]);
+    expect(report.decisions[0]).toMatchObject({
+      reason: 'idle-build-output',
+      outcome: 'applied',
+      keptBuildOutput: [{ path: mixed, holds: join(mixed, 'debug', 'stub.rs') }],
+    });
+    expect(report.decisions[0].deletedPaths!.sort()).toEqual([registry, build, scratchBuild]);
+    expect(await readFile(file, 'utf8')).toBe('by hand\n');
+    expect(await exists(join(mixed, 'debug', 'stub.rs'))).toBe(true);
+  });
+
+  it('keeps build output it cannot look through, and says so', async () => {
+    const f = await fixture();
+    const path = await f.workspace('cargo-unreadable', 0);
+    await addBuildOutput(path);
+    await age(path, 1);
+    const locked = join(path, 'target', 'debug', '.fingerprint');
+    await chmod(locked, 0o000);
+    try {
+      const { report, log } = await sweep(f, [stopped(path)]);
+      expect(report.decisions[0]).toMatchObject({ outcome: 'failed', error: { code: 'EACCES' } });
+      expect(log.warn).toHaveBeenCalledWith(
+        'disk retention decision failed',
+        expect.objectContaining({ directory: path }),
+      );
+      expect(await exists(join(path, 'target', 'debug', 'app'))).toBe(true);
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  });
 
   it('drops caches holding read-only directories without following links out of them', async () => {
     const f = await fixture();

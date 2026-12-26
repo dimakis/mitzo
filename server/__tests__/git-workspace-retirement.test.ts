@@ -9,6 +9,7 @@ import {
   realpath,
   rm,
   symlink,
+  truncate,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -446,12 +447,12 @@ describe('git workspace retirement', () => {
     const f = await fixture();
     const path = await f.clone('cargo');
     // Cargo writes this tag into target/ (Cache Directory Tagging Specification).
-    await mkdir(join(path, 'build-output', 'debug'), { recursive: true });
+    await mkdir(join(path, 'build-output', 'debug', '.fingerprint'), { recursive: true });
     await writeFile(
       join(path, 'build-output', 'CACHEDIR.TAG'),
       'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
     );
-    await writeFile(join(path, 'build-output', 'debug', 'app'), 'x'.repeat(4096));
+    await writeFile(join(path, 'build-output', 'debug', 'app'), 'x'.repeat(4096), { mode: 0o755 });
     expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(true);
     const inspection = await inspectGitWorkspace(path);
     expect(inspection.refusal).toBeUndefined();
@@ -466,6 +467,47 @@ describe('git workspace retirement', () => {
       'build-output/debug/app',
     ]);
     expect(await isTaggedCacheDirectory(join(path, 'missing'))).toBe(false);
+  });
+
+  it('snapshots a file kept by hand inside tagged build output, or refuses to retire it', async () => {
+    const f = await fixture();
+    const path = await f.clone('cargo-by-hand');
+    const target = join(path, 'build-output');
+    await mkdir(join(target, 'debug', '.fingerprint'), { recursive: true });
+    await writeFile(
+      join(target, 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    await mkdir(join(target, 'scratch'));
+    await writeFile(join(target, 'scratch', 'Cargo.toml'), 'by hand\n');
+    const inspection = await inspectGitWorkspace(path);
+    expect(inspection.cleanAndPushed).toBe(false);
+    expect(inspection.ignoredFiles).toContain('build-output/scratch/Cargo.toml');
+
+    // Real build output is over the archive limit: the workspace stays, naming the file.
+    const large = join(target, 'debug', 'libapp.rlib');
+    await writeFile(large, '');
+    await truncate(large, 300 * 1024 * 1024);
+    await expect(
+      retireGitWorkspace(path, { archiveRoot: f.archives, operationId: 'op-large' }),
+    ).rejects.toMatchObject({
+      code: 'ignored_data_too_large',
+      message: expect.stringContaining('build-output/scratch/Cargo.toml'),
+    });
+    expect(await exists(join(target, 'scratch', 'Cargo.toml'))).toBe(true);
+    await rm(large);
+
+    const { snapshot } = await retireGitWorkspace(path, {
+      archiveRoot: f.archives,
+      operationId: 'op-by-hand',
+    });
+    expect(await exists(path)).toBe(false);
+    const restored = join(f.archives, 'restored');
+    await mkdir(restored);
+    execFileSync('tar', ['-xf', join(snapshot.directory, 'ignored.tar'), '-C', restored]);
+    expect(await readFile(join(restored, 'build-output', 'scratch', 'Cargo.toml'), 'utf8')).toBe(
+      'by hand\n',
+    );
   });
 
   it('never treats a tagged directory that is a Git checkout as build output', async () => {

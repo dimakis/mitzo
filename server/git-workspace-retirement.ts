@@ -21,6 +21,7 @@ import {
   SAFE_GIT_OPTIONS,
   isPublishedRemoteUrl,
 } from '../scripts/lib/git-safe-config.mjs';
+import { findForeignEntry } from '../scripts/lib/tagged-output.mjs';
 import { createLogger, type Logger } from './logger.js';
 import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
@@ -279,26 +280,38 @@ async function holdsGitMetadata(directory: string): Promise<boolean> {
   return false;
 }
 
-/** A directory its build tool tagged as regenerable output, such as Cargo's
- * `target/`. Callers still require Git to ignore it before treating it as a
- * cache. A missing or invalid tag is not a cache, nor is a tagged directory
- * that holds a Git checkout anywhere inside it (it may hold unpublished work;
- * inspection then walks it like other ignored data). Other read failures
- * throw, so the caller's decision fails visibly. */
-export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
+/** Whether a directory is regenerable output its build tool tagged, such as
+ * Cargo's `target/`. Callers still require Git to ignore it before treating it as
+ * a cache. A missing or invalid tag is not a cache, nor is a tagged directory
+ * that holds a Git checkout anywhere inside it, or a file its tool did not write
+ * (`foreign`: the first one found). Either may be the only copy of some work, and
+ * Git does not report it, so inspection walks the directory like other ignored
+ * data. Other read failures throw, so the caller's decision fails visibly. */
+export async function inspectTaggedDirectory(
+  directory: string,
+): Promise<{ regenerable: boolean; foreign?: string }> {
   const tag = join(directory, 'CACHEDIR.TAG');
   let info;
   try {
     info = await lstat(tag);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { regenerable: false };
     throw error;
   }
-  if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
-  if (!(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)) return false;
-  return !(await holdsGitMetadata(directory));
+  if (
+    !info.isFile() ||
+    info.size > CACHEDIR_TAG_MAX_BYTES ||
+    !(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE) ||
+    (await holdsGitMetadata(directory))
+  )
+    return { regenerable: false };
+  const foreign = await findForeignEntry(directory);
+  return foreign ? { regenerable: false, foreign } : { regenerable: true };
 }
+
+export const isTaggedCacheDirectory = async (directory: string): Promise<boolean> =>
+  (await inspectTaggedDirectory(directory)).regenerable;
 
 function isRegenerable(relativePath: string): boolean {
   const parts = relativePath.split('/').filter(Boolean);
@@ -631,6 +644,7 @@ export async function inspectGitWorkspace(
   const ignoredFiles: string[] = [];
   const fingerprintFiles: string[] = [];
   let ignoredBytes = 0;
+  let foreign: string | undefined;
   const statFingerprint = async (relativePath: string) => {
     const info = await lstat(join(directory, relativePath)).catch(() => undefined);
     fingerprintFiles.push(
@@ -650,7 +664,9 @@ export async function inspectGitWorkspace(
     const name = relativePath.split('/').at(-1)!;
     if (isDirectory) {
       // Tagged build output (Cargo's target/) is regenerated, never archived.
-      if (await isTaggedCacheDirectory(join(directory, relativePath))) return;
+      const tagged = await inspectTaggedDirectory(join(directory, relativePath));
+      if (tagged.regenerable) return;
+      foreign ??= tagged.foreign && relative(directory, tagged.foreign);
       if (await exists(join(directory, relativePath, '.git'))) nestedPaths.push(relativePath);
       else await walkIgnored(relativePath);
       return;
@@ -662,7 +678,8 @@ export async function inspectGitWorkspace(
     if (ignoredFiles.length > MAX_IGNORED_FILES || ignoredBytes > MAX_IGNORED_BYTES)
       throw new GitRetirementError(
         'ignored_data_too_large',
-        'Ignored files that are not regenerable caches exceed the retirement limit',
+        'Ignored files that are not regenerable caches exceed the retirement limit' +
+          (foreign ? `; build output holds a file its tool did not write: ${foreign}` : ''),
       );
   };
   try {

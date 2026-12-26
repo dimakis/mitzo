@@ -69,7 +69,7 @@ dirty, pushed or unpushed, the owning chats and the path. `--usage` adds totals
 for the main disk consumers. `--apply` instead removes tagged, Git-ignored
 output, only of checkouts that are offline, clean and pushed to a network remote,
 and inspects each one again first. Git ignores `target/`, so files somebody wrote
-there never show as uncommitted: a `target/` that holds anything Cargo did not
+there never show as uncommitted: a `target/` that holds anything its tool did not
 write (a scratch crate, a note, another tool's output) is kept as
 `holds_other_files`, naming the first one. Whatever it cannot prove is kept, and a failed
 removal is listed and makes it exit 1.
@@ -158,7 +158,22 @@ cache, so build output never blocks retirement with `ignored_data_too_large`.
 A tag without the specification's signature is ordinary ignored data. A tagged
 directory that holds a Git checkout anywhere inside it (or more than 200,000
 entries to prove otherwise) is not build output either: retirement inspects and
-snapshots that checkout like any other nested clone. In the 12-hour to 3-day
+snapshots that checkout like any other nested clone.
+
+Neither is a tagged directory that holds a file its tool did not write, such as a
+scratch crate or a note in `target/`: Git ignores it, so it shows as neither
+uncommitted nor unpushed and may be the only copy. Known are the names Cargo
+writes into a target directory, its registry cache and a Python virtual
+environment (`scripts/lib/tagged-output.mjs`); anything else counts as such a
+file. The sweep leaves that directory in place at every idle time, drops only
+pure build output nested inside it, and logs `disk retention kept build output`
+with `keptBuildOutput` naming the first file (`build-output-holds-other-files`
+when nothing else was droppable in the 12-hour to 3-day window). Retirement
+archives the whole directory as ignored data, or refuses with
+`ignored_data_too_large`, naming the file. Move the file out to free the space. A
+directory that cannot be read is kept and the decision recorded as failed.
+
+In the 12-hour to 3-day
 window, a workspace without tagged build output is kept (`no-build-output`), so
 only workspaces that actually free space get a decision.
 

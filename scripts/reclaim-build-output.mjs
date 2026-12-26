@@ -11,7 +11,7 @@
  * Host operator tool. Only a build-output directory is ever removed: a real
  * directory (not a link) whose CACHEDIR.TAG carries the specification's
  * signature, that Git ignores, that holds no tracked file, no Git checkout and
- * nothing Cargo did not write (ignored notes and scratch crates are work too).
+ * nothing its tool did not write (ignored notes and scratch crates are work too).
  * Source, .git, branches, uncommitted changes and unpushed commits stay.
  * The output is eligible only while its checkout is:
  *   - offline: no process works in its task workspace, every chat that uses it
@@ -34,7 +34,7 @@ import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import process from 'node:process';
 import { promisify } from 'node:util';
-import { findForeignEntry } from './lib/cargo-output.mjs';
+import { findForeignEntry } from './lib/tagged-output.mjs';
 import { defaultConsumerContainers } from './lib/dependency-store.mjs';
 import {
   ALLOWED_GIT_CONFIG,
