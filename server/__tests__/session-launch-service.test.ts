@@ -24,17 +24,18 @@ const configuration = {
   extraTools: [],
 } as SessionLaunchConfig;
 const edits = { title: 'Reviewed launch', prompt: 'Reviewed prompt', configuration };
-function fixture(assertSpace?: () => void) {
+function fixture() {
   const store = new SessionLaunchStore(':memory:');
   stores.push(store);
   const port: SessionLaunchPort = {
     validate: vi.fn(async () => {}),
+    assertSpace: vi.fn(async () => {}),
     start: vi.fn(async (_record, _authority, prepared) => {
       prepared('child', 'preparation');
     }),
     inspect: vi.fn(async () => ({ accepted: true })),
   };
-  const service = new SessionLaunchService(store, port, undefined, assertSpace);
+  const service = new SessionLaunchService(store, port);
   const record = store.propose({
     ...edits,
     operatorId: 'user',
@@ -114,10 +115,8 @@ it('preserves unexpected validation causes internally and keeps private payloads
 const GiB = 1024 ** 3;
 const noSpace = () => new DiskSpaceFloorError('workspace', 19 * GiB, 20 * GiB);
 it('refuses a launch below the disk floor before allocation and keeps it approvable', async () => {
-  let full = true;
-  const f = fixture(() => {
-    if (full) throw noSpace();
-  });
+  const f = fixture();
+  vi.mocked(f.port.assertSpace).mockRejectedValueOnce(noSpace());
   const approve = () =>
     f.service.approve(f.record.proposalId, 'user', edits, f.record.revision, f.authority);
   await expect(approve()).rejects.toMatchObject({
@@ -133,7 +132,9 @@ it('refuses a launch below the disk floor before allocation and keeps it approva
     state: 'pending',
     allocationId: null,
   });
-  full = false;
+  expect(f.port.assertSpace).toHaveBeenCalledWith(configuration);
+  // Expected, so it is left to the caller's single warning.
+  expect(sessionLaunchFailureCause(f.record.proposalId)).toBeUndefined();
   expect((await approve()).state).toBe('running');
 });
 it('names the disk when space runs out during startup, without calling it not started', async () => {

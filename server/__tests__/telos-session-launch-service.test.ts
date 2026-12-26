@@ -46,6 +46,7 @@ function fixture() {
   stores.push(store);
   const ordinary: SessionLaunchPort = {
     validate: vi.fn(async () => {}),
+    assertSpace: vi.fn(async () => {}),
     start: vi.fn(async () => {
       throw Error('A work-bound request must never use ordinary StartSession');
     }),

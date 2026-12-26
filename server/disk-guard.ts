@@ -111,16 +111,6 @@ export function assertDiskSpaceForAllocation(
   throw refusal;
 }
 
-/** Preflight for a chat, worker or reviewer launch: the refusal its workspace
- * allocation would raise, before the launch reserves anything. Without a
- * registered volume the allocation's own check decides. */
-export function assertDiskSpaceForLaunch(
-  deps: Parameters<typeof assertDiskSpaceForAllocation>[2] & { path?: string } = {},
-): void {
-  const path = deps.path ?? statusProviders.spacePath;
-  if (path) assertDiskSpaceForAllocation('workspace', path, deps);
-}
-
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
 
 /** Permission-callback form: deny a Claude sub-agent launch below the floor

@@ -40,7 +40,9 @@ looks like a broken chat:
   "Not enough disk: N GB free, need 20 GB" and can be approved again once there is space. If space
   runs out while a launch is starting, it stays unconfirmed (it may have reserved
   something) but names the disk; resume it instead of proposing a replacement. The
-  `Session launch failed` log line carries `runtimeFailureCode`. On 23 December 2026
+  first case is logged once, as the warning `Session launch request refused`; the
+  second as `Session launch failed` with `runtimeFailureCode`. The check uses the
+  volume of the task root the launch allocates in. On 23 December 2026
   such refusals only read "Launch acknowledgement is unavailable".
 - **Needs you, early:** below `MITZO_DISK_WARN_GB` (default twice the floor, `0`
   disables) one `disk:low` item warns before anything is refused.

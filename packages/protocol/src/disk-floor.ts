@@ -27,6 +27,9 @@ export const DISK_FLOOR_DETAIL =
 /** The page that shows what can be reclaimed. */
 export const DISK_PAGE_PATH = '/disk';
 
+/** Needs you item ID while space is low but nothing is refused yet. */
+export const DISK_LOW_ITEM_ID = 'disk:low';
+
 /** The one Needs you item for this reading, or null while there is enough space.
  * The two states have their own IDs, so hiding the warning never hides the refusal. */
 export function diskNotice(
@@ -36,9 +39,12 @@ export function diskNotice(
     return { id: 'disk:below-floor', title: diskFloorTitle(reading), detail: DISK_FLOOR_DETAIL };
   if (reading.warnBytes === undefined || reading.freeBytes >= reading.warnBytes) return null;
   return {
-    id: 'disk:low',
+    id: DISK_LOW_ITEM_ID,
     title: `Disk space is low: ${formatDiskGb(reading.freeBytes)} free`,
-    detail: `Below ${formatDiskGb(reading.floorBytes)}, Mitzo refuses new chats, workers, reviewers and sub-agents. Free space now to keep them starting.`,
+    detail:
+      reading.floorBytes > 0
+        ? `Below ${formatDiskGb(reading.floorBytes)}, Mitzo refuses new chats, workers, reviewers and sub-agents. Free space now to keep them starting.`
+        : 'The free-space floor is off, so Mitzo keeps starting work until the disk is full. Free space now.',
   };
 }
 

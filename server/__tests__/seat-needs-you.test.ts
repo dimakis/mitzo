@@ -335,6 +335,14 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     title: 'Disk space is low: 31 GB free',
     detail: expect.stringContaining('Below 20 GB'),
   });
+  // With the floor off nothing is ever refused, so the warning must not say so.
+  const off = { ...low, floorBytes: 0 };
+  const [offItem] = needsYouView({ ...base, diskFloor: () => off, scope: 'seat' }).items;
+  expect(offItem).toMatchObject({
+    id: 'disk:low',
+    detail: expect.stringContaining('floor is off'),
+  });
+  expect(offItem!.detail).not.toMatch(/refuses/);
   // With enough space, or when the volume cannot be read, there is no disk item.
   for (const diskFloor of [
     () => ({ ...below, freeBytes: 40 * GiB, belowFloor: false }),

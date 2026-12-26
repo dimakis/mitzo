@@ -29,6 +29,9 @@ export interface SessionLaunchAuthority {
 }
 export interface SessionLaunchPort {
   validate(configuration: SessionLaunchConfig, authority: SessionLaunchAuthority): Promise<void>;
+  /** Throws when free space would refuse the workspace this launch allocates, so
+   * the refusal comes before anything is reserved. The allocation checks again. */
+  assertSpace(configuration: SessionLaunchConfig): Promise<void>;
   start(
     record: RetainedSessionLaunch,
     authority: SessionLaunchAuthority,
@@ -86,8 +89,6 @@ export class SessionLaunchService {
     readonly store: SessionLaunchStore,
     readonly port: SessionLaunchPort,
     readonly work?: TelosSessionLaunchPort,
-    /** Throws when a new workspace would be refused, before anything is reserved. */
-    private readonly assertSpace: () => void = () => {},
   ) {}
   private workPort() {
     if (!this.work)
@@ -214,7 +215,7 @@ export class SessionLaunchService {
         if (existing.telos) await this.workPort().validate(existing, edits, authority);
         else await this.port.validate(edits.configuration, authority);
         // Adopting an existing chat allocates no workspace.
-        if (!existing.telos?.adoption) this.assertSpace();
+        if (!existing.telos?.adoption) await this.port.assertSpace(edits.configuration);
       } catch (cause) {
         authority.assertCurrent();
         authority.signal.throwIfAborted();
@@ -227,8 +228,7 @@ export class SessionLaunchService {
           throw new SessionLaunchError(
             'Request changed. Check the retained request before editing.',
           );
-        const known = cause instanceof SessionLaunchError;
-        if (!known) recordSessionLaunchFailure(current, 'preflight', cause);
+        // An expected refusal: the caller logs it once, naming the disk.
         const noSpace = diskRefusal(cause);
         if (noSpace)
           throw new SessionLaunchPreflightError(
@@ -236,6 +236,8 @@ export class SessionLaunchService {
             507,
             { cause },
           );
+        const known = cause instanceof SessionLaunchError;
+        if (!known) recordSessionLaunchFailure(current, 'preflight', cause);
         throw new SessionLaunchPreflightError(
           known
             ? cause.message

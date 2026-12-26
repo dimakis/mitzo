@@ -6,7 +6,6 @@ import {
   DiskSpaceFloorError,
   readRetentionJournal,
   assertDiskSpaceForAllocation,
-  assertDiskSpaceForLaunch,
   currentDiskFloor,
   diskFloorBytes,
   diskWarnBytes,
@@ -53,16 +52,6 @@ describe('free-space floor', () => {
       belowFloor: false,
       warnBytes: 40 * GiB,
     });
-  });
-
-  it('refuses a launch exactly when its workspace allocation would be refused', () => {
-    const space = (freeBytes: number) => () => ({ freeBytes, totalBytes: 926 * GiB });
-    const launch = (freeBytes: number, path?: string) => () =>
-      assertDiskSpaceForLaunch({ path, space: space(freeBytes), env: {}, log: { warn: () => {} } });
-    expect(launch(19 * GiB, '/volume')).toThrow(DiskSpaceFloorError);
-    expect(launch(20 * GiB, '/volume')).not.toThrow();
-    // No registered volume: the allocation's own check still applies.
-    expect(launch(1)).not.toThrow();
   });
 
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {
