@@ -112,8 +112,8 @@ describe('isUpdateAvailable', () => {
 
 describe('clientBuildStatus', () => {
   const release = '7b1b01f2a1c3d4e5f60718293a4b5c6d7e8f9012';
-  it('calls an ancestor of the release behind, using merge-base --is-ancestor', async () => {
-    const run = vi.fn(async () => '');
+  it('calls an ancestor of the release behind when app sources changed since', async () => {
+    const run = vi.fn(async (args: string[]) => (args[0] === 'diff' ? 'frontend/src/App.tsx' : ''));
     expect(await clientBuildStatus('6c34e38e', release, run)).toBe('behind');
     expect(run).toHaveBeenCalledWith(['merge-base', '--is-ancestor', '6c34e38e', release]);
   });
@@ -145,11 +145,12 @@ describe('clientBuildStatus', () => {
       .fn<(args: string[]) => Promise<string>>()
       .mockRejectedValueOnce(exit(null as unknown as number, 'SIGTERM'))
       .mockRejectedValueOnce(exit('ENOENT'))
-      .mockResolvedValueOnce('');
+      .mockResolvedValueOnce('')
+      .mockResolvedValueOnce('frontend/src/App.tsx');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
     expect(await clientBuildStatus('cccccccc', release, run)).toBe('behind');
-    expect(run).toHaveBeenCalledTimes(3);
+    expect(run).toHaveBeenCalledTimes(4);
     expect(logged.warn).toHaveLength(2);
     expect(logged.warn[0][1]).toMatchObject({
       code: 'client_build_status_git_failed',
@@ -160,10 +161,29 @@ describe('clientBuildStatus', () => {
     });
     expect(logged.warn[1][1]).toMatchObject({ errorCode: 'ENOENT' });
   });
+  it('reports a failure while comparing and retries it, whatever Git exits with', async () => {
+    logged.warn = [];
+    // After the ancestor answer, exit 1 or 128 is a failed read, not an answer.
+    let failing: string | null = 'diff';
+    const run = vi.fn(async (args: string[]) => {
+      if (args[0] === failing) throw exit(128);
+      if (args[0] === 'diff') return 'package-lock.json';
+      return args[0] === 'show' ? 'not a lockfile' : '';
+    });
+    for (const next of ['diff', 'show', null]) {
+      failing = next;
+      expect(await clientBuildStatus('dddddddd', release, run)).toBe('unknown');
+    }
+    expect(logged.warn.map(([, fields]) => fields)).toMatchObject([
+      { stage: 'app_changes', exitCode: 128 },
+      { stage: 'app_changes', exitCode: 128 },
+      { stage: 'app_changes', errorName: 'SyntaxError' },
+    ]);
+  });
   it('asks Git once per build and release', async () => {
     const run = vi.fn(async () => '');
-    await clientBuildStatus('5a5a5a5a', release, run);
-    await clientBuildStatus('5a5a5a5a', release, run);
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(await clientBuildStatus('5a5a5a5a', release, run)).toBe('current');
+    expect(await clientBuildStatus('5a5a5a5a', release, run)).toBe('current');
+    expect(run).toHaveBeenCalledTimes(2);
   });
 });
