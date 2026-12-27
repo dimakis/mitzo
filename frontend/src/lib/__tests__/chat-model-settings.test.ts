@@ -41,6 +41,10 @@ describe('chat model settings availability', () => {
   it.each([
     [{ metadataPending: true }, /Loading conversation settings/],
     [{ metadataPending: true, metadataUnavailable: true }, /could not be loaded/],
+    [
+      { metadataUnavailable: true, metadataMismatch: true, runtimeReason: 'Start a new chat.' },
+      /^Start a new chat\.$/,
+    ],
     [{ localBound: true }, /does not support another message/],
     [{ preparedFirst: true }, /first message/],
     [{ repositoryLoading: true }, /repository/],
