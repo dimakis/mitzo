@@ -189,6 +189,9 @@ it('recovers by itself, without a restart, once blocked storage is released', as
   // Still blocked: the first automatic attempt fails too and another follows.
   await vi.advanceTimersByTimeAsync(16_500);
   expect(chatStorage.loaded).toBe(false);
+  // Repeats of the same failure are not reported or logged again.
+  expect(reports).toHaveLength(1);
+  expect(console.warn).toHaveBeenCalledTimes(1);
   lock.abort();
   await vi.advanceTimersByTimeAsync(20_000);
   expect(chatStorage.loaded).toBe(true);
@@ -197,4 +200,28 @@ it('recovers by itself, without a restart, once blocked storage is released', as
   chatStorage.setItem('worker', 'Edited');
   await vi.advanceTimersByTimeAsync(100);
   expect(browser.records.get(RECORD + 'worker')).toMatchObject({ value: 'Edited' });
+});
+
+it.each([
+  ['unreadable records, which no retry can fix', { broken: true }, 1],
+  ['an unexplained failure, after one pass through the delays', undefined, 6],
+])('stops retrying %s, until the page is shown again', async (_name, record, reads) => {
+  const browser = origin();
+  if (record) browser.records.set(RECORD + 'broken', record);
+  const page = browser.page();
+  if (!record)
+    page.indexedDB.open.mockImplementation(() => {
+      throw new DOMException('Lost', 'UnknownError');
+    });
+  const { chatStorage, initializeChatStorage } = await load(page);
+  await expect(initializeChatStorage()).rejects.toThrow();
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  // An unreadable index still opened the database once per attempt.
+  expect(page.indexedDB.open).toHaveBeenCalledTimes(reads);
+  expect(console.warn).toHaveBeenCalledTimes(1);
+  if (!record) return;
+  browser.records.clear();
+  page.window.dispatchEvent(new Event('pageshow'));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(chatStorage.loaded).toBe(true);
 });

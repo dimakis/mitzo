@@ -3200,3 +3200,31 @@ it('shows a conversation whose saved delivery cannot be settled', async () => {
   channel.listener({ type: '_close' });
   warn.mockRestore();
 });
+
+it('still recovers a failed transcript when the failure observer throws', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { fetch } = setup();
+  fetch.mockImplementation(() => Promise.reject(new TypeError('offline')));
+  const onHistoryFailure = vi.fn(() => {
+    throw Error('observer failed');
+  });
+  const store = createMitzoStore({
+    transport: { fetch },
+    wsConfig: {
+      buildUrl: () => '',
+      createWebSocket: () => {
+        throw Error('Unexpected WebSocket');
+      },
+    },
+    sseConfig: { baseUrl: '', fetch },
+    onHistoryFailure,
+  });
+  await store.getState().switchSession('worker');
+  expect(onHistoryFailure).toHaveBeenCalledTimes(1);
+  expect(store.getState().historyError).toMatch(/retry/i);
+  expect(store.getState().historyLoading).toBe(false);
+  expect(warn).toHaveBeenCalledWith('[mitzo] history failure not reported', {
+    code: 'history_failure_observer_failed',
+  });
+  warn.mockRestore();
+});

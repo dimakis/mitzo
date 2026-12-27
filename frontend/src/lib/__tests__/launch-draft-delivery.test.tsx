@@ -274,3 +274,43 @@ it('applies a receipt seen before saved chats loaded once they have', () => {
   expect(getChatDraft(draft.id)).toBeNull();
   expect(launchDraftDelivery.pending(draft.id)).toBe(true);
 });
+
+const JOURNAL = 'mitzo-deferred-command-receipts';
+it('keeps an assignment seen while storage was down across an app restart', async () => {
+  const { draft, command } = fixture();
+  expect(launchDraftDelivery.prepare(draft.id, command)).toBe(true);
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  // Every transcript read repeats acceptances: they are not worth keeping.
+  launchDraftDelivery.settle('ordinary-message', 'accepted');
+  expect(JSON.parse(localStorage.getItem(JOURNAL)!)).toEqual([
+    { kind: 'launch-assign', args: [command.clientMsgId, 'assigned'] },
+  ]);
+  loaded.mockRestore();
+
+  // The app closed before storage recovered; a new page starts.
+  vi.resetModules();
+  const { resumeDeferredReceipts } = await import('../chat-storage-deferred');
+  const next = await import('../launch-draft-delivery');
+  resumeDeferredReceipts();
+  await vi.waitFor(() => expect(localStorage.getItem(JOURNAL)).toBeNull());
+  const saved = Object.values(localStorage).find((value) =>
+    value.includes('"sessionId":"assigned"'),
+  );
+  expect(saved).toBeDefined();
+  expect(next.launchDraftDelivery.pending(draft.id)).toBe(true);
+});
+
+it('refuses an assignment it can neither apply nor keep, so it is offered again', () => {
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Full', 'QuotaExceededError');
+  });
+  try {
+    expect(() => launchDraftDelivery.assign('unkept-command', 'assigned')).toThrow('Full');
+  } finally {
+    full.mockRestore();
+    loaded.mockRestore();
+  }
+});

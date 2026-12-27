@@ -1,6 +1,6 @@
 import { sessionRoutes } from '@mitzo/client';
 import { chatStorage } from './large-chat-storage';
-import { deferUntilChatStorageLoads } from './chat-storage-deferred';
+import { deferReceipt, handleDeferredReceipt } from './chat-storage-deferred';
 import {
   AgentLibrarySourceContentSchema,
   AgentLibrarySourceSnapshotSchema,
@@ -206,11 +206,7 @@ export const agentBuilderCommandHandoff = {
     }
   },
   assign(clientMsgId: string, sessionId: string, hint?: Record<string, unknown>): void {
-    if (
-      deferUntilChatStorageLoads(`handoff-assign:${clientMsgId}`, () =>
-        this.assign(clientMsgId, sessionId, hint),
-      )
-    )
+    if (deferReceipt('handoff-assign', [clientMsgId, sessionId, hint ?? null], { durable: true }))
       return;
     const receipt = commandReceipt(clientMsgId);
     const revision =
@@ -249,17 +245,11 @@ export const agentBuilderCommandHandoff = {
     );
   },
   finalize(clientMsgId: string): void {
-    if (
-      deferUntilChatStorageLoads(`handoff-finalize:${clientMsgId}`, () =>
-        this.finalize(clientMsgId),
-      )
-    )
-      return;
+    if (deferReceipt('handoff-finalize', [clientMsgId], { durable: true })) return;
     briefingCommandHandoff.finalize(clientMsgId);
   },
   reject(clientMsgId: string): void {
-    if (deferUntilChatStorageLoads(`handoff-reject:${clientMsgId}`, () => this.reject(clientMsgId)))
-      return;
+    if (deferReceipt('handoff-reject', [clientMsgId], { durable: true })) return;
     const receipt = commandReceipt(clientMsgId);
     if (!receipt) {
       briefingCommandHandoff.reject(clientMsgId);
@@ -280,3 +270,14 @@ export const agentBuilderCommandHandoff = {
     chatStorage.removeItem(commandPrefix + clientMsgId);
   },
 };
+handleDeferredReceipt(
+  'handoff-assign',
+  (clientMsgId: string, sessionId: string, hint: Record<string, unknown> | null) =>
+    agentBuilderCommandHandoff.assign(clientMsgId, sessionId, hint ?? undefined),
+);
+handleDeferredReceipt('handoff-finalize', (clientMsgId: string) =>
+  agentBuilderCommandHandoff.finalize(clientMsgId),
+);
+handleDeferredReceipt('handoff-reject', (clientMsgId: string) =>
+  agentBuilderCommandHandoff.reject(clientMsgId),
+);

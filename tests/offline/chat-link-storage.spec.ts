@@ -49,6 +49,8 @@ async function serveApp(page: Page) {
         return route.fulfill({
           json: { messages: transcripts[messages], current: null, cursor: 5 },
         });
+      const chat = /^\/api\/sessions\/([a-z]+)\/symposium\/status$/.exec(path)?.[1];
+      if (chat) return route.fulfill({ json: { sessionId: chat, config: null, seats: [] } });
       if (path.endsWith('/meta')) return route.fulfill({ json: { sessionType: 'chat' } });
       return route.fulfill({ json: fixtures[path] ?? {} });
     }

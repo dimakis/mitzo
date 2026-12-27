@@ -201,7 +201,13 @@ export function reportReadFailure(report: {
   httpStatus?: number;
   issues?: Array<{ code: string; path: string }>;
 }): void {
-  const key = [report.read, report.stage, report.httpStatus ?? '', report.errorName].join('|');
+  const key = [
+    report.read,
+    report.code,
+    report.stage,
+    report.httpStatus ?? '',
+    report.errorName,
+  ].join('|');
   if (reportedReadFailures.has(key) || readFailureReports >= MAX_READ_FAILURE_REPORTS) return;
   reportedReadFailures.add(key);
   readFailureReports += 1;

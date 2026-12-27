@@ -289,7 +289,7 @@ export function createIndexedChatDisk(
           retire,
         );
         if (records.some((record) => !validRecord(record)))
-          throw Error('Saved chat index is invalid');
+          throw new ChatStorageFailure('chat_storage_index_invalid', 'Saved chat index is invalid');
         return records as ChatDiskRecord[];
       },
       async write(record, expected, legacyUnchanged) {

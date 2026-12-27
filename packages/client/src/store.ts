@@ -1166,6 +1166,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
     // Assignment or an exact correlated initial echo can bind an unassigned launch.
     return !origin || (typeof origin.sessionId === 'string' && origin.sessionId === sessionId);
   }
+  /** Diagnostics only: an observer that throws must not replace the recovery. */
+  function reportHistoryFailure(cause: unknown): void {
+    try {
+      options.onHistoryFailure?.(cause);
+    } catch {
+      console.warn('[mitzo] history failure not reported', {
+        code: 'history_failure_observer_failed',
+      });
+    }
+  }
   /** False when a saved delivery could not be settled and must be observed again. */
   function confirmPersistedDelivery(sessionId: string, messages: FinishedMessage[]): boolean {
     let settled = true;
@@ -1515,7 +1525,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         }
         if (request === historyRequest && store.getState().sessions.active === sessionId) {
           store.setState({ historyError: 'Could not restore this conversation. Please retry.' });
-          options.onHistoryFailure?.(err);
+          reportHistoryFailure(err);
           // A receipt may select the chat after its background snapshot ACK was
           // sent. Recover an authoritative prefix if that receipt's history fails.
           if (onApplied && throughSeq === undefined)
@@ -1833,7 +1843,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
               diagnosticId ? ` Reference ${diagnosticId.slice(0, 8)}.` : ''
             } Please retry.`,
           });
-          options.onHistoryFailure?.(error);
+          reportHistoryFailure(error);
         }
       } finally {
         if (openingHistory?.request === request) openingHistory = undefined;

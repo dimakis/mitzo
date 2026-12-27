@@ -1,5 +1,5 @@
 import { chatStorage, chatStorageKeys } from './large-chat-storage';
-import { deferUntilChatStorageLoads } from './chat-storage-deferred';
+import { deferReceipt, handleDeferredReceipt } from './chat-storage-deferred';
 import { OrdinaryRuntimeFirstCommandSchema } from '@mitzo/protocol';
 import { z } from 'zod';
 import {
@@ -311,10 +311,7 @@ export const launchDraftDelivery = {
     }
   },
   assign(command: string, sessionId: string): { context: string } | undefined {
-    if (
-      deferUntilChatStorageLoads(`launch-assign:${command}`, () => this.assign(command, sessionId))
-    )
-      return;
+    if (deferReceipt('launch-assign', [command, sessionId], { durable: true })) return;
     const record = find(command);
     if (!record) return;
     if (record.sessionId && record.sessionId !== sessionId)
@@ -324,12 +321,8 @@ export const launchDraftDelivery = {
       return { context: record.submitted.settings.launch.context };
   },
   settle(command: string, state: 'accepted' | 'failed' | 'uncertain'): string | undefined {
-    if (
-      deferUntilChatStorageLoads(`launch-settle:${command}:${state}`, () =>
-        this.settle(command, state),
-      )
-    )
-      return;
+    // Every transcript read repeats an acceptance; nothing repeats a refusal.
+    if (deferReceipt('launch-settle', [command, state], { durable: state === 'failed' })) return;
     const record = find(command);
     if (!record) return;
     if (state === 'failed' && record.state === 'accepted') return record.draftId;
@@ -362,8 +355,7 @@ export const launchDraftDelivery = {
     return record.draftId;
   },
   finalize(command: string): void {
-    if (deferUntilChatStorageLoads(`launch-finalize:${command}`, () => this.finalize(command)))
-      return;
+    if (deferReceipt('launch-finalize', [command], { durable: true })) return;
     const record = find(command);
     if (
       record?.state !== 'accepted' ||
@@ -379,3 +371,12 @@ export const launchDraftDelivery = {
     write(record);
   },
 };
+handleDeferredReceipt('launch-assign', (command: string, sessionId: string) =>
+  launchDraftDelivery.assign(command, sessionId),
+);
+handleDeferredReceipt('launch-settle', (command: string, state: 'accepted' | 'failed') =>
+  launchDraftDelivery.settle(command, state),
+);
+handleDeferredReceipt('launch-finalize', (command: string) =>
+  launchDraftDelivery.finalize(command),
+);
