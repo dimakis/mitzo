@@ -302,6 +302,40 @@ it('keeps an assignment seen while storage was down across an app restart', asyn
   expect(next.launchDraftDelivery.pending(draft.id)).toBe(true);
 });
 
+it('keeps the acceptance a finalize depends on, in order, across an app restart', async () => {
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign('finished', 'assigned');
+  launchDraftDelivery.settle('ordinary-message', 'accepted');
+  launchDraftDelivery.settle('finished', 'accepted');
+  launchDraftDelivery.finalize('finished');
+  // Nothing said this one was accepted, so nothing may claim it was.
+  launchDraftDelivery.finalize('unknown');
+  loaded.mockRestore();
+  expect(JSON.parse(localStorage.getItem(JOURNAL)!)).toEqual([
+    { kind: 'launch-assign', args: ['finished', 'assigned'] },
+    { kind: 'launch-settle', args: ['finished', 'accepted'] },
+    { kind: 'launch-finalize', args: ['finished'] },
+    { kind: 'launch-finalize', args: ['unknown'] },
+  ]);
+  vi.resetModules();
+  const { resumeDeferredReceipts } = await import('../chat-storage-deferred');
+  const next = (await import('../launch-draft-delivery')).launchDraftDelivery;
+  const order: string[] = [];
+  for (const step of ['assign', 'settle', 'finalize'] as const)
+    vi.spyOn(next, step).mockImplementation((command: string) => {
+      order.push(`${step} ${command}`);
+      return undefined;
+    });
+  resumeDeferredReceipts();
+  expect(order).toEqual([
+    'assign finished',
+    'settle finished',
+    'finalize finished',
+    'finalize unknown',
+  ]);
+  await vi.waitFor(() => expect(localStorage.getItem(JOURNAL)).toBeNull());
+});
+
 it('refuses an assignment it can neither apply nor keep, so it is offered again', () => {
   const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
   const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {

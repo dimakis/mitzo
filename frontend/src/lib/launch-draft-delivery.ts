@@ -355,7 +355,8 @@ export const launchDraftDelivery = {
     return record.draftId;
   },
   finalize(command: string): void {
-    if (deferReceipt('launch-finalize', [command], { durable: true })) return;
+    const follows = { kind: 'launch-settle', args: [command, 'accepted'] };
+    if (deferReceipt('launch-finalize', [command], { durable: true, follows })) return;
     const record = find(command);
     if (
       record?.state !== 'accepted' ||

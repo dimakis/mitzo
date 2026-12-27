@@ -96,24 +96,34 @@ export function handleDeferredReceipt<A extends unknown[]>(
   handlers.set(kind, apply);
 }
 
+function keep(receipt: Receipt): void {
+  const journal = readJournal();
+  if (journal.some((saved) => idOf(saved) === idOf(receipt))) return;
+  if (journal.length >= MAX_JOURNAL) throw Error('Too many command receipts are waiting');
+  writeJournal([...journal, receipt]);
+}
+
 /** Returns false when storage is readable and the caller should proceed now.
  * Otherwise keeps the receipt and applies it after storage loads. A durable one
- * that cannot be kept throws, so its event is refused and offered again. */
+ * that cannot be kept throws, so its event is refused and offered again. A
+ * waiting receipt named by `follows` is kept with it: after a restart this one
+ * would otherwise be applied without the state it depends on. */
 export function deferReceipt(
   kind: string,
   args: unknown[],
-  { durable }: { durable: boolean },
+  { durable, follows }: { durable: boolean; follows?: { kind: string; args: unknown[] } },
 ): boolean {
   if (chatStorage.loaded) return false;
   const receipt = { kind, args, durable };
   const id = idOf(receipt);
   if (!pending.has(id)) {
     if (durable) {
-      const journal = readJournal();
-      if (!journal.some((saved) => idOf(saved) === id)) {
-        if (journal.length >= MAX_JOURNAL) throw Error('Too many command receipts are waiting');
-        writeJournal([...journal, receipt]);
+      const earlier = follows && pending.get(idOf({ ...follows, durable: true }));
+      if (earlier) {
+        keep(earlier);
+        earlier.durable = true;
       }
+      keep(receipt);
     }
     pending.set(id, receipt);
   }
