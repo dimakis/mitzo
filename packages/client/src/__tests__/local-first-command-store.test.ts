@@ -3138,3 +3138,93 @@ it('resumes observing an unselected preparing start when the connection returns'
   channel.listener({ type: '_open' });
   await vi.waitFor(() => expect(delivered).toHaveBeenCalledWith('accepted'));
 });
+
+it('shows a conversation whose saved delivery cannot be settled', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const onHistoryFailure = vi.fn();
+  const settle = vi.fn(() => {
+    throw Error('Saved chat storage is loading');
+  });
+  const { fetch } = setup();
+  const store = createMitzoStore({
+    transport: { fetch },
+    wsConfig: {
+      buildUrl: () => '',
+      createWebSocket: () => {
+        throw Error('Unexpected WebSocket');
+      },
+    },
+    sseConfig: { baseUrl: '', fetch },
+    launchDrafts: { pending: () => false, prepare: () => false, assign: () => {}, settle },
+    onHistoryFailure,
+  });
+  channel.id = 'live-connection';
+  channel.listener({ type: '_open' });
+  await store.getState().switchSession('worker');
+  fetch.mockImplementation((url: string) =>
+    Promise.resolve(
+      Response.json(
+        url.includes('messages?throughSeq=12')
+          ? {
+              messages: [
+                { messageId: 'sent', role: 'user', startedSeq: 1, blocks: [] },
+                { messageId: 'reply', role: 'assistant', startedSeq: 2, blocks: [] },
+              ],
+              current: null,
+              cursor: 12,
+            }
+          : [],
+      ),
+    ),
+  );
+  channel.listener({
+    type: 'session_reconnect_snapshot',
+    sessionId: 'worker',
+    cursor: 12,
+    cursorValid: true,
+    offerId: 'storage-down',
+    state: 'idle',
+  });
+  await vi.waitFor(() => expect(settle).toHaveBeenCalledWith('sent', 'accepted'));
+  await vi.waitFor(() => expect(store.getState().historyLoading).toBe(false));
+  expect(store.getState().historyError).toBeNull();
+  expect(store.getState().messages.messages.map((message) => message.messageId)).toEqual([
+    'sent',
+    'reply',
+  ]);
+  expect(onHistoryFailure).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledWith(
+    '[mitzo] saved delivery not settled',
+    expect.objectContaining({ code: 'persisted_delivery_settle_failed' }),
+  );
+  channel.listener({ type: '_close' });
+  warn.mockRestore();
+});
+
+it('still recovers a failed transcript when the failure observer throws', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { fetch } = setup();
+  fetch.mockImplementation(() => Promise.reject(new TypeError('offline')));
+  const onHistoryFailure = vi.fn(() => {
+    throw Error('observer failed');
+  });
+  const store = createMitzoStore({
+    transport: { fetch },
+    wsConfig: {
+      buildUrl: () => '',
+      createWebSocket: () => {
+        throw Error('Unexpected WebSocket');
+      },
+    },
+    sseConfig: { baseUrl: '', fetch },
+    onHistoryFailure,
+  });
+  await store.getState().switchSession('worker');
+  expect(onHistoryFailure).toHaveBeenCalledTimes(1);
+  expect(store.getState().historyError).toMatch(/retry/i);
+  expect(store.getState().historyLoading).toBe(false);
+  expect(warn).toHaveBeenCalledWith('[mitzo] history failure not reported', {
+    code: 'history_failure_observer_failed',
+  });
+  warn.mockRestore();
+});

@@ -1228,6 +1228,7 @@ function ChatViewContent() {
     localBound,
     metadataPending: localRuntime.metadataPending,
     metadataUnavailable: localRuntime.metadataUnavailable,
+    metadataMismatch: localRuntime.metadataMismatch,
     commandAvailable: localRuntime.commandAvailable,
     preparedFirst: localRuntime.preparedFirst,
     runtimeReason: localRuntime.reason,
@@ -1242,7 +1243,9 @@ function ChatViewContent() {
     starting: messages.running && !activeSessionId,
   });
   const retryModelSettings = localRuntime.metadataUnavailable
-    ? localRuntime.refresh
+    ? localRuntime.metadataMismatch
+      ? undefined
+      : localRuntime.refresh
     : briefingChat.error && !briefingOwnedDraft
       ? briefingChat.retry
       : undefined;

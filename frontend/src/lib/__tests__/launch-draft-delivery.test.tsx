@@ -17,6 +17,7 @@ import {
   chatDraftTextKey,
 } from '../chat-drafts';
 import { useDraft } from '../../hooks/useDraft';
+import { chatStorage, CHAT_STORAGE_CHANGED } from '../large-chat-storage';
 import { createTestStore } from '../../test-utils/createTestStore';
 afterEach(() => {
   cleanup();
@@ -255,4 +256,95 @@ it('refuses distinct revisions when the original selected-route proof is absent'
   saveChatDraft(draft);
   expect(launchDraftDelivery.prepare(draft.id, command)).toBe(false);
   expect(launchDraftDelivery.pending(draft.id)).toBe(false);
+});
+
+it('applies a receipt seen before saved chats loaded once they have', () => {
+  const { draft, command } = fixture();
+  expect(launchDraftDelivery.prepare(draft.id, command)).toBe(true);
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  launchDraftDelivery.settle(command.clientMsgId, 'accepted');
+  // An ordinary message in the same transcript has no launch record at all.
+  expect(launchDraftDelivery.settle('ordinary-message', 'accepted')).toBeUndefined();
+  expect(getChatDraft(draft.id)).not.toBeNull();
+  window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED));
+  expect(getChatDraft(draft.id)).not.toBeNull();
+  loaded.mockRestore();
+  window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED));
+  expect(getChatDraft(draft.id)).toBeNull();
+  expect(launchDraftDelivery.pending(draft.id)).toBe(true);
+});
+
+const JOURNAL = 'mitzo-deferred-command-receipts';
+it('keeps an assignment seen while storage was down across an app restart', async () => {
+  const { draft, command } = fixture();
+  expect(launchDraftDelivery.prepare(draft.id, command)).toBe(true);
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  // Every transcript read repeats acceptances: they are not worth keeping.
+  launchDraftDelivery.settle('ordinary-message', 'accepted');
+  expect(JSON.parse(localStorage.getItem(JOURNAL)!)).toEqual([
+    { kind: 'launch-assign', args: [command.clientMsgId, 'assigned'] },
+  ]);
+  loaded.mockRestore();
+
+  // The app closed before storage recovered; a new page starts.
+  vi.resetModules();
+  const { resumeDeferredReceipts } = await import('../chat-storage-deferred');
+  const next = await import('../launch-draft-delivery');
+  resumeDeferredReceipts();
+  await vi.waitFor(() => expect(localStorage.getItem(JOURNAL)).toBeNull());
+  const saved = Object.values(localStorage).find((value) =>
+    value.includes('"sessionId":"assigned"'),
+  );
+  expect(saved).toBeDefined();
+  expect(next.launchDraftDelivery.pending(draft.id)).toBe(true);
+});
+
+it('keeps the acceptance a finalize depends on, in order, across an app restart', async () => {
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign('finished', 'assigned');
+  launchDraftDelivery.settle('ordinary-message', 'accepted');
+  launchDraftDelivery.settle('finished', 'accepted');
+  launchDraftDelivery.finalize('finished');
+  // Nothing said this one was accepted, so nothing may claim it was.
+  launchDraftDelivery.finalize('unknown');
+  loaded.mockRestore();
+  expect(JSON.parse(localStorage.getItem(JOURNAL)!)).toEqual([
+    { kind: 'launch-assign', args: ['finished', 'assigned'] },
+    { kind: 'launch-settle', args: ['finished', 'accepted'] },
+    { kind: 'launch-finalize', args: ['finished'] },
+    { kind: 'launch-finalize', args: ['unknown'] },
+  ]);
+  vi.resetModules();
+  const { resumeDeferredReceipts } = await import('../chat-storage-deferred');
+  const next = (await import('../launch-draft-delivery')).launchDraftDelivery;
+  const order: string[] = [];
+  for (const step of ['assign', 'settle', 'finalize'] as const)
+    vi.spyOn(next, step).mockImplementation((command: string) => {
+      order.push(`${step} ${command}`);
+      return undefined;
+    });
+  resumeDeferredReceipts();
+  expect(order).toEqual([
+    'assign finished',
+    'settle finished',
+    'finalize finished',
+    'finalize unknown',
+  ]);
+  await vi.waitFor(() => expect(localStorage.getItem(JOURNAL)).toBeNull());
+});
+
+it('refuses an assignment it can neither apply nor keep, so it is offered again', () => {
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Full', 'QuotaExceededError');
+  });
+  try {
+    expect(() => launchDraftDelivery.assign('unkept-command', 'assigned')).toThrow('Full');
+  } finally {
+    full.mockRestore();
+    loaded.mockRestore();
+  }
 });
