@@ -91,7 +91,8 @@ test('a chat link in a message opens that chat without reloading the app', async
 test('chats open while another page holds chat storage, and recover once it is released', async ({
   page,
   context,
-}) => {
+}, testInfo) => {
+  test.skip(testInfo.project.name !== 'mobile-webkit', 'One browser: it waits a real 15 s bound');
   // Startup waits its full 15 s storage bound before opening without it.
   test.setTimeout(90_000);
   const holder = await context.newPage();
