@@ -1,5 +1,6 @@
 import { sessionRoutes } from '@mitzo/client';
 import { chatStorage } from './large-chat-storage';
+import { deferUntilChatStorageLoads } from './chat-storage-deferred';
 import {
   AgentLibrarySourceContentSchema,
   AgentLibrarySourceSnapshotSchema,
@@ -205,6 +206,12 @@ export const agentBuilderCommandHandoff = {
     }
   },
   assign(clientMsgId: string, sessionId: string, hint?: Record<string, unknown>): void {
+    if (
+      deferUntilChatStorageLoads(`handoff-assign:${clientMsgId}`, () =>
+        this.assign(clientMsgId, sessionId, hint),
+      )
+    )
+      return;
     const receipt = commandReceipt(clientMsgId);
     const revision =
       receipt?.revision ??
@@ -242,9 +249,17 @@ export const agentBuilderCommandHandoff = {
     );
   },
   finalize(clientMsgId: string): void {
+    if (
+      deferUntilChatStorageLoads(`handoff-finalize:${clientMsgId}`, () =>
+        this.finalize(clientMsgId),
+      )
+    )
+      return;
     briefingCommandHandoff.finalize(clientMsgId);
   },
   reject(clientMsgId: string): void {
+    if (deferUntilChatStorageLoads(`handoff-reject:${clientMsgId}`, () => this.reject(clientMsgId)))
+      return;
     const receipt = commandReceipt(clientMsgId);
     if (!receipt) {
       briefingCommandHandoff.reject(clientMsgId);

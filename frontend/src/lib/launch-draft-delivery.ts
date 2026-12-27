@@ -1,4 +1,5 @@
 import { chatStorage, chatStorageKeys } from './large-chat-storage';
+import { deferUntilChatStorageLoads } from './chat-storage-deferred';
 import { OrdinaryRuntimeFirstCommandSchema } from '@mitzo/protocol';
 import { z } from 'zod';
 import {
@@ -309,7 +310,11 @@ export const launchDraftDelivery = {
       return false;
     }
   },
-  assign(command: string, sessionId: string) {
+  assign(command: string, sessionId: string): { context: string } | undefined {
+    if (
+      deferUntilChatStorageLoads(`launch-assign:${command}`, () => this.assign(command, sessionId))
+    )
+      return;
     const record = find(command);
     if (!record) return;
     if (record.sessionId && record.sessionId !== sessionId)
@@ -319,6 +324,12 @@ export const launchDraftDelivery = {
       return { context: record.submitted.settings.launch.context };
   },
   settle(command: string, state: 'accepted' | 'failed' | 'uncertain'): string | undefined {
+    if (
+      deferUntilChatStorageLoads(`launch-settle:${command}:${state}`, () =>
+        this.settle(command, state),
+      )
+    )
+      return;
     const record = find(command);
     if (!record) return;
     if (state === 'failed' && record.state === 'accepted') return record.draftId;
@@ -350,7 +361,9 @@ export const launchDraftDelivery = {
     write(record);
     return record.draftId;
   },
-  finalize(command: string) {
+  finalize(command: string): void {
+    if (deferUntilChatStorageLoads(`launch-finalize:${command}`, () => this.finalize(command)))
+      return;
     const record = find(command);
     if (
       record?.state !== 'accepted' ||

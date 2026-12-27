@@ -1,4 +1,5 @@
 import { createBrowserId } from './browser-crypto';
+import { ChatStorageFailure } from './chat-storage-lifecycle';
 import { readChatStorage } from './chat-storage-read';
 import { ChatStorageWriteTimeout, writeChatStorage } from './chat-storage-write';
 
@@ -24,7 +25,12 @@ interface Backend {
   ): Promise<void>;
 }
 const conflict = () =>
-  Error('This draft changed in another tab. Keep this window open and preserve your edits.');
+  new ChatStorageFailure(
+    'chat_storage_conflict',
+    'This draft changed in another tab. Keep this window open and preserve your edits.',
+  );
+const notLoaded = () =>
+  new ChatStorageFailure('chat_storage_not_loaded', 'Saved chat storage is loading');
 
 /** Durable logical keys live in IndexedDB too. Legacy Web Storage is read-only:
  * tombstones hide old records without deleting the last recoverable legacy copy.
@@ -60,7 +66,7 @@ export class IndexedChatDisk {
     return this.keys()[index] ?? null;
   }
   keys() {
-    if (!this.initialized) throw Error('Saved chat storage is loading');
+    if (!this.initialized) throw notLoaded();
     return (this.keyCache ??= [
       ...new Set([
         ...Array.from({ length: this.legacy.length }, (_, i) => this.legacy.key(i)).filter(
@@ -99,6 +105,15 @@ export class IndexedChatDisk {
       else this.records.delete(key);
     }
   }
+  /** Whether this page has ever read the saved records. */
+  get hydrated() {
+    return this.initialized;
+  }
+  /** Retry the exact retained operations, in order, after storage recovers.
+   * Each keeps its original comparison baseline, so none can overwrite a newer save. */
+  retryFailed() {
+    if (this.errors.size) this.schedule();
+  }
   isLegacy(key: string) {
     return !this.writes.has(key) && !this.records.has(key);
   }
@@ -111,7 +126,7 @@ export class IndexedChatDisk {
       : value;
   }
   private readValue(key: string): string | null {
-    if (!this.initialized) throw Error('Saved chat storage is loading');
+    if (!this.initialized) throw notLoaded();
     const record = this.writes.get(key)?.record ?? this.records.get(key);
     if (record && this.legacy.getItem(key) !== record.legacy) throw conflict();
     return record ? record.value : this.legacy.getItem(key);
@@ -268,8 +283,10 @@ export function createIndexedChatDisk(
     {
       async read() {
         const db = await open();
-        const records: unknown[] = await readChatStorage(db, (store) =>
-          store.getAll(IDBKeyRange.bound(PREFIX, PREFIX + '\uffff')),
+        const records: unknown[] = await readChatStorage(
+          db,
+          (store) => store.getAll(IDBKeyRange.bound(PREFIX, PREFIX + '\uffff')),
+          retire,
         );
         if (records.some((record) => !validRecord(record)))
           throw Error('Saved chat index is invalid');
@@ -279,7 +296,7 @@ export function createIndexedChatDisk(
         const db = await open();
         await writeChatStorage(
           db,
-          (store, currentWrite, rejectWrite) => {
+          (store, currentWrite, rejectWrite, commit) => {
             const read = store.get(recordKey(record.key));
             read.onsuccess = () => {
               if (!currentWrite()) return;
@@ -301,6 +318,7 @@ export function createIndexedChatDisk(
               } else {
                 try {
                   if (!exactRetry) store.put(record, recordKey(record.key));
+                  commit();
                 } catch (cause) {
                   rejectWrite(cause);
                 }

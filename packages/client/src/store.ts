@@ -419,6 +419,8 @@ export interface MitzoStoreOptions {
     storage: SendOutboxStorage;
     onDeliveryDiagnostic?: CommandDeliveryObserver;
   };
+  /** Observe a transcript the client could not restore, for diagnostics only. */
+  onHistoryFailure?: (cause: unknown) => void;
   /** Start with transports latched off until restoreAuthentication() after an explicit login. */
   initiallyAuthenticated?: boolean;
   launchDrafts?: {
@@ -1164,12 +1166,28 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
     // Assignment or an exact correlated initial echo can bind an unassigned launch.
     return !origin || (typeof origin.sessionId === 'string' && origin.sessionId === sessionId);
   }
-  function confirmPersistedDelivery(sessionId: string, messages: FinishedMessage[]) {
-    for (const message of messages)
-      if (message.role === 'user' && isLocalDelivery(message.messageId))
-        void localOutbox?.reconcileLocalCommand(message.messageId);
-      else if (message.role === 'user' && matchesDeliverySession(message.messageId, sessionId))
-        settleDelivery(message.messageId, 'accepted');
+  /** False when a saved delivery could not be settled and must be observed again. */
+  function confirmPersistedDelivery(sessionId: string, messages: FinishedMessage[]): boolean {
+    let settled = true;
+    for (const message of messages) {
+      if (message.role !== 'user') continue;
+      try {
+        if (isLocalDelivery(message.messageId))
+          void localOutbox?.reconcileLocalCommand(message.messageId);
+        else if (matchesDeliverySession(message.messageId, sessionId))
+          settleDelivery(message.messageId, 'accepted');
+      } catch (cause) {
+        // Bookkeeping for one sent message must not hide the whole conversation.
+        // Its delivery stays pending and is observed again on the next restore.
+        settled = false;
+        console.warn('[mitzo] saved delivery not settled', {
+          code: 'persisted_delivery_settle_failed',
+          sessionId,
+          errorName: cause instanceof Error ? cause.name : 'NonError',
+        });
+      }
+    }
+    return settled;
   }
 
   let boundedRestore:
@@ -1497,6 +1515,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         }
         if (request === historyRequest && store.getState().sessions.active === sessionId) {
           store.setState({ historyError: 'Could not restore this conversation. Please retry.' });
+          options.onHistoryFailure?.(err);
           // A receipt may select the chat after its background snapshot ACK was
           // sent. Recover an authoritative prefix if that receipt's history fails.
           if (onApplied && throughSeq === undefined)
@@ -1814,6 +1833,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
               diagnosticId ? ` Reference ${diagnosticId.slice(0, 8)}.` : ''
             } Please retry.`,
           });
+          options.onHistoryFailure?.(error);
         }
       } finally {
         if (openingHistory?.request === request) openingHistory = undefined;
@@ -3140,7 +3160,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         })
         .then((transcript) => {
           if (!isCurrent()) return;
-          confirmPersistedDelivery(eventSessionId, transcript.messages);
+          // An unsettled delivery must be offered again, so do not acknowledge it.
+          if (!confirmPersistedDelivery(eventSessionId, transcript.messages))
+            throw Error('Saved delivery not settled');
           if (!isCurrent()) return;
           if (parserState.currentSessionId === eventSessionId) {
             // The receipt/navigation may have installed a newer transcript while

@@ -17,6 +17,7 @@ import {
   chatDraftTextKey,
 } from '../chat-drafts';
 import { useDraft } from '../../hooks/useDraft';
+import { chatStorage, CHAT_STORAGE_CHANGED } from '../large-chat-storage';
 import { createTestStore } from '../../test-utils/createTestStore';
 afterEach(() => {
   cleanup();
@@ -255,4 +256,21 @@ it('refuses distinct revisions when the original selected-route proof is absent'
   saveChatDraft(draft);
   expect(launchDraftDelivery.prepare(draft.id, command)).toBe(false);
   expect(launchDraftDelivery.pending(draft.id)).toBe(false);
+});
+
+it('applies a receipt seen before saved chats loaded once they have', () => {
+  const { draft, command } = fixture();
+  expect(launchDraftDelivery.prepare(draft.id, command)).toBe(true);
+  const loaded = vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false);
+  launchDraftDelivery.assign(command.clientMsgId, 'assigned');
+  launchDraftDelivery.settle(command.clientMsgId, 'accepted');
+  // An ordinary message in the same transcript has no launch record at all.
+  expect(launchDraftDelivery.settle('ordinary-message', 'accepted')).toBeUndefined();
+  expect(getChatDraft(draft.id)).not.toBeNull();
+  window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED));
+  expect(getChatDraft(draft.id)).not.toBeNull();
+  loaded.mockRestore();
+  window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED));
+  expect(getChatDraft(draft.id)).toBeNull();
+  expect(launchDraftDelivery.pending(draft.id)).toBe(true);
 });

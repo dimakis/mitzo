@@ -208,6 +208,30 @@ export function reportReadFailure(report: {
   send({ kind: 'read_failed', ...context(), ...report });
 }
 
+/** Device storage that could not be read: every saved draft and send depends on it. */
+export function reportChatStorageFailure(report: { code: string; errorName: string }): void {
+  reportReadFailure({
+    read: 'chat_storage',
+    code: report.code,
+    stage: report.code.endsWith('_timeout') ? 'timeout' : 'unknown',
+    errorName: report.errorName,
+  });
+}
+
+/** A transcript that reached no view: the request failed, or applying it did. */
+export function reportHistoryFailure(cause: unknown): void {
+  const name = (cause as { name?: unknown } | null | undefined)?.name;
+  const status = (cause as { status?: unknown } | null | undefined)?.status;
+  const http = typeof status === 'number' && status >= 100 && status <= 599;
+  reportReadFailure({
+    read: 'chat_transcript',
+    code: 'chat_transcript_restore_failed',
+    stage: http ? 'http' : cause instanceof TypeError ? 'network' : 'unknown',
+    errorName: typeof name === 'string' && /^[\w$.]{1,64}$/.test(name) ? name : 'NonError',
+    ...(http ? { httpStatus: status as number } : {}),
+  });
+}
+
 export function reportClientError(source: ClientErrorSource, error: unknown): void {
   if (errorReports >= MAX_ERROR_REPORTS) return;
   const value = error as { name?: unknown; stack?: unknown } | null | undefined;
