@@ -3,6 +3,7 @@ import { sha256Hex } from './browser-crypto';
 import { z } from 'zod';
 import {
   createOrdinaryFreshPermission,
+  isOrdinaryCodexWorkspaceBinding,
   NativeContinuationConstraintSchema,
   type NativeContinuationConstraint,
   AgentLibraryVersionSchema,
@@ -379,13 +380,27 @@ function ordinaryRouteReason(
   inventory: ExplicitLocalInventory | null,
 ) {
   const route = inventory && selectedRuntimeRoute(selection, inventory);
-  const provider = selection.accountReference?.provider;
-  return route?.harness !== 'codex' ||
-    !(selection.execution.location === 'local'
-      ? provider === 'openai-codex'
-      : provider === 'openai' || provider === 'openai-codex')
-    ? 'Ordinary workspaces require a supported Local Mac Codex or OpenShell Codex account and target.'
-    : undefined;
+  const target = inventory?.targets.find(
+    (entry) =>
+      entry.targetId === route?.targetId &&
+      entry.harness === route.harness &&
+      entry.location === selection.execution.location,
+  );
+  return route &&
+    target &&
+    selection.accountReference &&
+    isOrdinaryCodexWorkspaceBinding({
+      version: 2,
+      account: selection.accountReference,
+      harness: { implementation: route.harness },
+      execution: {
+        location: target.location,
+        targetId: target.targetId,
+        targetRevision: target.targetRevision,
+      },
+    })
+    ? undefined
+    : 'Ordinary workspaces require a supported Local Mac Codex or OpenShell Codex account and target.';
 }
 export function prepareOrdinaryWorkspaceSelection(
   selection: ChatRuntimeSelection,
@@ -393,8 +408,12 @@ export function prepareOrdinaryWorkspaceSelection(
   input: ExplicitCommandContent,
 ) {
   // Telos allocation uses the separately enrolled Local Mac preparation API.
-  // OpenShell default chat admission does not enroll that role-allocation flow.
-  if (selection.execution.location !== 'local')
+  // OpenShell default chat admission does not enroll that role-allocation flow,
+  // and that API accepts only ChatGPT accounts.
+  if (
+    selection.execution.location !== 'local' ||
+    selection.accountReference?.provider !== 'openai-codex'
+  )
     return {
       request: null,
       reason:
