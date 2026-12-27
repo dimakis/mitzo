@@ -20,6 +20,8 @@ type Props = {
   onRetryOrder?(): Promise<boolean>;
   onRemove(index: number): void;
   onEditingChange(open: boolean): void;
+  /** A storage key of this chat, so another chat's failed save is not reported here. */
+  storageKey?: string;
 };
 type Editor = {
   id?: string;
@@ -44,7 +46,10 @@ export function QueuedDraftTray({
   onRetryOrder,
   onRemove,
   onEditingChange,
+  storageKey,
 }: Props) {
+  const storageKeys = storageKey ? [storageKey] : [];
+  const saveFailed = () => (storageKey ? chatStorage.failedFor(storageKey) : chatStorage.failed);
   const [expanded, setExpanded] = useState(true);
   const [reordering, setReordering] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -121,8 +126,8 @@ export function QueuedDraftTray({
             : current,
         );
       }
-      await chatStorage.flush();
-      if (chatStorage.failed) throw Error('storage');
+      await chatStorage.flush(...storageKeys);
+      if (saveFailed()) throw Error('storage');
       if (alive.current) {
         setAnnouncement(
           'Dispatch order changed. Position ' +
@@ -188,8 +193,8 @@ export function QueuedDraftTray({
     }
     const submittedEditor = editor;
     try {
-      await chatStorage.flush();
-      if (chatStorage.failed) throw Error('storage');
+      await chatStorage.flush(...storageKeys);
+      if (saveFailed()) throw Error('storage');
       if (activeEditor.current === submittedEditor && alive.current) close();
     } catch (cause) {
       console.warn('Queued draft persistence failed', {

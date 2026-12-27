@@ -12,7 +12,7 @@ import type { EnrolledOpenAIAccount } from '../types/connections';
 import { MotionDetails } from './MotionDetails';
 import { ModelVisibilitySettings } from './ModelVisibilitySettings';
 import { pickerModels, useModelVisibility } from '../lib/model-visibility';
-import { createChatDraft, saveChatDraft } from '../lib/chat-drafts';
+import { chatDraftStorageKey, createChatDraft, saveChatDraft } from '../lib/chat-drafts';
 import { chatStorage } from '../lib/large-chat-storage';
 import { readLocalAccountChatIntent } from '../lib/claude-account-api';
 
@@ -310,7 +310,7 @@ export function EnmaasAccountSetup({
         runtimeSelection,
       };
       if (!saveChatDraft(draft)) throw Error('Draft storage unavailable');
-      await chatStorage.flush();
+      await chatStorage.flush(chatDraftStorageKey(draft.id));
       if (current(version)) navigate(`/chat?draft=${encodeURIComponent(draft.id)}`);
     } catch {
       if (current(version))
