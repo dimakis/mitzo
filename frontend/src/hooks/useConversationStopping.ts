@@ -100,8 +100,8 @@ export function useConversationStopping(options: {
       throw Error('Stop recovery changed');
     const raw = JSON.stringify(recordSchema.parse(record));
     chatStorage.setItem(key, raw);
-    await chatStorage.flush();
-    if (chatStorage.failed || chatStorage.getItem(key) !== raw)
+    await chatStorage.flush(key);
+    if (chatStorage.failedFor(key) || chatStorage.getItem(key) !== raw)
       throw Error('Stop recovery could not be retained');
     current.records = [...current.records.filter((r) => storageKey(r) !== key), record];
   };
@@ -153,8 +153,9 @@ export function useConversationStopping(options: {
         if (!fresh(record)) return;
         if (record.status === 'settled') {
           chatStorage.removeItem(storageKey(record));
-          await chatStorage.flush();
-          if (chatStorage.failed) throw Error('Stop cleanup could not be confirmed');
+          await chatStorage.flush(storageKey(record));
+          if (chatStorage.failedFor(storageKey(record)))
+            throw Error('Stop cleanup could not be confirmed');
           current.records = current.records.filter((r) => storageKey(r) !== storageKey(record));
         }
       }
