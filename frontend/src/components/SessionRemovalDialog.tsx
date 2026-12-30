@@ -3,6 +3,7 @@ import { HomeDialog } from './HomeDialog';
 import { readApiJson } from '../lib/api-json-read';
 import { sessionRemovalAction } from '../lib/session-removal-action';
 import { AUTH_LOST_EVENT, AUTH_RESTORED_EVENT } from '../lib/api-fetch';
+import { sessionRoutes } from '@mitzo/client';
 import type { SandboxCleanupPreview, SessionRemovalOptions } from '../types/sandboxes';
 interface Review {
   sandbox: SandboxCleanupPreview | null;
@@ -50,10 +51,7 @@ export function SessionRemovalDialog({
     const controller = new AbortController();
     setReview(null);
     setError('');
-    void readApiJson<Review>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/deletion-preview',
-      controller.signal,
-    )
+    void readApiJson<Review>(sessionRoutes.deletionPreview(sessionId), controller.signal)
       .then((next) => {
         if (!next || !Object.prototype.hasOwnProperty.call(next, 'sandbox'))
           throw Error('Deletion review unavailable.');
@@ -98,7 +96,7 @@ export function SessionRemovalDialog({
     setError('');
     try {
       const next = await sessionRemovalAction<Review>(
-        '/api/sessions/' + encodeURIComponent(sessionId) + '/' + kind,
+        sessionRoutes.removalStep(sessionId, kind),
         kind === 'keep-chat' ? { removalOperationId: review?.removal?.operationId } : {},
         signal,
       );
