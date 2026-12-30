@@ -1,4 +1,10 @@
-import { ChatDraftSchema, getChatDraft, saveChatDraft, type ChatDraft } from './chat-drafts';
+import {
+  ChatDraftSchema,
+  chatDraftStorageKey,
+  getChatDraft,
+  saveChatDraft,
+  type ChatDraft,
+} from './chat-drafts';
 import { chatStorage } from './large-chat-storage';
 export type RetainedConversationSend = NonNullable<ChatDraft['collaborationSend']>;
 export function conversationSendRequests(
@@ -53,10 +59,10 @@ async function persistConversationSend(
       collaborationSends: requests.length > 1 ? requests.slice(0, -1) : undefined,
     };
     if (!saveChatDraft(updated)) throw Error('Recovery could not be saved');
-    await chatStorage.flush();
+    await chatStorage.flush(chatDraftStorageKey(draft.id));
     if (!fresh()) return;
     if (
-      chatStorage.failed ||
+      chatStorage.failedFor(chatDraftStorageKey(draft.id)) ||
       JSON.stringify(conversationSendRequests(getChatDraft(draft.id))) !== JSON.stringify(requests)
     )
       throw Error('Recovery changed before its write completed');
@@ -86,10 +92,10 @@ export async function retainConversationJournal<
     const draft = draftId ? getChatDraft(draftId) : undefined;
     if (!draft || !saveChatDraft({ ...draft, [key]: retained }))
       throw Error('Recovery could not be saved');
-    await chatStorage.flush();
+    await chatStorage.flush(chatDraftStorageKey(draft.id));
     if (!fresh()) return;
     if (
-      chatStorage.failed ||
+      chatStorage.failedFor(chatDraftStorageKey(draft.id)) ||
       JSON.stringify(getChatDraft(draft.id)?.[key]) !== JSON.stringify(retained)
     )
       throw Error('Recovery changed before its write completed');

@@ -15,7 +15,8 @@ const THRESHOLD = 256 * 1024;
 export const CHAT_STORAGE_CHANGED = 'mitzo-chat-storage-changed';
 type Disk = Pick<Storage, 'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'> & {
   ready?: () => Promise<void>;
-  flush?: () => Promise<void>;
+  flush?: (...keys: string[]) => Promise<void>;
+  failedFor?: (key: string) => boolean;
   isLegacy?: (key: string) => boolean;
   setRevision?: (key: string, value: string) => void;
   readonly pending?: boolean;
@@ -54,6 +55,10 @@ export class LargeChatStorage {
   }
   get failed() {
     return this.errors.size > 0 || !!this.disk.failed;
+  }
+  /** Whether this key's conversation has a retained save that failed. */
+  failedFor(key: string) {
+    return this.errors.has(key) || (this.disk.failedFor?.(key) ?? !!this.disk.failed);
   }
   keys() {
     return [
@@ -127,6 +132,9 @@ export class LargeChatStorage {
         return;
       } catch (error) {
         if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error;
+        // IndexedDB records hold full values: a payload would compete for the same
+        // space, and its reference would be read back as the draft's own text.
+        if (this.disk.isLegacy) throw error;
         // A draft can spill to IndexedDB while its smaller outgoing copy still
         // takes this path. Quota depends on all stored data, not just this value.
         // Use the same durable barrier below; never discard other saved records.
@@ -173,7 +181,7 @@ export class LargeChatStorage {
             );
           const reference = PREFIX + id;
           this.disk.setItem(key, reference);
-          await this.disk.flush?.();
+          await this.disk.flush?.(key);
           this.cache.set(key, { reference, value });
           this.writes.delete(key);
           this.errors.delete(key);
@@ -240,12 +248,25 @@ export class LargeChatStorage {
         }
       });
   }
-  async flush(): Promise<void> {
+  async flush(...keys: string[]): Promise<void> {
+    const scoped = keys.length > 0 && !!this.disk.failedFor;
+    // Ask the disk now: it also checks the saves made in the caller's own step.
+    const committed = scoped ? this.disk.flush?.(...keys) : undefined;
+    committed?.catch(() => {}); // Awaited below, after this view's own saves.
     let current;
     do {
       current = this.tail;
       await current;
     } while (current !== this.tail);
+    if (scoped) {
+      await committed;
+      for (const key of keys) {
+        if (this.errors.has(key)) throw this.errors.get(key);
+        if (this.writes.has(key) || this.removals.has(key))
+          throw Error('Chat storage has unfinished writes');
+      }
+      return;
+    }
     await this.disk.flush?.();
     if (this.errors.size) throw this.errors.values().next().value;
     if (this.pending) throw Error('Chat storage has unfinished writes');
@@ -401,7 +422,9 @@ export const chatStorage = {
       : current().setRevision(key, value),
   removeItem: (key: string) =>
     typeof indexedDB === 'undefined' ? localStorage.removeItem(key) : current().removeItem(key),
-  flush: () => instance?.flush() ?? Promise.resolve(),
+  /** Wait for saves to commit; name keys so other conversations cannot fail it. */
+  flush: (...keys: string[]) => instance?.flush(...keys) ?? Promise.resolve(),
+  failedFor: (key: string) => instance?.failedFor(key) ?? false,
   get pending() {
     return instance?.pending ?? false;
   },

@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { apiFetch } from './api-fetch';
-import { CHAT_DRAFTS_CHANGED, deleteChatDraft, getChatDraft, type ChatDraft } from './chat-drafts';
+import {
+  CHAT_DRAFTS_CHANGED,
+  chatDraftStorageKey,
+  deleteChatDraft,
+  getChatDraft,
+  type ChatDraft,
+} from './chat-drafts';
 import { chatStorage } from './large-chat-storage';
 
 const preparationSchema = z.object({
@@ -54,7 +60,7 @@ export async function discardChatDraft(snapshot: ChatDraft): Promise<void> {
   }
   if (!deleteChatDraft(snapshot.id)) throw new Error('Couldn’t discard this draft. Try again.');
   try {
-    await chatStorage.flush();
+    await chatStorage.flush(chatDraftStorageKey(snapshot.id));
   } finally {
     // A failed asynchronous deletion restores the disk's retained source.
     // Refresh the list before reporting failure or allowing navigation.

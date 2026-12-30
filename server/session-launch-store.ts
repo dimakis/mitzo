@@ -27,6 +27,12 @@ export class SessionLaunchError extends Error {
 export class SessionLaunchPreflightError extends SessionLaunchError {
   readonly code = 'session_launch_preflight_refused';
   readonly effectStatus = 'not_started';
+  /** What refused, without advice that only a pending card can follow. */
+  readonly reason: string;
+  constructor(message: string, status?: number, options?: ErrorOptions & { reason?: string }) {
+    super(message, status, options);
+    this.reason = options?.reason ?? message;
+  }
 }
 export type SessionLaunchEdits = {
   title: string;
