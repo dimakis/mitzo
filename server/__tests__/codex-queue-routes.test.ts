@@ -203,6 +203,7 @@ it.each([
   ['not_queued', 409, { code: 'command_not_queued', error: expect.any(String) }],
   ['changed', 409, { code: 'command_changed', error: expect.any(String) }],
   ['not_editable', 409, { code: 'command_not_editable', error: expect.any(String) }],
+  ['not_authorized', 403, { code: 'queue_control_refused', error: expect.any(String) }],
 ] as const)('returns %s edit outcome', async (result, status, body) => {
   const edit = vi.fn(() => result);
   const { app, auth } = setup('cancelled', 'queued', 'reattaching', edit);

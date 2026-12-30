@@ -142,6 +142,17 @@ it('says so when the turn started before the save, and keeps the typed text', as
   expect(screen.queryByRole('region', { name: 'Up next' })).toBeNull();
 });
 
+it('says the sign-in cannot edit this chat, and does not ask to save again', async () => {
+  answer = refuse('queue_control_refused');
+  await openEditor('Run the tests');
+  fireEvent.click(save());
+  const alert = await screen.findByText(/Not saved\. Use the sign-in that started this chat/);
+  expect(alert).toBeVisible();
+  expect(alert).not.toHaveTextContent(/save again/i);
+  expect(editor()).toHaveValue('Run the tests');
+  expect(row()).not.toHaveTextContent('Run the tests');
+});
+
 it('keeps the typed text when the turn starts while the editor is open', async () => {
   const view = await openEditor('Half a thou');
   held = [];

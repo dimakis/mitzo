@@ -43,7 +43,11 @@ import {
 import { bindAgentToolSelection } from '../agent-tool-selection.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
 import type { Database } from 'better-sqlite3';
-import { editCodexQueuedCommand, editedCodexCommand } from '../codex-chat-session.js';
+import {
+  editCodexQueuedCommand,
+  editedCodexCommand,
+  readEditableCodexQueueOverview,
+} from '../codex-chat-session.js';
 import { EventStore } from '../event-store.js';
 import { retainTelosWorkRoleContext } from '../telos-work-role-context.js';
 import { observeWorkConversation } from '../telos-work-observation.js';
@@ -2700,6 +2704,47 @@ it('refuses a Codex edit that lands as the turn starts', async () => {
   expect(edits).toEqual([{ status: 'not_queued' }]);
   expect(f.turns()[1]).toContain('Original wording');
 }, 20000);
+
+it.each(['failed before the provider was reached', 'was retried after a failed turn'] as const)(
+  'refuses to edit a Codex prompt whose start %s, and still runs it',
+  async (kind) => {
+    const f = await waitingPrompt();
+    const { native, sessionId, account } = f;
+    const id = f.send.clientMsgId;
+    const db = (native as unknown as { db: Database }).db;
+    const claim = () =>
+      native.claimNext(sessionId, account, undefined, (command) =>
+        editedCodexCommand(f.f.events, sessionId, command),
+      );
+    const editable = () =>
+      readEditableCodexQueueOverview(f.f.events, sessionId, account, native).queued.find(
+        (row) => row.id === id,
+      )?.editable;
+    f.edit('First edit');
+    expect(editable()).toBe(true);
+    // The first turn ends, and this test makes the next claim itself.
+    const held = vi.spyOn(native, 'claimNext').mockReturnValue(undefined);
+    await f.b.complete();
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    held.mockRestore();
+    const started = claim()!;
+    expect(started).toMatchObject({ id, prompt: 'First edit' });
+    native.finish(sessionId, account, id, 'failed');
+    if (kind === 'failed before the provider was reached') {
+      expect(native.recordPreDispatchFailure(sessionId, account, started)).toBe(true);
+      native.requeueUndispatchedCommand(sessionId, account, id, () => {});
+    } else {
+      db.prepare('UPDATE codex_commands SET retryable=1 WHERE id=?').run(id);
+      expect(native.retryLatestFailed(sessionId, account, Date.now(), true)).toBe('queued');
+    }
+    expect(f.status()).toBe('queued');
+    expect(editable()).toBe(false);
+    expect(f.edit('Second edit', 'First edit')).toEqual({ status: 'not_queued' });
+    // The queue moves on, in the wording the first start recorded.
+    expect(claim()).toMatchObject({ id, prompt: 'First edit' });
+  },
+  20000,
+);
 
 it.each([
   ['still waiting', false],

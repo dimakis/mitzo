@@ -4232,6 +4232,20 @@ export class CodexConversationStore {
       hasMore: queued.length > limit,
     };
   }
+  /** Queued commands no start has ever claimed. A row that a failed start or a
+   * retry put back in line is excluded: it may already have run, or be recorded,
+   * in the wording it was claimed with. */
+  unstartedCommandIds(id: string, b: AccountBinding): Set<string> {
+    this.read(id, b);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM codex_commands WHERE conversation_id=? AND status='queued'
+          AND attempt=1 AND pre_dispatch_failure=0 AND original_input IS NULL
+          AND native_turns IS NULL AND native_execution_history IS NULL`,
+      )
+      .all(id) as Array<{ id: string }>;
+    return new Set(rows.map((row) => row.id));
+  }
   /** Lightweight status for the frequent session metadata poll. It deliberately
    * leaves command JSON in SQLite: full command deserialization can include
    * historical prompts and image payloads. */

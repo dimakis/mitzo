@@ -57,7 +57,8 @@ export interface SearchHit extends SearchSession {
 }
 
 /** The worker owns only a disposable derived index, never a retained database
- * connection. The original database owner supplies bounded, append-only pages. */
+ * connection. The original database owner supplies bounded pages of new events;
+ * an edit event replaces the text already indexed for its message. */
 export class SessionSearchIndex {
   private worker?: Worker;
   private directory?: string;

@@ -700,12 +700,15 @@ export function readEditableCodexQueueOverview(
   events: EventStore,
   conversationId: string,
   binding: AccountBinding,
+  native: Pick<CodexConversationStore, 'queueOverview' | 'unstartedCommandIds'> = store(),
 ) {
-  const overview = readCodexQueueOverview(conversationId, binding);
+  const overview = native.queueOverview(conversationId, binding);
+  const unstarted = native.unstartedCommandIds(conversationId, binding);
   return {
     ...overview,
     queued: overview.queued.map((row) => {
       const editable =
+        unstarted.has(row.id) &&
         !!events.getOrdinaryLocalCommandExecutionAdmission(row.id) &&
         events.isQueuedCommandEditable(conversationId, row.id);
       const preview = editable && events.ordinaryCommandPreview(row.id, conversationId);
@@ -740,20 +743,21 @@ export function editedCodexCommand(
     ...(command.intent === undefined ? {} : { intent: receipt.editedText }),
   };
 }
-/** Only owned local conversations: their claim takes the same lock as this edit. */
+/** Only owned local conversations: their claim takes the same lock as this edit.
+ * Only a command no start has claimed: one that came back to the queue may have
+ * reached the provider, so its wording is settled. */
 export function editCodexQueuedCommand(
   events: EventStore,
   binding: AccountBinding,
   edit: QueuedCommandEdit,
-  native: Pick<CodexConversationStore, 'read' | 'commandStatus'> = store(),
+  native: Pick<CodexConversationStore, 'read' | 'unstartedCommandIds'> = store(),
 ): QueuedCommandEditResult {
   const { sessionId, commandId } = edit;
   native.read(sessionId, binding);
   if (!events.getOrdinaryLocalCommandExecutionAdmission(commandId))
     return { status: events.getSendCommand(commandId) ? 'not_editable' : 'not_found' };
-  return events.editQueuedCommand(
-    edit,
-    () => native.commandStatus(sessionId, binding, commandId) === 'queued',
+  return events.editQueuedCommand(edit, () =>
+    native.unstartedCommandIds(sessionId, binding).has(commandId),
   );
 }
 export function cancelCodexQueuedCommand(

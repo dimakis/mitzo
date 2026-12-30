@@ -80,11 +80,16 @@ it('guards cold Claude queue cancellation with original signed custody and retai
   const edit = { sessionId: id, commandId: 'queued', from: 'Original saved work', text: 'Changed' };
   for (const auth of [undefined, { ...f.auth, id: 'foreign' }, { ...f.auth, expiresAt: 0 }]) {
     expect(() => cancelOwnedVertexQueuedCommand(f.events, id, 'queued', auth)).toThrow();
-    expect(() => editOwnedVertexQueuedCommand(f.events, edit, auth)).toThrow();
+    // A definite refusal: nothing was tried, so it is not an unconfirmed save.
+    expect(editOwnedVertexQueuedCommand(f.events, edit, auth)).toEqual({
+      status: 'not_authorized',
+    });
   }
   state.revoked = true;
   expect(() => cancelOwnedVertexQueuedCommand(f.events, id, 'queued', f.auth)).toThrow();
-  expect(() => editOwnedVertexQueuedCommand(f.events, edit, f.auth)).toThrow();
+  expect(editOwnedVertexQueuedCommand(f.events, edit, f.auth)).toEqual({
+    status: 'not_authorized',
+  });
   state.revoked = false;
   expect(readOwnedVertexQueueOverview(f.events, id).queued).toContainEqual({
     id: 'queued',

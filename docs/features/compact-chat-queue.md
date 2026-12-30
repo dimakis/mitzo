@@ -75,16 +75,19 @@ waiting prompt opens the same inline editor as a draft held on the device.
   attachments and reply.
 - The edit and the turn start take the same database lock, so exactly one wins.
   An accepted edit is what runs. Once the turn starts, the edit is refused, the
-  screen says so, and the typed text stays in the editor.
+  screen says so, and the typed text stays in the editor. A Codex prompt that a
+  failed start or a retry put back in line counts as started.
 - The original admission is never rewritten, because resends and recovery compare
   against it. `send_commands.edited_text` holds the latest wording, and
   `effectiveCommandPayload` gives what runs. A queued Codex row takes the edit as
   it is claimed and keeps `original_input` for a late resend.
 - The stored message carries the new wording for history and search. The
-  `ordinary_command_edited` event updates open devices and cached transcripts.
+  `ordinary_command_edited` event updates open devices, cached transcripts and
+  the search index.
 - Each save names the wording it replaces. If another device changed the prompt
   first, the save is refused once and a second save replaces that version.
-- A lost reply is shown as unconfirmed. Saving the same text again is safe.
+- A lost reply is shown as unconfirmed. Saving the same text again is safe. A
+  sign-in that may not control the chat gets a definite refusal instead.
 - Skill commands, prompts with attached context files, and timer, PR-wake and
   peer prompts cannot be edited. OpenShell Codex, Responses and Gemini chats do
   not offer it yet. Those rows still open in full and can be cancelled.

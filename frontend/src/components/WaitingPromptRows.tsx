@@ -19,6 +19,8 @@ const EDIT_ERRORS: Record<Exclude<WaitingPromptEditOutcome, 'edited'>, string> =
   changed:
     'Not saved. This prompt was changed on another device. Save again to replace that version.',
   not_editable: 'Not saved. This prompt cannot be changed while it waits. Your text is kept here.',
+  not_authorized:
+    'Not saved. Use the sign-in that started this chat to edit it. Your text is kept here.',
   unconfirmed: 'Could not confirm the edit. Your text is kept here. Save again to be sure.',
 };
 

@@ -11,6 +11,7 @@ const EDIT_REFUSALS = {
   command_not_queued: 'not_queued',
   command_changed: 'changed',
   command_not_editable: 'not_editable',
+  queue_control_refused: 'not_authorized',
 } as const;
 export type QueuedPromptEditOutcome = 'edited' | (typeof EDIT_REFUSALS)[keyof typeof EDIT_REFUSALS];
 

@@ -1,10 +1,19 @@
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
-import { effectiveCommandPayload, type EventStore, type QueuedCommandEdit } from './event-store.js';
+import {
+  effectiveCommandPayload,
+  type EventStore,
+  type QueuedCommandEdit,
+  type QueuedCommandEditResult,
+} from './event-store.js';
+import { createLogger } from './logger.js';
+import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 import type { AuthSession } from './auth.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readOrdinarySdkTurnDiagnostic } from './ordinary-sdk-turn-evidence.js';
 import type { OrdinarySessionPromptPort } from './session-prompt-dispatch.js';
+
+const log = createLogger('ordinary-local-vertex-queue');
 
 /** One explicit retry intent per immutable source. The existing send ledger
  * owns admission/uncertainty; no original command receipt is reset. */
@@ -239,8 +248,20 @@ export function editOwnedVertexQueuedCommand(
   events: EventStore,
   edit: QueuedCommandEdit,
   authorization?: AuthSession,
-) {
-  assertOwnedVertexQueueControl(events, edit.sessionId, authorization);
+): QueuedCommandEditResult | { status: 'not_authorized' } {
+  try {
+    assertOwnedVertexQueueControl(events, edit.sessionId, authorization);
+  } catch (cause) {
+    // Settled before anything changed: never report it as an unconfirmed save.
+    log.warn('Queued message edit refused', {
+      code: 'queue_control_refused',
+      stage: 'queued_edit_authorization',
+      sessionId: edit.sessionId,
+      commandId: edit.commandId,
+      ...runtimeFailureDiagnostics(cause),
+    });
+    return { status: 'not_authorized' };
+  }
   return events.editOrdinaryLocalVertexQueuedCommand(edit);
 }
 export function assertOwnedVertexQueueControl(

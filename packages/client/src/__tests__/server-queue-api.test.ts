@@ -63,9 +63,10 @@ it.each([
   ['command_not_queued', 'not_queued'],
   ['command_changed', 'changed'],
   ['command_not_editable', 'not_editable'],
-])('reports a %s refusal as %s', async (code, outcome) => {
+  ['queue_control_refused', 'not_authorized', 403],
+])('reports a %s refusal as %s', async (code, outcome, status = 409) => {
   const change = { from: 'a', text: 'b' };
-  expect(await setup({ code }, 409).api.edit('chat', 'next', change)).toBe(outcome);
+  expect(await setup({ code }, status as number).api.edit('chat', 'next', change)).toBe(outcome);
 });
 
 it('never reports an unknown refusal as settled', async () => {

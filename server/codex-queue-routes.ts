@@ -34,6 +34,11 @@ const EDIT_REFUSALS = {
   },
 } as const;
 
+const CONTROL_REFUSED = {
+  code: 'queue_control_refused',
+  error: 'Use the original sign-in to manage this conversation’s queue.',
+} as const;
+
 interface Dependencies {
   recovery?(
     sessionId: string,
@@ -66,7 +71,7 @@ interface Dependencies {
     binding: AccountBinding,
     edit: { commandId: string; from: string; text: string },
     authorization?: AuthSession,
-  ): QueuedCommandEditResult['status'];
+  ): QueuedCommandEditResult['status'] | 'not_authorized';
   retry(
     sessionId: string,
     binding: AccountBinding,
@@ -104,9 +109,7 @@ export function createCodexQueueRouter(deps: Dependencies) {
       deps.authorizeMutation?.(req.params.id, res.locals.authSession as AuthSession | undefined);
       next();
     } catch {
-      res
-        .status(403)
-        .json({ error: 'Use the original sign-in to manage this conversation’s queue.' });
+      res.status(403).json(CONTROL_REFUSED);
     }
   });
   router.get('/:id/codex-queue', (req, res) => {
@@ -362,6 +365,7 @@ export function createCodexQueueRouter(deps: Dependencies) {
         ) ?? 'not_editable';
       if (status === 'edited') res.json({ ok: true, status });
       else if (status === 'not_found') res.status(404).json({ error: 'Queued message not found' });
+      else if (status === 'not_authorized') res.status(403).json(CONTROL_REFUSED);
       else res.status(409).json(EDIT_REFUSALS[status]);
     } catch (cause) {
       const diagnostic = { code: 'queued_edit_unconfirmed', diagnosticId: randomUUID() };
