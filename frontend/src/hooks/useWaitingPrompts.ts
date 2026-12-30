@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { z } from 'zod';
 import { isWaitingPrompt, type FinishedMessage, type MessageReplyContext } from '@mitzo/protocol';
+import { ServerQueueApiClient } from '@mitzo/client';
 import { useMitzoStore } from '@mitzo/client/hooks';
 import { apiFetch } from '../lib/api-fetch';
 
@@ -27,27 +27,9 @@ export interface WaitingPrompts {
 const NONE: ReadonlySet<string> = new Set();
 /** A just-accepted prompt may reach the server's list a moment after its state. */
 const RECHECK_MS = 1000;
-const ServerQueue = z.object({
-  queued: z.array(z.object({ id: z.string() })),
-  hasMore: z.boolean().optional(),
-});
-
-const CancelRefusal = z.object({ code: z.string().optional() });
+const serverQueue = new ServerQueueApiClient(apiFetch);
 
 const withId = (ids: ReadonlySet<string>, id: string) => new Set([...ids, id]);
-
-/** IDs the server still holds; undefined when its list cannot settle absence. */
-async function readServerQueue(
-  sessionId: string,
-  signal: AbortSignal,
-): Promise<Set<string> | undefined> {
-  const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/codex-queue`, {
-    signal,
-  });
-  if (!response.ok) throw Error(`Queue read refused (${response.status})`);
-  const { queued, hasMore } = ServerQueue.parse(await response.json());
-  return hasMore ? undefined : new Set(queued.map(({ id }) => id));
-}
 
 /**
  * Split a conversation into its transcript and the operator prompts waiting on
@@ -90,7 +72,7 @@ export function useWaitingPrompts(
     const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const reconcile = async (final: boolean): Promise<void> => {
-      const held = await readServerQueue(sessionId, signal);
+      const held = await serverQueue.held(sessionId, signal);
       if (signal.aborted || !held) return;
       const absent = ids.filter((id) => !held.has(id));
       if (absent.length && !final) {
@@ -155,21 +137,10 @@ export function useWaitingPrompts(
       setCancelling(id);
       setNotice('');
       try {
-        // The server settles this against the turn starting: exactly one wins.
-        const response = await apiFetch(
-          `/api/sessions/${encodeURIComponent(sessionId)}/codex-queue/${encodeURIComponent(id)}/cancel`,
-          { method: 'POST', signal: AbortSignal.timeout(15000) },
-        );
+        const outcome = await serverQueue.cancel(sessionId, id, AbortSignal.timeout(15000));
         if (!current()) return;
-        if (response.ok) setCancelled((ids) => withId(ids, id));
-        else {
-          // Only this code means it left the queue; other refusals settle nothing.
-          const refusal = CancelRefusal.safeParse(await response.json().catch(() => null));
-          if (!current()) return;
-          if (refusal.data?.code !== 'command_not_queued')
-            throw Error(`Cancel refused (${response.status})`);
-          setNotice('Not cancelled. This prompt may have already started.');
-        }
+        if (outcome === 'cancelled') setCancelled((ids) => withId(ids, id));
+        else setNotice('Not cancelled. This prompt may have already started.');
       } catch (cause) {
         console.warn('Waiting prompt could not be cancelled', {
           code: 'waiting_prompt_cancel_unconfirmed',
