@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:net';
 import * as boundaries from '../credential-sdk-boundary.js';
 import { createClaudeLoginProcess } from '../claude-login-process.js';
-import { claudeSdkExecutable } from '../claude-subscription-custody.js';
+import { claudeLoginExecutable } from '../claude-subscription-custody.js';
 
 const roots: string[] = [];
 const native = it.runIf(process.env.MITZO_TEST_CLAUDE_LOGIN_SANDBOX === '1');
@@ -76,7 +76,7 @@ native(
     const { root, config } = disposableAccount();
     const controller = new AbortController();
     const child = boundaries.credentialSdkBoundary()!.spawnClaudeCodeProcess({
-      command: claudeSdkExecutable(),
+      command: claudeLoginExecutable(),
       args: ['auth', 'login', '--claudeai'],
       cwd: config,
       env: {

@@ -1,12 +1,20 @@
-export class ChatStorageWriteTimeout extends Error {
+import {
+  assertChatPageActive,
+  ChatStorageFailure,
+  trackChatTransaction,
+} from './chat-storage-lifecycle';
+
+export class ChatStorageWriteTimeout extends ChatStorageFailure {
   constructor() {
-    super('Chat storage write timed out');
+    super('chat_storage_write_timeout', 'Chat storage write timed out');
     this.name = 'ChatStorageWriteTimeout';
   }
 }
 
 /** A stalled WebKit write must release its queue before the outgoing-command
  * deadline. Retain the intent; this helper never retries a mutation itself.
+ * `commit` ends the transaction once its last request is issued, so it no
+ * longer depends on this page staying alive to receive another callback.
  */
 export function writeChatStorage<T>(
   db: IDBDatabase,
@@ -14,17 +22,21 @@ export function writeChatStorage<T>(
     store: IDBObjectStore,
     current: () => boolean,
     fail: (cause: unknown) => void,
+    commit: () => void,
   ) => IDBRequest<T>,
   retire: (db: IDBDatabase) => void,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
+    assertChatPageActive();
     const tx = db.transaction('payloads', 'readwrite');
+    const release = trackChatTransaction(tx);
     let settled = false;
     let request: IDBRequest<T>;
     const finish = (complete: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      release();
       complete();
     };
     const timer = setTimeout(() => {
@@ -53,7 +65,12 @@ export function writeChatStorage<T>(
       }
     };
     try {
-      request = run(tx.objectStore('payloads'), () => !settled, fail);
+      request = run(
+        tx.objectStore('payloads'),
+        () => !settled,
+        fail,
+        () => tx.commit?.(),
+      );
     } catch (cause) {
       fail(cause);
     }

@@ -7,6 +7,7 @@ import {
   createClaudeLoginProcess,
   nativeLoginText,
 } from '../claude-login-process.js';
+import * as custody from '../claude-subscription-custody.js';
 import { spawn } from 'node:child_process';
 const boundarySpawn = vi.hoisted(() => vi.fn());
 vi.mock('../credential-sdk-boundary.js', () => ({
@@ -22,6 +23,13 @@ it('classifies nested startup failures without returning provider text or secret
   expect(
     claudeLoginFailureReason(Object.assign(new Error('private/path'), { code: 'ENOENT' })),
   ).toBe('native_file_missing');
+  expect(
+    claudeLoginFailureReason(
+      new Error('Pinned Claude login CLI is not installed', {
+        cause: Object.assign(new Error('private/path'), { code: 'MODULE_NOT_FOUND' }),
+      }),
+    ),
+  ).toBe('native_login_cli_missing');
   expect(claudeLoginFailureReason(new Error('Native login exited (1)'))).toBe('native_exit_1');
   expect(claudeLoginFailureReason(new Error('private-token-provider-response'))).toBe(
     'unclassified_native_failure',
@@ -85,6 +93,22 @@ it('uses clean routing, receives chunked manual URL, and hands codes to the nati
   expect(boundarySpawn).toHaveBeenCalledWith(
     expect.objectContaining({ cwd: f.root, captureStderr: true }),
   );
+});
+it('signs in with the pinned login CLI, not the chat SDK binary', async () => {
+  const f = fixture(
+    `process.stdout.write("If the browser didn't open, visit: ${url}\\n");setInterval(() => {},1000)`,
+  );
+  const chat = vi.spyOn(custody, 'claudeSdkExecutable');
+  const pinned = vi.spyOn(custody, 'claudeLoginExecutable').mockReturnValue(f.executable);
+  try {
+    const login = await createClaudeLoginProcess(f.root, new AbortController().signal);
+    await login.cancel();
+    expect(login.url).toBe(url);
+    expect(chat).not.toHaveBeenCalled();
+  } finally {
+    chat.mockRestore();
+    pinned.mockRestore();
+  }
 });
 it('retains process failure and bounds output without exposing raw diagnostics', async () => {
   const f = fixture("process.stderr.write('private-provider-detail'); process.exit(1)");

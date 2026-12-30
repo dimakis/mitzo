@@ -11,7 +11,8 @@ import { createReviewedOutboxStorage } from './lib/reviewed-outbox-storage';
 
 import { createMitzoStore } from '@mitzo/client';
 import { recordCommandDeliveryDiagnostic } from './lib/command-delivery-tracing';
-import { reportTransportReset } from './lib/client-diagnostics';
+import { resumeDeferredReceipts } from './lib/chat-storage-deferred';
+import { reportHistoryFailure, reportTransportReset } from './lib/client-diagnostics';
 import type { SseConnectionConfig } from '@mitzo/client';
 import {
   apiFetch,
@@ -55,9 +56,12 @@ const sseConfig: SseConnectionConfig | undefined = useSSE
     }
   : undefined;
 
+// Receipts a previous page could not store apply before any new event arrives.
+resumeDeferredReceipts();
 export const clientStore = createMitzoStore({
   launchDrafts: launchDraftDelivery,
   sendHandoff: agentBuilderCommandHandoff,
+  onHistoryFailure: reportHistoryFailure,
   transport: {
     fetch: (url, init) => apiFetch(url, init),
   },

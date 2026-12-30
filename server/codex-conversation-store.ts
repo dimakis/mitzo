@@ -831,6 +831,8 @@ export class CodexConversationStore {
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN retryable INTEGER');
       if (!columns.some((column) => column.name === 'ambiguous'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN ambiguous INTEGER');
+      if (!columns.some((column) => column.name === 'original_input'))
+        this.db.exec('ALTER TABLE codex_commands ADD COLUMN original_input TEXT');
       if (!columns.some((column) => column.name === 'attempt'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1');
       if (!columns.some((column) => column.name === 'native_turns'))
@@ -2209,7 +2211,9 @@ export class CodexConversationStore {
         throw Error('Message ID is reserved for a correction');
       const json = JSON.stringify(data);
       const old = this.db
-        .prepare('SELECT input FROM codex_commands WHERE conversation_id=? AND id=?')
+        .prepare(
+          'SELECT COALESCE(original_input,input) AS input FROM codex_commands WHERE conversation_id=? AND id=?',
+        )
         .get(id, data.id) as { input: string } | undefined;
       if (old) {
         const stored = JSON.parse(old.input) as Record<string, unknown>;
@@ -4228,6 +4232,20 @@ export class CodexConversationStore {
       hasMore: queued.length > limit,
     };
   }
+  /** Queued commands no start has ever claimed. A row that a failed start or a
+   * retry put back in line is excluded: it may already have run, or be recorded,
+   * in the wording it was claimed with. */
+  unstartedCommandIds(id: string, b: AccountBinding): Set<string> {
+    this.read(id, b);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM codex_commands WHERE conversation_id=? AND status='queued'
+          AND attempt=1 AND pre_dispatch_failure=0 AND original_input IS NULL
+          AND native_turns IS NULL AND native_execution_history IS NULL`,
+      )
+      .all(id) as Array<{ id: string }>;
+    return new Set(rows.map((row) => row.id));
+  }
   /** Lightweight status for the frequent session metadata poll. It deliberately
    * leaves command JSON in SQLite: full command deserialization can include
    * historical prompts and image payloads. */
@@ -5486,6 +5504,9 @@ export class CodexConversationStore {
     id: string,
     b: AccountBinding,
     canClaim?: (commandId: string) => boolean,
+    /** The operator's latest wording. It becomes the stored input as the command
+     * starts, so every later reader sees what ran. */
+    edited?: (command: CodexCommandInput) => CodexCommandInput | undefined,
   ): CodexCommand | undefined {
     return this.db.transaction(() => {
       const state = this.read(id, b);
@@ -5544,6 +5565,18 @@ export class CodexConversationStore {
         )
         .run(id, next.id).changes;
       if (changed !== 1) throw Error('Native command changed before claim');
+      const input = CommandInput.strip().parse(next);
+      const reworded = edited?.(input);
+      if (reworded) {
+        const { prompt, intent } = CommandInput.parse(reworded);
+        Object.assign(next, { prompt, ...(next.intent === undefined ? {} : { intent }) });
+        // The original stays beside it: a late retry of the send must still match.
+        this.db
+          .prepare(
+            'UPDATE codex_commands SET original_input=COALESCE(original_input,input),input=? WHERE conversation_id=? AND id=?',
+          )
+          .run(JSON.stringify(CommandInput.strip().parse(next)), id, next.id);
+      }
       if (recovery?.status === 'queued') {
         recovery.status = 'running';
         this.writeCapacityRecovery(id, recovery);

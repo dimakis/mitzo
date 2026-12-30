@@ -139,6 +139,9 @@ describe('client diagnostics', () => {
     };
     for (let i = 0; i < 30; i += 1) reportReadFailure(failure);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // A different code is a different failure, even at the same stage.
+    reportReadFailure({ ...failure, code: 'session_metadata_other' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     for (let i = 0; i < 30; i += 1) reportReadFailure({ ...failure, httpStatus: 500 + i });
     expect(sent().filter((event) => event.kind === 'read_failed')).toHaveLength(10);
     reportClientError('window_error', new Error('still reported'));

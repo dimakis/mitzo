@@ -24,10 +24,13 @@ export function hostCodexContinuityTargetRevision(targetId: string, hostId: stri
  * contract. Account, host, executable custody, workspace, command receipts and
  * thread are still verified independently; unlisted versions stay blocked.
  * Decision: Dimitri, 2026-11-26 (PR #1420), to keep 0.160.0 conversations
- * continuable across the 0.171.0 upgrade. Add an entry only with a new review.
+ * continuable across the 0.171.0 upgrade. The 0.178.0 upgrade (GPT-6.3 Astra,
+ * docs/features/codex-runtime-0.178.0.md) carries both earlier identities
+ * forward under the same rule; it is reviewed in that upgrade's pull request.
+ * Add an entry only with a new review.
  */
 const REVIEWED_V2_CLI_UPGRADES: Readonly<Record<string, readonly string[]>> = {
-  '0.171.0': ['0.160.0'],
+  '0.178.0': ['0.171.0', '0.160.0'],
 };
 
 export function reviewedUpgradedHostTargetRevisions(targetId: string, hostId: string): string[] {

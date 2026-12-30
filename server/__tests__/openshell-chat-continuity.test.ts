@@ -111,42 +111,45 @@ describe('OpenShell chat continuity across upgrades (offline)', () => {
     });
     expect(f).toEqual(before);
   });
-  it('continues a chat bound under the reviewed 0.160.0 Codex pin on 0.171.0 without rewriting it', () => {
-    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
-    // Mirrors ordinaryOpenShellCodexTarget's identity tuple; the first assertion
-    // proves the mirror before deriving the 0.160.0 identity from it.
-    const identity = (version: string) =>
-      createHash('sha256')
-        .update(
-          JSON.stringify([
-            'ordinary-openshell-codex-target-v2',
-            'sandbox',
-            version,
-            'enabled',
-            config.cli,
-            config.workspace,
-            config.gateway,
-            config.gatewayEndpoint,
-            config.gatewayInsecure,
-            [],
-            config.workdir,
-            config.cliContract,
-          ]),
-        )
-        .digest('hex');
-    expect(identity(SUPPORTED_CODEX_CLI_VERSION)).toBe(target().targetRevision);
-    const original = identity('0.160.0');
-    expect(original).not.toBe(target().targetRevision);
-    const f = fixture();
-    f.binding.execution.targetRevision = original;
-    f.custody.binding = f.binding;
-    const before = structuredClone(f);
-    expect(ordinaryOpenShellCodexContinuationTarget(f)).toEqual({
-      ...f.target,
-      targetRevision: original,
-    });
-    expect(f).toEqual(before);
-  });
+  it.each(['0.171.0', '0.160.0'])(
+    'continues a chat bound under the reviewed %s Codex pin on 0.178.0 without rewriting it',
+    (prior) => {
+      expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.178.0');
+      // Mirrors ordinaryOpenShellCodexTarget's identity tuple; the first assertion
+      // proves the mirror before deriving the prior identity from it.
+      const identity = (version: string) =>
+        createHash('sha256')
+          .update(
+            JSON.stringify([
+              'ordinary-openshell-codex-target-v2',
+              'sandbox',
+              version,
+              'enabled',
+              config.cli,
+              config.workspace,
+              config.gateway,
+              config.gatewayEndpoint,
+              config.gatewayInsecure,
+              [],
+              config.workdir,
+              config.cliContract,
+            ]),
+          )
+          .digest('hex');
+      expect(identity(SUPPORTED_CODEX_CLI_VERSION)).toBe(target().targetRevision);
+      const original = identity(prior);
+      expect(original).not.toBe(target().targetRevision);
+      const f = fixture();
+      f.binding.execution.targetRevision = original;
+      f.custody.binding = f.binding;
+      const before = structuredClone(f);
+      expect(ordinaryOpenShellCodexContinuationTarget(f)).toEqual({
+        ...f.target,
+        targetRevision: original,
+      });
+      expect(f).toEqual(before);
+    },
+  );
   it.each([
     'login',
     'account',

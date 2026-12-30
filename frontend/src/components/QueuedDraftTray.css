@@ -236,3 +236,12 @@
 .chat-input--expanded .queued-draft-list {
   max-height: 12dvh;
 }
+.queued-draft-full {
+  grid-column: 2 / -1;
+  margin: 0;
+  padding: 0 var(--space-1) var(--space-2);
+  color: var(--color-text);
+  font: var(--text-sm) var(--font-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
