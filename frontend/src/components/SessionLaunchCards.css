@@ -136,6 +136,11 @@
 .session-launch-settings > summary > span {
   display: block;
 }
+/* Names what opening the section does, so the editor is found on a phone. */
+.session-launch-settings > summary > .session-launch-settings-action {
+  color: var(--color-accent);
+  font-size: var(--text-sm);
+}
 .session-launch-settings[open] .session-launch-configuration {
   margin-top: var(--space-3);
 }

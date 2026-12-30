@@ -14,6 +14,14 @@ correlation. Inventory exposes unsupported capabilities rather than silently
 omitting an owned runtime. Other runtime and Symposium control paths require
 their actual owners; an agent/chat label does not establish adapter support.
 
+Each inventory entry also carries `context: {percent, compactions}`: the chat's
+context use as the meters show it and its completed compactions, from the
+shared `readChatContext` metadata reading (never the transcript), only for the
+returned page. `compactions` is null where the runtime does not report them
+(Codex); a failed reading is logged (`chat_context_unavailable`) and leaves
+`context` null without hiding the chat. The seat Workers ledger shows the same
+reading (see [Permanent seats](cos-seat.md#workers-from-reports-and-the-runtime)).
+
 Each send appears in both chat transcripts immediately after authorization,
 including sends that subsequently fail. The complete text, sender and recipient
 conversation links, time, copy action, message/reply IDs and current delivery

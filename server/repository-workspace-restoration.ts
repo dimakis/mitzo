@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { RepositoryTaskCheckout } from './repository-task-checkout.js';
 import {
+  isSameRootAcrossRestart,
   WorkspaceRetirementReceiptSchema,
   type WorkspaceRetirementReceipt,
 } from './workspace-preservation.js';
@@ -43,7 +44,7 @@ export function restoredRepositoryTaskIdentity(
       item.revision !== index + 1 ||
       retirement.state !== 'retired' ||
       retirement.directory !== previous.directory ||
-      !isDeepStrictEqual(retirement.rootIdentity, previous.root) ||
+      !isSameRootAcrossRestart(retirement.rootIdentity, previous.root) ||
       !isDeepStrictEqual(item.previousTaskIdentity, previous) ||
       !task ||
       task.linkedGit ||

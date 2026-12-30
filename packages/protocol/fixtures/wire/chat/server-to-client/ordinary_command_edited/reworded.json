@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "ordinary_command_edited",
+  "source": "synthetic",
+  "description": "The operator reworded a command that still waited behind a turn.",
+  "message": {
+    "type": "ordinary_command_edited",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 23,
+    "messageId": "user-msg-fixture-1",
+    "text": "Then run the tests and the linter"
+  }
+}

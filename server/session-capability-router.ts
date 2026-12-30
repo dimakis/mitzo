@@ -12,6 +12,19 @@ const watchChange = z.strictObject({
   expectedAuthorityRevision: z.number().int().nonnegative(),
 });
 const watchRevoke = watchChange;
+/** Why a Watch start or Renew was refused, by stable cause, for the operator. */
+const WATCH_START_REFUSALS: Record<string, string> = {
+  revision_conflict: 'This PR changed since the page loaded. Refresh it and try again.',
+  revocation_pending: 'A Stop for this Watch is still finishing. Try again once it completes.',
+  scope_changed:
+    'The GitHub connection changed since this Watch started. Review it in Connections.',
+  connection_unavailable:
+    'The GitHub connection is unavailable or no longer covers this repository. Check Connections.',
+  connection_busy: 'The GitHub connection is changing. Try again in a minute.',
+  conversation_unavailable: 'This chat’s account or runtime changed. Refresh the chat.',
+  subscription_unavailable: 'This PR is merged or its Watch was removed, so it cannot be watched.',
+  authority_unavailable: 'Watch is unavailable on this server right now.',
+};
 const log = createLogger('session-capability-router');
 import {
   CreateSessionCapabilityGrant,
@@ -56,8 +69,17 @@ export function createSessionCapabilityRouter(options: {
     }
     try {
       options.grants.list(auth.id, id);
-    } catch {
+    } catch (error) {
+      log.warn('Access change refused: live access for this login is unavailable', {
+        stage: 'access',
+        code: 'live_access_unavailable',
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        method: req.method,
+        path: req.path,
+        conversationId: id,
+      });
       return res.status(409).json({
+        code: 'live_access_unavailable',
         error:
           'Live access for this login is unavailable. Reconnect the conversation and refresh Access.',
       });
@@ -149,29 +171,49 @@ export function createSessionCapabilityRouter(options: {
         const parsed = watchChange.safeParse(req.body);
         if (!parsed.success || !z.uuid().safeParse(req.params.subscriptionId).success)
           return res.status(400).json({ code: 'invalid_watch_request' });
+        // Start and Renew change the subscription only: no GitHub read happens
+        // here, so the reply is prompt; the observation refreshes on its own
+        // shared schedule (and waits out a quota or rate-limit backoff).
         try {
-          return res.status(201).json(
-            options.grants.startPrWatch(auth, {
-              ...parsed.data,
-              conversationId: req.params.id as string,
-              subscriptionId: req.params.subscriptionId as string,
-              grantedBy: 'operator',
-            }),
-          );
+          const authority = options.grants.startPrWatch(auth, {
+            ...parsed.data,
+            conversationId: req.params.id as string,
+            subscriptionId: req.params.subscriptionId as string,
+            grantedBy: 'operator',
+          });
+          log.info('Standing Watch start confirmed', {
+            stage: 'start',
+            code: 'watch_start_confirmed',
+            conversationId: req.params.id,
+            subscriptionId: req.params.subscriptionId,
+            authorityRevision: authority.revision,
+          });
+          return res.status(201).json(authority);
         } catch (error) {
           if (error instanceof Error && error.message === 'owner_login_unavailable')
             return res.status(403).json({
               code: 'watch_login_unavailable',
               error: 'Sign in again to start Watch.',
             });
+          // Name the actual refusal (scope_changed, revocation_pending,
+          // revision_conflict, ...) instead of reporting every failure as a
+          // scope change; only a stable code-shaped message is logged.
+          const cause =
+            error instanceof Error && /^[a-z_]{1,64}$/.test(error.message)
+              ? error.message
+              : 'unclassified';
           log.warn('Standing Watch start was not confirmed', {
             stage: 'start',
             code: 'watch_scope_changed',
+            cause,
+            errorName: error instanceof Error ? error.constructor.name : typeof error,
             conversationId: req.params.id,
+            subscriptionId: req.params.subscriptionId,
           });
           return res.status(409).json({
             code: 'watch_scope_changed',
-            error: 'Refresh the selected PR and try Watch again.',
+            cause,
+            error: WATCH_START_REFUSALS[cause] ?? 'Refresh the selected PR and try Watch again.',
           });
         }
       });

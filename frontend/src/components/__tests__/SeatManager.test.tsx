@@ -9,6 +9,7 @@ import {
   seatSummaryFixture,
   workSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
+import { localInventoryFixture } from '../../test-utils/local-inventory-fixture';
 
 const api = vi.hoisted(() => ({
   routes: {} as Record<string, { status: number; body: unknown }>,
@@ -66,6 +67,8 @@ beforeEach(() => {
     { profileId: 'coach', revision: 1, definition: { name: 'Old coach' } },
     { profileId: 'coach', revision: 2, definition: { name: 'Health coach' } },
   ]);
+  // The Local Mac Codex inventory the reviewer account picker reads.
+  route('GET', '/api/chat/runtime/capabilities?workspaceDefaults=1', localInventoryFixture());
   for (const fn of Object.values(dialogs)) fn.mockReset();
 });
 afterEach(cleanup);
@@ -174,7 +177,7 @@ describe('Seat editor', () => {
     });
     fireEvent.click(screen.getByRole('radio', { name: /Personal/ }));
     expect(screen.getByText('Personal only. A personal seat can’t read work data.')).toBeTruthy();
-    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: /Also read personal data/ })).toBeNull();
     fireEvent.change(screen.getByLabelText('New term'), { target: { value: 'manual' } });
     fireEvent.change(screen.getByLabelText('At context use'), { target: { value: '60' } });
     // Latest revision of each saved profile, by name.
@@ -194,6 +197,7 @@ describe('Seat editor', () => {
         seatClass: 'personal',
         readableLabels: ['personal'],
         rotation: { mode: 'manual', contextPercent: 60 },
+        reviewerAutoStart: null,
         symposiumProfileId: 'coach',
       },
     ]);
@@ -228,6 +232,7 @@ describe('Seat editor', () => {
         scope: seatSummaryFixture.seat.scope,
         readableLabels: ['work'],
         rotation: { mode: 'auto', contextPercent: 75 },
+        reviewerAutoStart: null,
         symposiumProfileId: null,
         expectedRevision: 4,
       },
@@ -342,6 +347,248 @@ describe('Seat editor', () => {
     await settle();
     expect(posted('PATCH', '/api/seats/mitzo')[0]).not.toHaveProperty('telosItemId');
     expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
+  });
+
+  it('sends reviewerAutoStart null when the toggle is off', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    // Off by default, and the fields stay hidden.
+    expect(
+      (
+        screen.getByRole('checkbox', {
+          name: /Start reviewers without a card/,
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(false);
+    expect(screen.queryByLabelText('Reviewer account')).toBeNull();
+    expect(
+      screen.getByText(/Off is the default: every reviewer proposal is an approval card/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ reviewerAutoStart: null });
+  });
+
+  it('round-trips a stored policy verbatim, including its routing revision and reasoning effort', async () => {
+    // The account reference matches the inventory fixture; the routing revision
+    // is a realistic account-catalog revision, not the agent profile revision.
+    const policy = {
+      account: {
+        accountId: 'personal',
+        provider: 'openai-codex',
+        profileRevision: 'routing-r1',
+        model: 'luna-fixture',
+        reasoningEffort: 'high',
+      },
+      maxConcurrent: 2,
+      idleMinutes: 20,
+      cardLapseMinutes: 45,
+    };
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, reviewerAutoStart: policy },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    // An existing policy opens enabled with its values.
+    expect(
+      (
+        screen.getByRole('checkbox', {
+          name: /Start reviewers without a card/,
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    expect((screen.getByLabelText('Reviewer account') as HTMLSelectElement).value).toBe(
+      'personal::routing-r1',
+    );
+    expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('luna-fixture');
+    expect((screen.getByLabelText('At most') as HTMLSelectElement).value).toBe('2');
+    expect((screen.getByLabelText('Idle stop (minutes)') as HTMLInputElement).value).toBe('20');
+    expect((screen.getByLabelText('Card lapse (minutes)') as HTMLInputElement).value).toBe('45');
+    // A save that only edits another section leaves the policy untouched:
+    // routing revision and reasoning effort survive, and no field is rewritten.
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Mitzo PO' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      title: 'Mitzo PO',
+      reviewerAutoStart: policy,
+    });
+    // Editing a bound leaves the account reference alone too.
+    fireEvent.change(screen.getByLabelText('Idle stop (minutes)'), { target: { value: '30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[1]).toMatchObject({
+      reviewerAutoStart: { ...policy, idleMinutes: 30 },
+    });
+    // Turning it off sends null.
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[2]).toMatchObject({ reviewerAutoStart: null });
+  });
+
+  it('repicks the account from the inventory, and refuses an enabled policy with no account', async () => {
+    // A stale reference the inventory no longer lists stays visible, then a
+    // fresh pick sends the inventory account reference, like New chat.
+    const stale = {
+      account: {
+        accountId: 'old-codex',
+        provider: 'openai-codex',
+        profileRevision: 'routing-r0',
+        model: 'old-model',
+        reasoningEffort: 'high',
+      },
+      maxConcurrent: 3,
+      idleMinutes: 30,
+      cardLapseMinutes: 30,
+    };
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, reviewerAutoStart: stale },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    const account = screen.getByLabelText('Reviewer account') as HTMLSelectElement;
+    const model = screen.getByLabelText('Model') as HTMLSelectElement;
+    expect(account.value).toBe('__kept__');
+    expect([...account.options].map((option) => option.text)).toContain(
+      'old-codex (not in the current inventory)',
+    );
+    expect(model.value).toBe('__kept__');
+    // Picking the inventory account sends its routing revision and a model
+    // from its list; the stale reasoning effort does not carry over.
+    fireEvent.change(account, { target: { value: 'personal::routing-r1' } });
+    expect(model.value).toBe('luna-fixture');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      reviewerAutoStart: {
+        account: {
+          accountId: 'personal',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r1',
+          model: 'luna-fixture',
+        },
+        maxConcurrent: 3,
+        idleMinutes: 30,
+        cardLapseMinutes: 30,
+      },
+    });
+  });
+
+  it('offers only Codex accounts that have a local route', async () => {
+    // The reviewer always launches on this Mac (server/reviewer-auto-start.ts),
+    // so neither an OpenShell-only account nor a route that pins itself to
+    // OpenShell is offered, whatever its target.
+    const inventory = localInventoryFixture();
+    inventory.accounts.push(
+      {
+        account: {
+          accountId: 'cloud-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r2',
+        },
+        label: 'Cloud ChatGPT',
+        models: [{ id: 'cloud-model', label: 'Cloud model' }],
+        modelDiscovery: { source: 'configured', stale: false },
+      },
+      {
+        account: {
+          accountId: 'pinned-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r3',
+        },
+        label: 'Pinned ChatGPT',
+        models: [{ id: 'pinned-model', label: 'Pinned model' }],
+        modelDiscovery: { source: 'configured', stale: false },
+      },
+    );
+    inventory.targets.push({
+      targetId: 'shell',
+      targetRevision: 'target-r2',
+      label: 'OpenShell',
+      location: 'openshell',
+      harness: 'codex',
+    });
+    inventory.routes.push(
+      {
+        account: {
+          accountId: 'cloud-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r2',
+        },
+        targetId: 'shell',
+        harness: 'codex',
+        modes: ['ask', 'agent', 'auto'],
+      },
+      {
+        // The target is the local Mac, but the route itself pins OpenShell.
+        account: {
+          accountId: 'pinned-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r3',
+        },
+        targetId: 'mac',
+        location: 'openshell',
+        harness: 'codex',
+        modes: ['ask', 'agent', 'auto'],
+      },
+    );
+    route('GET', '/api/chat/runtime/capabilities?workspaceDefaults=1', inventory);
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    await settle();
+    const account = screen.getByLabelText('Reviewer account') as HTMLSelectElement;
+    expect([...account.options].map((option) => option.text)).toEqual([
+      'Choose an account',
+      'Personal ChatGPT',
+    ]);
+  });
+
+  it('refuses to enable the policy without a picked account or model', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toMatch(/Choose a reviewer account and model/);
+    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([]);
+  });
+
+  it('labels the Symposium profile field as stored but unused', async () => {
+    render(<SeatEditorDialog seatId={null} back="manage" onClose={() => {}} />);
+    await settle();
+    expect(screen.getByText('Stored only; not used yet.')).toBeTruthy();
   });
 });
 

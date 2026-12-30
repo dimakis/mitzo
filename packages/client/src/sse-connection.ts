@@ -49,7 +49,8 @@ const MAX_PENDING_SENDS = 100;
 const MAX_RETIRED_SESSION_MARKERS = 256;
 const CONNECTION_POST_TIMEOUT_MS = 10_000;
 const LIVENESS_PROBE_INTERVAL_MS = 10_000;
-/** Echo deadline for foreground probes, and for any probe whose POST is unsettled. */
+/** Deadline for a foreground probe's POST and echo. An idle probe instead gets
+ * one liveness interval for its POST, then one more for its echo. */
 const FAST_PROBE_DEADLINE_MS = 1000;
 
 export class SseConnection implements ChatConnection {
@@ -1275,10 +1276,19 @@ export class SseConnection implements ChatConnection {
       if (this.es === es && this._connectionId === connectionId)
         this.checkAndReconnect(true, 'liveness_probe_timeout');
     };
-    let timer = setTimeout(fail, FAST_PROBE_DEADLINE_MS);
-    let accepted = false;
+    // Idle liveness only: nobody is waiting on this probe, and a busy host can
+    // take longer than one second just to answer the POST while the stream is
+    // healthy. Replacing then detaches every watched session, and only the
+    // viewed chat reattaches. Give the unsettled idle POST one liveness
+    // interval; a refused or failed POST still replaces immediately.
+    // Foreground probes keep the fast deadline.
+    let timer = setTimeout(
+      fail,
+      resumeSessions ? FAST_PROBE_DEADLINE_MS : LIVENESS_PROBE_INTERVAL_MS,
+    );
     const expedite = () => {
-      if (!accepted) return; // The original fast deadline is still armed.
+      // A foreground transition joined this idle probe: the user is waiting,
+      // so restore the fast deadline whether or not its POST has settled.
       clearTimeout(timer);
       timer = setTimeout(fail, FAST_PROBE_DEADLINE_MS);
     };
@@ -1300,7 +1310,6 @@ export class SseConnection implements ChatConnection {
         // the stream is healthy, and replacing it detaches every watched
         // session. Allow one liveness interval for the echo. A failed or
         // refused POST still replaces fast; foreground probes keep 1 s.
-        accepted = true;
         clearTimeout(timer);
         timer = setTimeout(fail, LIVENESS_PROBE_INTERVAL_MS);
       }, fail);

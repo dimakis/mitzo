@@ -585,9 +585,16 @@ export class SessionMetadataStore {
           ).seq,
         page: (after, through) =>
           this.db!.prepare(
+            // An edit rewrites its message in place, so it names the row to reindex.
             `SELECT seq,session_id,type,
-          CASE WHEN type IN ('user_message','block_delta') THEN payload ELSE '{}' END AS payload,created_at
-        FROM events WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128`,
+          CASE WHEN type IN ('user_message','block_delta') THEN payload
+            WHEN type='ordinary_command_edited' THEN coalesce((
+              SELECT json_object('text',json_extract(m.payload,'$.text'),'seq',m.seq) FROM events m
+              WHERE m.session_id=e.session_id AND m.type='user_message' AND m.seat_id IS NULL
+                AND json_extract(m.payload,'$.messageId')=json_extract(e.payload,'$.messageId')
+              ORDER BY m.seq LIMIT 1),'{}')
+            ELSE '{}' END AS payload,created_at
+        FROM events e WHERE seq>? AND seq<=? ORDER BY seq LIMIT 128`,
           ).all(after, through) as SearchEvent[],
         sessions,
       },

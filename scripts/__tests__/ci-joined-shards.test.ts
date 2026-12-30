@@ -88,7 +88,7 @@ function fixture() {
       env: {
         ...process.env,
         CI_JOINED_NEEDS: JSON.stringify({
-          changes: { result: 'success', outputs: { ordinary: 'true' } },
+          changes: { result: 'success', outputs: { ordinary_macos: 'true' } },
           'ordinary-joined': { result },
         }),
       },
@@ -199,22 +199,30 @@ function selectionGate(changes: unknown, result = 'skipped') {
   });
 }
 it('allows no joined artifacts only when the full-PR selector explicitly unselects the skipped matrix', () => {
-  expect(selectionGate({ result: 'success', outputs: { ordinary: 'false' } }).status).toBe(0);
+  expect(selectionGate({ result: 'success', outputs: { ordinary_macos: 'false' } }).status).toBe(0);
   for (const result of ['success', 'failure', 'cancelled', ''])
     expect(
-      selectionGate({ result: 'success', outputs: { ordinary: 'false' } }, result).status,
+      selectionGate({ result: 'success', outputs: { ordinary_macos: 'false' } }, result).status,
     ).toBe(1);
+});
+it('allows the skipped matrix before landing even though Linux ordinary owners are selected', () => {
+  expect(
+    selectionGate({ result: 'success', outputs: { ordinary: 'true', ordinary_macos: 'false' } })
+      .status,
+  ).toBe(0);
+  // The Linux selection alone never admits a skip.
+  expect(selectionGate({ result: 'success', outputs: { ordinary: 'false' } }).status).toBe(1);
 });
 it('rejects an absent, failed or malformed selector before considering skipped joined work', () => {
   for (const changes of [
     undefined,
     {},
-    { result: 'failure', outputs: { ordinary: 'false' } },
-    { result: 'cancelled', outputs: { ordinary: 'false' } },
+    { result: 'failure', outputs: { ordinary_macos: 'false' } },
+    { result: 'cancelled', outputs: { ordinary_macos: 'false' } },
     { result: 'success', outputs: {} },
-    { result: 'success', outputs: { ordinary: 'unknown' } },
-    { result: 'success', outputs: { ordinary: false } },
-    { result: 'success', outputs: { ordinary: 'true' } },
+    { result: 'success', outputs: { ordinary_macos: 'unknown' } },
+    { result: 'success', outputs: { ordinary_macos: false } },
+    { result: 'success', outputs: { ordinary_macos: 'true' } },
   ])
     expect(selectionGate(changes).status).toBe(1);
 });

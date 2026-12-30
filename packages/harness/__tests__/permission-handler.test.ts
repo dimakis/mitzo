@@ -16,7 +16,6 @@ import { applyTierOverrides } from '../src/tool-tiers.js';
 import type { SessionTransport } from '../src/session-transport.js';
 import type { TelosOutcomeProposal } from '@mitzo/protocol';
 import { PERMISSION_EXPIRED_MESSAGE } from '../src/approval-outcome.js';
-
 function fakeTransport(): SessionTransport & { sent: Record<string, unknown>[] } {
   const sent: Record<string, unknown>[] = [];
   return {
@@ -1197,10 +1196,13 @@ describe('buildPermissionHandler', () => {
             ? 'Tool approval cancelled because the operation was aborted'
             : PERMISSION_EXPIRED_MESSAGE,
       });
+      // Both report 'expired'; only an abort is flagged as cancelled, so a
+      // stopped turn leaves no unanswered Needs you item behind.
       expect(lifecycle).toHaveBeenLastCalledWith({
         type: 'resolved',
         permId,
         resolution: 'expired',
+        ...(cause === 'abort' ? { cancelled: true } : {}),
       });
       expect(resolvePending(permId, 'once')).toBe(false);
     } finally {

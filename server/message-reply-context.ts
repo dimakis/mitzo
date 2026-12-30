@@ -82,3 +82,15 @@ export function assembleCommandPrompt(
     : undefined;
   return assembleSourceSnapshots(assembleReplyText(text, reply), payload.sourceSnapshots);
 }
+
+/** The admitted payload in each wording its queued command may hold: the
+ * original until the command starts, then the operator's edit. A start that
+ * failed before the provider was reached waits again with the edited wording. */
+export function admittedCommandWordings<T extends { text: string }>(
+  store: EventStore,
+  commandId: string,
+  payload: T,
+): T[] {
+  const text = store.getSendCommand(commandId)?.editedText;
+  return text === undefined ? [payload] : [payload, { ...payload, text }];
+}

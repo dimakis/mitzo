@@ -3,10 +3,20 @@ import type { QueuedMessage } from '../hooks/useQueuedMessages';
 import { chatStorage } from '../lib/large-chat-storage';
 import { MotionPresence } from './MotionPresence';
 import { UiIcon } from './UiIcon';
+import { WaitingPromptRows, type WaitingEdit } from './WaitingPromptRows';
+import type { WaitingPrompt, WaitingPrompts } from '../hooks/useWaitingPrompts';
 import './QueuedDraftTray.css';
 
 type Props = {
   queue: QueuedMessage[];
+  /** Prompts the server already holds; they run before this device's queue. */
+  waiting?: WaitingPrompt[];
+  cancellingWaiting?: string | null;
+  onCancelWaiting?(id: string): void;
+  onEditWaiting?: WaitingPrompts['edit'];
+  /** Keeps the tray mounted while a waiting prompt is edited. Unlike
+   * `onEditingChange` it does not hold this device's queue. */
+  onWaitingEditorChange?(open: boolean): void;
   paused: boolean;
   busy: boolean;
   running: boolean;
@@ -29,8 +39,15 @@ type Editor = {
   position: number;
 };
 
+const NO_WAITING: WaitingPrompt[] = [];
+
 export function QueuedDraftTray({
   queue,
+  waiting = NO_WAITING,
+  cancellingWaiting,
+  onCancelWaiting,
+  onEditWaiting,
+  onWaitingEditorChange,
   paused,
   busy,
   running,
@@ -48,6 +65,7 @@ export function QueuedDraftTray({
   const [expanded, setExpanded] = useState(true);
   const [reordering, setReordering] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [waitingEdit, setWaitingEdit] = useState<WaitingEdit | null>(null);
   const [error, setError] = useState('');
   const [moving, setMoving] = useState(false);
   const [orderError, setOrderError] = useState(false);
@@ -70,6 +88,11 @@ export function QueuedDraftTray({
     onEditingChange(editing);
     return () => onEditingChange(false);
   }, [editing, onEditingChange]);
+  const editingWaiting = !!waitingEdit;
+  useEffect(() => {
+    onWaitingEditorChange?.(editingWaiting);
+    return () => onWaitingEditorChange?.(false);
+  }, [editingWaiting, onWaitingEditorChange]);
   const editIndex = editor
     ? queue.findIndex((item, index) =>
         editor.id ? item.queueEntryId === editor.id : index === editor.index,
@@ -202,7 +225,8 @@ export function QueuedDraftTray({
         setError('Could not save this queued prompt. Your edits are kept.');
     }
   };
-  if (!queue.length && !editor && !orderError) return null;
+  if (!queue.length && !waiting.length && !editor && !waitingEdit && !orderError) return null;
+  const ahead = waiting.length;
   return (
     <section role="region" className="queued-draft-tray" aria-label="Up next">
       <header className="queued-draft-header">
@@ -216,46 +240,62 @@ export function QueuedDraftTray({
         >
           <UiIcon name="queue" size={16} />
           <span>Up next</span>
-          <span className="queued-draft-count">{queue.length}</span>
+          <span className="queued-draft-count">{ahead + queue.length}</span>
           {!expanded && (
             <span className="queued-draft-summary">
-              {paused ? 'Paused · ' : 'Next · '}
-              {queue[0]?.text}
+              {paused && !ahead ? 'Paused · ' : 'Next · '}
+              {(waiting[0] ?? queue[0])?.text}
             </span>
           )}
           <UiIcon name={expanded ? 'up' : 'down'} size={16} />
         </button>
-        <button
-          type="button"
-          className="queued-draft-reorder"
-          aria-label={reordering ? 'Done reordering' : 'Reorder dispatch order'}
-          aria-pressed={reordering}
-          disabled={disabled || !!editor || queue.length < 2}
-          onClick={() => {
-            setExpanded(true);
-            setReordering(!reordering);
-          }}
-        >
-          {reordering ? 'Done' : 'Reorder'}
-        </button>
-        <button
-          className="queued-draft-icon"
-          type="button"
-          aria-label={paused ? 'Resume queue' : 'Pause queue'}
-          title={paused ? 'Resume queue' : 'Pause queue'}
-          disabled={busy}
-          onClick={onPause}
-        >
-          <UiIcon name={paused ? 'play' : 'pause'} size={16} />
-        </button>
+        {/* These act on drafts held on this device, never on the server's prompts. */}
+        {(queue.length > 0 || paused || orderError) && (
+          <>
+            <button
+              type="button"
+              className="queued-draft-reorder"
+              aria-label={reordering ? 'Done reordering' : 'Reorder dispatch order'}
+              aria-pressed={reordering}
+              disabled={disabled || !!editor || queue.length < 2}
+              onClick={() => {
+                setExpanded(true);
+                setReordering(!reordering);
+              }}
+            >
+              {reordering ? 'Done' : 'Reorder'}
+            </button>
+            <button
+              className="queued-draft-icon"
+              type="button"
+              aria-label={paused ? 'Resume queue' : 'Pause queue'}
+              title={paused ? 'Resume queue' : 'Pause queue'}
+              disabled={busy}
+              onClick={onPause}
+            >
+              <UiIcon name={paused ? 'play' : 'pause'} size={16} />
+            </button>
+          </>
+        )}
       </header>
       <MotionPresence open={expanded} kind="disclosure" appear={false}>
         <div id={id}>
           <ol
-            className={'queued-draft-list' + (editor ? ' queued-draft-list--editing' : '')}
+            className={
+              'queued-draft-list' + (editor || waitingEdit ? ' queued-draft-list--editing' : '')
+            }
             aria-label="Messages in dispatch order"
           >
+            <WaitingPromptRows
+              prompts={waiting}
+              cancelling={cancellingWaiting}
+              onCancel={onCancelWaiting}
+              onEdit={onEditWaiting}
+              edit={waitingEdit}
+              onEditChange={setWaitingEdit}
+            />
             {queue.map((message, index) => {
+              const number = ahead + index + 1;
               const selected = editor && index === editIndex;
               const contextReason =
                 running && nativeSteer && message.contextBlocks.length
@@ -267,12 +307,12 @@ export function QueuedDraftTray({
                   : 'Review before sending again'
                 : paused
                   ? 'Paused'
-                  : index === 0
+                  : number === 1
                     ? 'Next in line'
-                    : 'After ' + index;
+                    : 'After ' + (number - 1);
               return (
                 <li key={message.queueEntryId ?? index} className="queued-draft-row">
-                  <span className="queued-draft-index">{index + 1}</span>
+                  <span className="queued-draft-index">{number}</span>
                   <button
                     type="button"
                     className="queued-draft-copy"
@@ -281,7 +321,7 @@ export function QueuedDraftTray({
                       if (button) buttons.current.set(key, button);
                       else buttons.current.delete(key);
                     }}
-                    aria-label={'Edit, reorder or remove queued prompt ' + (index + 1)}
+                    aria-label={'Edit, reorder or remove queued prompt ' + number}
                     aria-expanded={!!selected}
                     title={message.text}
                     aria-describedby={id + '-preview-' + index}
@@ -321,9 +361,7 @@ export function QueuedDraftTray({
                           className="queued-draft-icon"
                           type="button"
                           aria-label={
-                            'Move queued prompt ' +
-                            (index + 1) +
-                            (delta < 0 ? ' earlier' : ' later')
+                            'Move queued prompt ' + number + (delta < 0 ? ' earlier' : ' later')
                           }
                           disabled={!canMove(index, index + delta) || !!editor}
                           onClick={() => void move(index, index + delta)}
@@ -337,8 +375,8 @@ export function QueuedDraftTray({
                         type="button"
                         aria-label={
                           message.dispatchPending
-                            ? 'Check delivery of queued prompt ' + (index + 1)
-                            : (running ? 'Steer with' : 'Send') + ' queued prompt ' + (index + 1)
+                            ? 'Check delivery of queued prompt ' + number
+                            : (running ? 'Steer with' : 'Send') + ' queued prompt ' + number
                         }
                         title={
                           message.dispatchPending
@@ -415,9 +453,9 @@ export function QueuedDraftTray({
                       )}
                       {contextReason && <p>{contextReason}</p>}
                       <p>
-                        Position {(selected ? editor.position : index) + 1} of {queue.length} ·{' '}
-                        {state}. Sent one at a time after each response. Your composer draft stays
-                        separate.
+                        Position {ahead + (selected ? editor.position : index) + 1} of{' '}
+                        {ahead + queue.length} · {state}. Sent one at a time after each response.
+                        Your composer draft stays separate.
                       </p>
                       <div className="queued-draft-position">
                         <button

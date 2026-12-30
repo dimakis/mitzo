@@ -1,33 +1,55 @@
 import type { ManagedSession } from '@mitzo/harness';
-import { agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import { agentMessagePrompt, type AgentMessage, type AgentMessageCause } from '@mitzo/protocol';
 import type { AuthSession } from './auth.js';
 import type { CodexConversation } from './codex-conversation.js';
 import type { CodexSteerInput, UserSteerResult } from './codex-steering.js';
 import { ordinaryOperatorsShareIdentity } from './ordinary-operator-identity.js';
 
-/** Only an initially idle owner may use ordinary admission. A captured active
- * turn becoming stale must never turn a correction into a future command. */
+/** `inactive`: idle from the start, use ordinary admission. `fallback`: the
+ * steer missed its turn and the recipient is now idle, so admit it as the next
+ * turn if admission is possible. `{ failed }`: refused before anything reached
+ * the runtime, with its cause. */
+export type NativeSteerOutcome =
+  'accepted' | 'rejected' | 'uncertain' | 'inactive' | 'fallback' | { failed: AgentMessageCause };
+
+/** A busy recipient is steered at its current turn. A peer sender consents to
+ * delivering the message, not to steering a specific turn (incident
+ * 2026-12-17). So a steer whose target was gone before it was submitted
+ * (`stale_target`: nothing reached the runtime) is re-read: a successor turn
+ * is steered once more; an idle recipient gets the message as its next turn;
+ * a stopped or paused one is never queued behind that Stop. A steer the
+ * runtime received, rejected or may have received is never re-queued. */
 export async function steerNativeAgentMessage(
   runtime: CodexConversation | undefined,
   message: AgentMessage,
   assertCurrent: () => void,
-): Promise<'accepted' | 'rejected' | 'uncertain' | 'inactive'> {
+): Promise<NativeSteerOutcome> {
   assertCurrent();
   if (!runtime) return 'rejected';
-  const state = runtime.peerMessageState();
-  if (state === 'idle') return 'inactive';
-  if (state !== 'busy') return 'rejected';
-  const target = runtime.captureInterruptTarget();
-  if (!target) return 'rejected';
-  const result = await runtime.steer(
-    {
-      requestId: message.commandId,
-      targetCommandId: target.commandId,
-      text: agentMessagePrompt(message),
-    },
-    assertCurrent,
-  );
-  return result.status === 'stale_target' ? 'rejected' : result.status;
+  if (runtime.peerMessageState() === 'idle') return 'inactive';
+  const steer = async () => {
+    const state = runtime.peerMessageState();
+    if (state === 'stopped') return { failed: 'recipient_stopped' as const };
+    if (state === 'idle') return 'fallback' as const;
+    const target = state === 'busy' ? runtime.captureInterruptTarget() : undefined;
+    if (!target) return { failed: 'stale_target' as const };
+    const result = await runtime.steer(
+      {
+        requestId: message.commandId,
+        targetCommandId: target.commandId,
+        text: agentMessagePrompt(message),
+      },
+      assertCurrent,
+    );
+    return result.status;
+  };
+  const first = await steer();
+  if (first !== 'stale_target') return first;
+  // Nothing was claimed for a stale target, so the same request may try the
+  // recipient's current state once more: never a third attempt.
+  assertCurrent();
+  const second = await steer();
+  return second === 'stale_target' ? { failed: 'stale_target' } : second;
 }
 
 export type AgentMessageDelivery = 'accepted' | 'queued' | 'rejected' | 'uncertain' | 'inactive';
@@ -43,6 +65,9 @@ export interface AgentMessageRuntime {
     message: AgentMessage,
     assertCurrent: () => void,
     signal: AbortSignal,
+    /** The sending operator's login, for the one guarded next-input fallback
+     * when the targeted turn ends before the steer is submitted. */
+    auth?: AuthSession,
   ): Promise<AgentMessageDelivery>;
   enqueue?(
     message: AgentMessage,
@@ -98,21 +123,29 @@ export function agentMessageRuntime(session: ManagedSession, operator: string) {
 }
 
 export class AgentCommunicationError extends Error {
+  /** Stable sub-cause of `code` (for example why an approval was refused). */
+  readonly reason?: string;
   constructor(
     readonly code: string,
     readonly stage: string,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { reason?: string },
   ) {
     super(message, options);
     this.name = 'AgentCommunicationError';
+    if (options?.reason) this.reason = options.reason;
   }
 }
 
 /** Public diagnostic fields are bounded constants; private provider errors stay internal. */
 export function agentCommunicationDiagnostic(error: unknown) {
   return error instanceof AgentCommunicationError
-    ? { code: error.code, stage: error.stage, message: error.message }
+    ? {
+        code: error.code,
+        stage: error.stage,
+        ...(error.reason ? { reason: error.reason } : {}),
+        message: error.message,
+      }
     : {
         code: 'agent_communication_unavailable',
         stage: 'authorization_or_delivery',

@@ -86,7 +86,7 @@ export async function runSymposiumCustodian(hooks: SymposiumCustodianConstructor
   const engine = await import('./app.js');
   engine.configureCredentialConnectionsRuntime();
   const { bootstrapConfiguredSymposiumHost } = await import('./symposium-owned-config.js');
-  const { revokeAuthSession, registerAuthSession } = await import('./auth.js');
+  const { invalidateRelayedAuthSession, registerAuthSession } = await import('./auth.js');
   const host = await bootstrapConfiguredSymposiumHost(
     filename,
     {
@@ -126,7 +126,9 @@ export async function runSymposiumCustodian(hooks: SymposiumCustodianConstructor
       controllerGeneration++;
     },
     invalidate(id) {
-      revokeAuthSession({ id, expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000 });
+      // Only the ID is relayed: refuse it for a year. The owning process logs
+      // why the login ended and its real expiry.
+      invalidateRelayedAuthSession({ id, expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000 });
     },
     async dispatch(command, assertCurrent, approval, signal) {
       let invalidated = false;

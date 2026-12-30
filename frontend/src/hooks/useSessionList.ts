@@ -8,6 +8,7 @@ import { eventBus } from '../lib/event-bus-singleton';
 import type { SessionActivity } from './useSessionOverview';
 import { isSessionActivityActive } from '../lib/session-attention';
 import { ListCache, SupersededListRequest } from '../lib/list-cache';
+import { markBootMilestone } from '../lib/boot-milestones';
 
 type SessionPage = { sessions: Session[]; hasMore: boolean };
 const sessionCache = new ListCache<SessionPage>();
@@ -109,6 +110,7 @@ export function useSessionList(): UseSessionListReturn {
       setHasMore(more);
       nextOffset.current = page.length;
       hasLoaded.current = true;
+      markBootMilestone('chats');
       setError(null);
     } catch (error) {
       if (!(error instanceof SupersededListRequest))

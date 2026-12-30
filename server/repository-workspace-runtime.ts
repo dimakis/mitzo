@@ -3,6 +3,8 @@ import {
   assertOrdinaryRepositoryPreparation,
   assertOrdinarySilentPreparationAuthority,
 } from './ordinary-repository-preparation-authority.js';
+import { inspectGithubRepositorySource } from './github-repository-source.js';
+import { trustedGitHubReadBroker } from './trusted-native-operation.js';
 import { githubRepositoryConnections } from './github-repository-connections.js';
 import type { Connection } from './connections-store.js';
 import { existsSync } from 'node:fs';
@@ -230,6 +232,17 @@ function workspaceOwner(readOnly = false, ordinary = false, local = false) {
     throw new Error('Repository preparation state is unavailable');
   service ??= new RepositoryWorkspaces(join(codexPrivateDirectory(), 'repository-sources'), {
     localRepositories: configuredLocalRepositories,
+    // Preview REST reads go through the shared mitzo-gh quota owner when the
+    // application installed the broker; each read is metered, delay-aware and
+    // coalesced across chats instead of an unmetered gh call per preview.
+    inspect: (selected: string, signal: AbortSignal) => {
+      const broker = trustedGitHubReadBroker();
+      return broker
+        ? inspectGithubRepositorySource(selected, signal, undefined, (endpoint, options) =>
+            broker.read(endpoint, options),
+          )
+        : inspectGithubRepositorySource(selected, signal);
+    },
     ordinaryPreparation: {
       capture: captureOrdinaryRepositoryPreparation,
       assert: assertOrdinaryRepositoryPreparation,

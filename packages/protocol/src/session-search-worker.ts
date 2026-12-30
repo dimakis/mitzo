@@ -19,6 +19,7 @@ db.exec(`
 const append = db.prepare(
   'INSERT INTO documents(rowid,text,delta,session_id,matched_at,seq) VALUES(?,?,?,?,?,?)',
 );
+const reword = db.prepare('UPDATE documents SET text=? WHERE rowid=?');
 const session = db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)');
 parentPort!.on(
   'message',
@@ -34,8 +35,13 @@ parentPort!.on(
       if (message.type === 'append') {
         db.transaction(() => {
           for (const event of message.events!) {
-            if (!['user_message', 'block_delta'].includes(event.type)) continue;
+            if (!['user_message', 'block_delta', 'ordinary_command_edited'].includes(event.type))
+              continue;
             const payload = JSON.parse(event.payload);
+            if (event.type === 'ordinary_command_edited') {
+              if (typeof payload.text === 'string') reword.run(payload.text, payload.seq);
+              continue;
+            }
             const text = typeof payload.text === 'string' ? payload.text : null;
             const delta = typeof payload.delta === 'string' ? payload.delta : null;
             if (text !== null || delta !== null)

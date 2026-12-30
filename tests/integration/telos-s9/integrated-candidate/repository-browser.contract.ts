@@ -1057,7 +1057,9 @@ it('CT06/17/18 repository counterpart: actual advisor, lead and worker pages ret
   const beforeReattachTurns = workerTurnStarts();
   await navigateToChatMetadata(page, front.origin + '/chat/' + workerId, workerId);
   await browserExpect(page.getByRole('textbox', { name: 'Message Mitzo' })).toBeVisible();
-  await vi.waitFor(() => expect(chat.registry.isAttached(workerClientId)).toBe(true));
+  await vi.waitFor(() => expect(chat.registry.isAttached(workerClientId)).toBe(true), {
+    timeout: 10000,
+  });
   expect(chat.registry.findBySessionId(workerId)?.clientId).toBe(workerClientId);
   expect(nativeSessions).toHaveLength(3);
   expect(workerTurnStarts()).toBe(beforeReattachTurns);

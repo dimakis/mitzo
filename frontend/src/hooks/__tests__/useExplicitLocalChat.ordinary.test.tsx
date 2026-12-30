@@ -88,8 +88,10 @@ it('ignores delayed old-workspace metadata after adoption and switching away and
   expect(view.result.current.repositoryWorkspaceId).toBe('adopted-checkout');
   expect(view.result.current.commandAvailable).toBe(true);
 });
-function fixture() {
+function fixture(provider: 'openai-codex' | 'openai' = 'openai-codex') {
   const inventory = localInventoryFixture();
+  Object.assign(inventory.accounts[0].account, { provider });
+  Object.assign(inventory.routes[0].account, { provider });
   const metadata = {
     runtimeBinding: {
       version: 2,
@@ -223,14 +225,52 @@ it('uses the original ordinary prepared identity for its explicit first command,
       ),
   ).toBe(true);
 });
+// An approved session card starts an OpenAI API account on Local Codex in an
+// ordinary workspace. The chat ran, but the client refused its identity.
+it.each(['prepared-first-command', 'conversation'])(
+  'loads a Local Mac Codex chat on an OpenAI API account with usable settings: %s',
+  async (scope) => {
+    const f = fixture('openai');
+    f.metadata.runtimeCommandScope = scope;
+    const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'api-chat', true));
+    await waitFor(() => expect(result.current.metadataPending).toBe(false));
+    await waitFor(() => expect(result.current.inventory).not.toBeNull());
+    expect(result.current.binding?.account.provider).toBe('openai');
+    expect(result.current.ordinaryWorkspaceId).toBe(workspaceId);
+    expect(result.current.commandAvailable).toBe(true);
+    expect(result.current.reason).toBeUndefined();
+  },
+);
 it.each([
-  { ordinaryWorkspaceId: undefined },
-  { ordinaryWorkspaceId: 'not-an-id' },
-  { repositoryWorkspaceId: workspaceId },
-  { runtimeBinding: null },
-])(
-  'blocks malformed or ambiguous prepared metadata without a legacy fallback: %j',
-  async (delta) => {
+  // The server reports a prepared repository only for ChatGPT accounts.
+  ['a prepared repository on an OpenAI API account', { implementation: 'codex' }, true],
+  ['an ordinary workspace on another harness', { implementation: 'responses' }, false],
+] as const)('refuses %s without suggesting a retry', async (_name, harness, repository) => {
+  const f = fixture('openai');
+  Object.assign(f.metadata.runtimeBinding, { harness });
+  if (repository)
+    Object.assign(f.metadata, {
+      ordinaryWorkspaceId: undefined,
+      repositoryWorkspaceId: workspaceId,
+    });
+  const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'mismatch', true));
+  await waitFor(() => expect(result.current.metadataUnavailable).toBe(true));
+  expect(result.current.commandAvailable).toBe(false);
+  expect(result.current.metadataMismatch).toBe(true);
+  expect(result.current.reason).toContain('start a new chat');
+  expect(result.current.reason).not.toMatch(/retry/i);
+});
+// A readable identity the client refuses is final; an unreadable field may load
+// correctly on the next read, so it keeps Retry.
+it.each([
+  [{ ordinaryWorkspaceId: undefined }, 'final'],
+  [{ ordinaryWorkspaceId: 'not-an-id' }, 'retry'],
+  [{ repositoryWorkspaceId: workspaceId }, 'final'],
+  [{ runtimeBinding: null }, 'final'],
+  [{ runtimeBinding: { version: 'unknown' } }, 'retry'],
+] as const)(
+  'blocks malformed or ambiguous prepared metadata without a legacy fallback: %j (%s)',
+  async (delta, outcome) => {
     const f = fixture();
     Object.assign(f.metadata, delta);
     const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'prepared-chat', true));
@@ -238,7 +278,10 @@ it.each([
     expect(result.current.commandAvailable).toBe(false);
     expect(result.current.preparedFirst).toBe(false);
     expect(result.current.ordinaryWorkspaceId).toBeUndefined();
-    expect(result.current.reason).toContain('settings are unavailable');
+    expect(result.current.metadataMismatch).toBe(outcome === 'final');
+    expect(result.current.reason).toContain(
+      outcome === 'final' ? 'start a new chat' : 'Retry to continue',
+    );
   },
 );
 it('withholds a prior ordinary command surface immediately on navigation and ignores its delayed metadata', async () => {

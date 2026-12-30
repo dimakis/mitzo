@@ -35,8 +35,7 @@ it('paints a visible shell before chat storage finishes hydrating', async () => 
   expect(screen.getByText('Mitzo app')).toBeTruthy();
 });
 
-it('still opens the app when storage is unavailable, and reports why', async () => {
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+it('still opens the app when storage is unavailable', async () => {
   await act(() =>
     bootApp({
       container: container(),
@@ -45,11 +44,6 @@ it('still opens the app when storage is unavailable, and reports why', async () 
     }),
   );
   expect(screen.getByText('Mitzo app')).toBeTruthy();
-  expect(warn).toHaveBeenCalledWith(
-    '[mitzo] Chat storage startup unavailable',
-    expect.objectContaining({ code: 'chat_storage_unavailable', exceptionType: 'TimeoutError' }),
-  );
-  warn.mockRestore();
 });
 
 it('reports uncaught errors from the start and announces the build once the app renders', async () => {

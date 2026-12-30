@@ -25,6 +25,8 @@ import type {
   TransportResetReason,
 } from '@mitzo/protocol';
 import {
+  CHAT_MAX_WS_FRAME_BYTES,
+  chatWsFrameExceedsLimit,
   splitContextPrompt,
   RuntimeFailureSchema,
   runtimeFailureMessage,
@@ -417,6 +419,8 @@ export interface MitzoStoreOptions {
     storage: SendOutboxStorage;
     onDeliveryDiagnostic?: CommandDeliveryObserver;
   };
+  /** Observe a transcript the client could not restore, for diagnostics only. */
+  onHistoryFailure?: (cause: unknown) => void;
   /** Start with transports latched off until restoreAuthentication() after an explicit login. */
   initiallyAuthenticated?: boolean;
   launchDrafts?: {
@@ -464,7 +468,7 @@ function removeTaskFromTree(tasks: Task[], id: string): Task[] {
 }
 
 /** Merge an older HTTP snapshot with events received while it was in flight. */
-function mergeLiveWithDurable(
+export function mergeLiveWithDurable(
   live: FinishedMessage | undefined,
   durable: FinishedMessage,
 ): FinishedMessage {
@@ -480,12 +484,21 @@ function mergeLiveWithDurable(
     ...(durable.inReplyTo ? { inReplyTo: durable.inReplyTo } : {}),
     ...(durable.replyToMessageId ? { replyToMessageId: durable.replyToMessageId } : {}),
     ...(durable.steersMessageId ? { steersMessageId: durable.steersMessageId } : {}),
+    ...(durable.queuedBehindTurn ? { queuedBehindTurn: true } : {}),
     ...(durable.commandState &&
     (live.commandStateSeq === undefined ||
       (durable.commandStateSeq !== undefined && durable.commandStateSeq >= live.commandStateSeq))
       ? { commandState: durable.commandState, commandStateSeq: durable.commandStateSeq }
       : {}),
-    ...(durable.startedSeq !== undefined ? { startedSeq: durable.startedSeq } : {}),
+    // Live content normally wins. A newer edit of a waiting prompt replaces it.
+    ...(durable.editedSeq !== undefined && durable.editedSeq > (live.editedSeq ?? -1)
+      ? { blocks: durable.blocks, editedSeq: durable.editedSeq }
+      : {}),
+    // A prompt that waited moves to where its turn started; a snapshot read just
+    // before that must not move it back.
+    ...(durable.startedSeq !== undefined
+      ? { startedSeq: Math.max(durable.startedSeq, live.startedSeq ?? durable.startedSeq) }
+      : {}),
     ...(durable.symposiumProvenance ? { symposiumProvenance: durable.symposiumProvenance } : {}),
     images: live.images ?? durable.images,
     contextBlocks: live.contextBlocks ?? durable.contextBlocks,
@@ -573,6 +586,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
   const connection: ChatConnection = options.sseConfig
     ? new SseConnection({ ...options.sseConfig, sessionInterest })
     : new MitzoConnection({ ...options.wsConfig, sessionInterest });
+
+  /**
+   * Only the WebSocket transport is bound by the chat frame cap; SSE and the
+   * reviewed outbox post to REST routes that accept the full command budget.
+   */
+  const exceedsWsFrame = (msg: Record<string, unknown>) =>
+    !options.sseConfig && chatWsFrameExceedsLimit(JSON.stringify(msg));
+  const WS_FRAME_TOO_LARGE_ERROR = `This message is larger than the ${Math.floor(
+    CHAT_MAX_WS_FRAME_BYTES / (1024 * 1024),
+  )} MB send limit. Remove some attachments or text and send it again.`;
 
   function retainSessionInterest(id: string) {
     if (!sessionInterests.has(id))
@@ -1152,12 +1175,38 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
     // Assignment or an exact correlated initial echo can bind an unassigned launch.
     return !origin || (typeof origin.sessionId === 'string' && origin.sessionId === sessionId);
   }
-  function confirmPersistedDelivery(sessionId: string, messages: FinishedMessage[]) {
-    for (const message of messages)
-      if (message.role === 'user' && isLocalDelivery(message.messageId))
-        void localOutbox?.reconcileLocalCommand(message.messageId);
-      else if (message.role === 'user' && matchesDeliverySession(message.messageId, sessionId))
-        settleDelivery(message.messageId, 'accepted');
+  /** Diagnostics only: an observer that throws must not replace the recovery. */
+  function reportHistoryFailure(cause: unknown): void {
+    try {
+      options.onHistoryFailure?.(cause);
+    } catch {
+      console.warn('[mitzo] history failure not reported', {
+        code: 'history_failure_observer_failed',
+      });
+    }
+  }
+  /** False when a saved delivery could not be settled and must be observed again. */
+  function confirmPersistedDelivery(sessionId: string, messages: FinishedMessage[]): boolean {
+    let settled = true;
+    for (const message of messages) {
+      if (message.role !== 'user') continue;
+      try {
+        if (isLocalDelivery(message.messageId))
+          void localOutbox?.reconcileLocalCommand(message.messageId);
+        else if (matchesDeliverySession(message.messageId, sessionId))
+          settleDelivery(message.messageId, 'accepted');
+      } catch (cause) {
+        // Bookkeeping for one sent message must not hide the whole conversation.
+        // Its delivery stays pending and is observed again on the next restore.
+        settled = false;
+        console.warn('[mitzo] saved delivery not settled', {
+          code: 'persisted_delivery_settle_failed',
+          sessionId,
+          errorName: cause instanceof Error ? cause.name : 'NonError',
+        });
+      }
+    }
+    return settled;
   }
 
   let boundedRestore:
@@ -1485,6 +1534,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         }
         if (request === historyRequest && store.getState().sessions.active === sessionId) {
           store.setState({ historyError: 'Could not restore this conversation. Please retry.' });
+          reportHistoryFailure(err);
           // A receipt may select the chat after its background snapshot ACK was
           // sent. Recover an authoritative prefix if that receipt's history fails.
           if (onApplied && throughSeq === undefined)
@@ -1592,6 +1642,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       modeChangeReady: false,
       messages: messagesReducer(s.messages, {
         type: 'USER_SEND',
+        queueHandoff: true,
         text: frozen.payload.text,
         clientMsgId: frozen.clientMsgId,
         images: frozen.payload.images?.map(
@@ -1726,7 +1777,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
             .map((item) => item.action);
           const replayedIds = new Set(
             liveActions.flatMap((action) =>
-              !['COMMAND_STATE', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(action.type) &&
+              !['COMMAND_STATE', 'COMMAND_EDITED', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(
+                action.type,
+              ) &&
               'messageId' in action &&
               typeof action.messageId === 'string'
                 ? [messageIdentity(action.messageId, action.symposiumProvenance)]
@@ -1802,6 +1855,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
               diagnosticId ? ` Reference ${diagnosticId.slice(0, 8)}.` : ''
             } Please retry.`,
           });
+          reportHistoryFailure(error);
         }
       } finally {
         if (openingHistory?.request === request) openingHistory = undefined;
@@ -2015,6 +2069,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       };
 
       const msg = buildPayload();
+      const viaReviewedOutbox =
+        !!reviewedOutbox &&
+        msg.sessionId === null &&
+        (!!opts?.launchDraftId || hasReviewedSource(msg));
+      if (!viaReviewedOutbox && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       if (
         opts?.launchDraftId &&
         options.launchDrafts &&
@@ -2116,6 +2180,12 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       if (opts?.replyToMessageId) msg.replyToMessageId = opts.replyToMessageId;
 
       const reviewed = !!reviewedOutbox && msg.sessionId === null && hasReviewedSource(msg);
+      if (!reviewed && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       const sent = reviewed
         ? reviewedAuthenticated && reviewedOutbox!.enqueue(msg, reviewedSendScope++)
         : connection.send(msg);
@@ -3112,7 +3182,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         })
         .then((transcript) => {
           if (!isCurrent()) return;
-          confirmPersistedDelivery(eventSessionId, transcript.messages);
+          // An unsettled delivery must be offered again, so do not acknowledge it.
+          if (!confirmPersistedDelivery(eventSessionId, transcript.messages))
+            throw Error('Saved delivery not settled');
           if (!isCurrent()) return;
           if (parserState.currentSessionId === eventSessionId) {
             // The receipt/navigation may have installed a newer transcript while

@@ -9,6 +9,7 @@ import {
   CHAT_MAX_IMAGE_BYTES,
   chatAttachmentBytes,
   base64DecodedBytes,
+  MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
 } from '@mitzo/protocol';
 import { ChatStatusMessage, type ChatStatusAction } from './ChatStatusMessage';
 import { DiskFloorNotice } from './DiskFloorNotice';
@@ -55,6 +56,7 @@ import type { UseVoiceReturn } from '../hooks/useVoice';
 import type { TokensState as TokenState } from '@mitzo/client';
 import { useDraft, type DraftSessionAssignment } from '../hooks/useDraft';
 import { useQueuedMessages } from '../hooks/useQueuedMessages';
+import type { WaitingPrompts } from '../hooks/useWaitingPrompts';
 import { useEnterSteers } from '../hooks/useEnterSteers';
 import {
   type ChatDraft,
@@ -94,6 +96,8 @@ interface Props {
   recipientRecovery?: boolean;
   /** A retained delivery route may support text and voice but no attachments. */
   textOnly?: boolean;
+  /** False when the selected model has no image input; attachments are blocked. */
+  imageInput?: boolean;
   settings?: ReactNode;
   sendLabel?: string;
   interruptLabel?: string;
@@ -164,6 +168,8 @@ interface Props {
   compactionError?: string;
   compactionTruncated?: boolean;
   messages?: FinishedMessage[];
+  /** Prompts the server holds behind the current turn, listed in "Up next". */
+  waitingPrompts?: WaitingPrompts;
   current?: StreamingMessage | null;
   bootContext?: BootContextMeta | null;
   sessionContext?: string | null;
@@ -259,6 +265,7 @@ function ChatInputContent({
   onClearReply,
   responders,
   textOnly = false,
+  imageInput,
   settings,
   sendLabel = 'Send message',
   interruptLabel = 'Interrupt and send now',
@@ -303,6 +310,7 @@ function ChatInputContent({
   compactionError,
   compactionTruncated,
   messages = EMPTY_MESSAGES,
+  waitingPrompts,
   current,
   bootContext,
   sessionContext,
@@ -311,6 +319,8 @@ function ChatInputContent({
     composerCapabilities?.commands ??
     (boundedFirstCommand || guardedConversation ? 'unavailable' : 'legacy');
   const commandsDisabled = commandMode === 'unavailable' || textOnly;
+  /** A text-only model blocks attachments exactly like a text-only route. */
+  const attachmentsBlocked = textOnly || imageInput === false;
   const draftStorageKey = savedChatDraft
     ? chatDraftStorageKey(savedChatDraft.id)
     : suppliedDraftStorageKey;
@@ -538,6 +548,9 @@ function ChatInputContent({
     (retainedPayloadUnsupported
       ? 'This shared route supports text and reviewed prompt context. Remove retained attachments, ordinary context and reply quotes before sending.'
       : undefined) ??
+    (imageInput === false && images.length
+      ? `${MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE} Remove the attached images to send text.`
+      : undefined) ??
     ((boundedFirstCommand || guardedConversation) && activeContextBlocks.length
       ? boundedFirstCommand
         ? 'Remove attached context before sending the Local command.'
@@ -663,6 +676,7 @@ function ChatInputContent({
   const [expanded, setExpanded] = useState(false);
   const [timerScope, setTimerScope] = useState<{ sessionId: string; prompt: string } | null>(null);
   const [queueEditorOpen, setQueueEditorOpen] = useState(false);
+  const [waitingEditorOpen, setWaitingEditorOpen] = useState(false);
   const [deliveryRevision, settleDelivery] = useState(0);
   const [queueBusy, setQueueBusy] = useState(false);
   const queueOperation = useRef<object | null>(null);
@@ -1188,7 +1202,7 @@ function ChatInputContent({
   }
 
   async function importFiles(files: File[]) {
-    if (textOnly || importPending.current?.scope === composerScope) return;
+    if (attachmentsBlocked || importPending.current?.scope === composerScope) return;
     const operation = { scope: composerScope };
     importPending.current = operation;
     setAttachmentImport({ scope: composerScope, busy: true });
@@ -1250,7 +1264,7 @@ function ChatInputContent({
   }
 
   async function handlePaste(e: React.ClipboardEvent) {
-    if (textOnly) return;
+    if (attachmentsBlocked) return;
     const remaining = MAX_IMAGE_ATTACHMENTS - displayedImages.length;
     if (remaining <= 0) return;
     const files = extractImageFiles(e.clipboardData.items, remaining);
@@ -1506,6 +1520,11 @@ function ChatInputContent({
     (interruptLabel === 'Steer current turn' && activeContextBlocks.length
       ? 'Queue context changes as a new message. Corrections keep the active turn’s context.'
       : undefined);
+  // While its hand-off is unconfirmed a prompt keeps its row in this device's queue.
+  const waitingRows =
+    waitingPrompts?.waiting.filter(
+      (prompt) => !queuedMessages.some((draft) => draft.queueEntryId === prompt.id),
+    ) ?? [];
   const steerOnEnter =
     interruptLabel === 'Steer current turn' &&
     !!onInterrupt &&
@@ -1663,10 +1682,18 @@ function ChatInputContent({
           <em>{voice.partialTranscript}</em>
         </div>
       )}
-      {(queuedMessages.length > 0 || queueEditorOpen) && (
+      {(queuedMessages.length > 0 ||
+        waitingRows.length > 0 ||
+        queueEditorOpen ||
+        waitingEditorOpen) && (
         <QueuedDraftTray
           key={`queued-drafts:${composerScope}`}
           queue={queuedMessages}
+          waiting={waitingRows}
+          cancellingWaiting={waitingPrompts?.cancelling}
+          onCancelWaiting={waitingPrompts?.cancel}
+          onEditWaiting={waitingPrompts?.edit}
+          onWaitingEditorChange={setWaitingEditorOpen}
           paused={queuePaused}
           busy={queueBusy}
           running={running}
@@ -1723,6 +1750,12 @@ function ChatInputContent({
         />
       )}
       {queueError?.scope === composerScope && <ChatStatusMessage error={queueError.text} />}
+      {!!waitingPrompts?.notice && (
+        <ChatStatusMessage
+          error={waitingPrompts.notice}
+          action={{ label: 'Dismiss', onClick: waitingPrompts.dismissNotice }}
+        />
+      )}
       <ChatStatusMessage
         status={sendDisabledReason}
         action={
@@ -1812,7 +1845,10 @@ function ChatInputContent({
               commandsDisabled={commandsDisabled}
               onAttach={() => fileInputRef.current?.click()}
               attachmentDisabled={
-                textOnly || importing || displayedImages.length >= MAX_IMAGE_ATTACHMENTS
+                attachmentsBlocked || importing || displayedImages.length >= MAX_IMAGE_ATTACHMENTS
+              }
+              attachmentDisabledReason={
+                imageInput === false ? MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE : undefined
               }
               onDismiss={() => textareaRef.current?.focus()}
               isolation={isolation}

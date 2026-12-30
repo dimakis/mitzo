@@ -27,6 +27,7 @@ import { formatAge } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
 import { seatTermBannerModel } from '../lib/seat-term-banner';
 import type { Session } from '../types/chat';
+import { markBootMilestone } from '../lib/boot-milestones';
 import '../styles/cos-seat.css';
 
 type Tone = 'success' | 'info' | 'warning' | 'muted';
@@ -298,6 +299,12 @@ export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) 
   // Needs you across every chat comes from a work seat (a personal seat sees only its own).
   const allScopeSeat = summaries?.find((summary) => summary.seat.seatClass !== 'personal') ?? null;
   const seatView = useSeatNeedsYou(allScopeSeat?.seat.id ?? null);
+  useEffect(() => {
+    if (summaries) markBootMilestone('seats');
+  }, [summaries]);
+  useEffect(() => {
+    if (seatView.value) markBootMilestone('needs_you');
+  }, [seatView.value]);
   const inbox = useInboxNeeds();
   const timers = useSessionTimerList();
   const [now, setNow] = useState(() => Date.now());

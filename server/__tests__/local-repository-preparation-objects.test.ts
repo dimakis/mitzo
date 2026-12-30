@@ -18,7 +18,10 @@ import { LocalRepositoryReadAccess } from '../local-repository-read-access.js';
 import { inspectLocalRepositoryGitMetadata } from '../local-repository-git-inspection.js';
 import { executeNativeAnchoredReadOperation } from '../native-file-operation.js';
 import { fixtureReadAnchor } from './fixtures/local-repository-read-owner.js';
-import { withLocalRepositoryPreparationObjects } from '../local-repository-preparation-objects.js';
+import {
+  captureLocalRepositoryPreparationObjects,
+  withLocalRepositoryPreparationObjects,
+} from '../local-repository-preparation-objects.js';
 
 let root: string, source: string;
 const git = (...args: string[]) =>
@@ -50,6 +53,7 @@ afterEach(async () => {
 });
 async function fixture() {
   const reads: string[] = [];
+  const hooks: { afterRead?: (operation: string) => Promise<void> } = {};
   const access = new LocalRepositoryReadAccess({
     deniedRoots: [],
     deadline: Date.now() + 30000,
@@ -57,7 +61,9 @@ async function fixture() {
     captureReadAnchor: fixtureReadAnchor,
     executeReadOperation: async (...args) => {
       if (args[0].operation === 'ReadBytes') reads.push(args[0].file_path);
-      return executeNativeAnchoredReadOperation(...args);
+      const result = await executeNativeAnchoredReadOperation(...args);
+      await hooks.afterRead?.(args[0].operation);
+      return result;
     },
   });
   await access.pinRoot(source);
@@ -72,6 +78,7 @@ async function fixture() {
     access,
     metadata,
     reads,
+    hooks,
     options: { readAccess: access, timeoutMs: 30000, baseOid: git('rev-parse', 'HEAD') },
   };
 }
@@ -197,6 +204,39 @@ it('rechecks consumed storage after the action and preserves changed source byte
     }),
   ).rejects.toThrow('Preparation objects unavailable');
   expect(await readFile(object, 'utf8')).toBe('CHANGED');
+}, 30000);
+
+it('verifies consumed storage exactly once, after the private view is built', async () => {
+  const f = await fixture();
+  const verify = vi.spyOn(f.access, 'verify');
+  const held = await captureLocalRepositoryPreparationObjects(f.metadata, f.options);
+  try {
+    // One outward verification per capture; the object-data caller relies on it
+    // instead of repeating the same helper and full owner proof.
+    expect(verify).toHaveBeenCalledOnce();
+    expect(held.view.baseOid).toBe(f.options.baseOid);
+  } finally {
+    await held.dispose();
+  }
+}, 30000);
+
+it('refuses a storage change that lands after the object reads, before returning a view', async () => {
+  const f = await fixture();
+  const oid = f.options.baseOid;
+  // Lands after the first consumed object bytes, once the object frontier is
+  // retained. No later read revisits it: only the outward verification can see it.
+  let changed = false;
+  f.hooks.afterRead = async (operation) => {
+    if (changed || operation !== 'ReadBytes') return;
+    changed = true;
+    const foreign = join(source, '.git', 'objects', oid.slice(0, 2) === 'ff' ? 'fe' : 'ff');
+    await mkdir(foreign, { recursive: true });
+    await writeFile(join(foreign, '0'.repeat(38)), 'FOREIGN');
+  };
+  await expect(captureLocalRepositoryPreparationObjects(f.metadata, f.options)).rejects.toThrow(
+    'Preparation objects unavailable',
+  );
+  expect(changed).toBe(true);
 }, 30000);
 
 it('qualifies a shallow base without requiring unconsumed parent history', async () => {

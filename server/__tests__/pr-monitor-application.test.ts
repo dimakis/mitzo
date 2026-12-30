@@ -125,6 +125,39 @@ it('binds agent-publish auto-Watch to the chat owner login, live runtime owner f
   }
 });
 
+it('renews lapsed and parked Watches on every passive tick, and a failed pass never stops observation', async () => {
+  const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
+  const { EventStore } = await import('../../packages/protocol/src/event-store.js');
+  const eventStore = new EventStore(':memory:');
+  const monitor = createApplicationPrMonitor({
+    eventStore,
+    registry: { findBySessionId: () => undefined } as never,
+    accounts: () => ({ resume: (b) => b }),
+    connections: () => null,
+    auth: {
+      hasPersistentRevocationAuthority: () => true,
+      isLoginCurrent: () => true,
+      isInteractive: () => true,
+    },
+    read: vi.fn(),
+    eligibleAuthors: ['owner'],
+    operatorLogin: () => undefined,
+  });
+  const renew = vi.spyOn(monitor, 'renewWatches');
+  try {
+    await monitor.reconcileDue();
+    expect(renew).toHaveBeenCalledTimes(1);
+    renew.mockImplementationOnce(() => {
+      throw Error('store_unavailable');
+    });
+    await expect(monitor.reconcileDue()).resolves.toBeUndefined();
+    expect(renew).toHaveBeenCalledTimes(2);
+  } finally {
+    await monitor.close();
+    eventStore.close();
+  }
+});
+
 it('scans live chats for pushed branches on the passive tick and looks them up as the owner', async () => {
   const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
   const { EventStore } = await import('../../packages/protocol/src/event-store.js');
@@ -173,6 +206,50 @@ it('scans live chats for pushed branches on the passive tick and looks them up a
     expect(operatorSession).toHaveBeenCalledWith('live');
   } finally {
     clock.mockRestore();
+    await monitor.close();
+    eventStore.close();
+  }
+});
+
+it('runs the former-owner retirement pass at the first tick and then every ten minutes, never blocking observation', async () => {
+  const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
+  const { EventStore } = await import('../../packages/protocol/src/event-store.js');
+  const eventStore = new EventStore(':memory:');
+  let now = 1_000_000;
+  const monitor = createApplicationPrMonitor({
+    eventStore,
+    registry: { findBySessionId: () => undefined, getActiveSessions: () => [] } as never,
+    accounts: () => ({ resume: (b) => b }),
+    connections: () => null,
+    auth: {
+      hasPersistentRevocationAuthority: () => true,
+      isLoginCurrent: () => true,
+      isInteractive: () => true,
+    },
+    read: vi.fn(),
+    eligibleAuthors: ['owner'],
+    now: () => now,
+  });
+  const retire = vi.spyOn(monitor, 'retireLapsedFormerOwners');
+  const observe = vi.spyOn(eventStore.prMonitor, 'due');
+  try {
+    await monitor.reconcileDue();
+    now += 5 * 60_000;
+    await monitor.reconcileDue();
+    expect(retire).toHaveBeenCalledTimes(1);
+    now += 6 * 60_000;
+    await monitor.reconcileDue();
+    expect(retire).toHaveBeenCalledTimes(2);
+    // A failed pass is reported and the tick still observes what is due.
+    retire.mockImplementationOnce(() => {
+      throw Error('storage_failed');
+    });
+    now += 10 * 60_000;
+    observe.mockClear();
+    await expect(monitor.reconcileDue()).resolves.toBeUndefined();
+    expect(retire).toHaveBeenCalledTimes(3);
+    expect(observe).toHaveBeenCalled();
+  } finally {
     await monitor.close();
     eventStore.close();
   }

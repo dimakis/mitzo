@@ -84,6 +84,7 @@ export type {
   AuthCheckResult,
   VersionInfo,
   GitInfo,
+  ClientBuildStatus,
   FileEntry,
   CalendarData,
   SessionMetaResponse,
@@ -118,6 +119,29 @@ export type {
 export { TelosWorkApiClient, TelosWorkApiError } from './telos-work-api.js';
 
 export { OrdinaryWorkspaceApiClient, OrdinaryWorkspaceApiError } from './ordinary-workspace-api.js';
+
+export {
+  GithubRepositoryScopeApiClient,
+  GITHUB_REPOSITORY_PATTERN,
+  parseGithubRepository,
+} from './github-repository-scope-api.js';
+
+export {
+  PrWatchCoverageApiClient,
+  PrWatchCoverageCardSchema,
+  type PrWatchCoverageCard,
+  type PrWatchCoverageDecision,
+  type PrWatchCoverageOutcome,
+} from './pr-watch-coverage-api.js';
+
+export {
+  MessageReactionsApiClient,
+  type MessageReaction,
+  type MessageReactionChange,
+  type MessageReactionLevel,
+  type MessageReactionTag,
+} from './message-reactions-api.js';
+export { ServerQueueApiClient, type QueuedPromptEditOutcome } from './server-queue-api.js';
 
 // Shared validation for browser persistence of the existing local command outbox.
 export { parseLocalCommandDelivery, localCommandSessionId } from './local-command-delivery.js';
