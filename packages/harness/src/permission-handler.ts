@@ -558,7 +558,11 @@ export function buildPermissionHandler(
     // skill's allowed-tools list must be denied even if shouldAutoAllow
     // would normally permit it.
     if (!opts.controlPlane && checkSkillPolicy(registry, clientId, toolName) === 'deny') {
-      return { behavior: 'deny', message: 'Tool not allowed by active skill policy' };
+      return {
+        behavior: 'deny',
+        message: 'Tool not allowed by active skill policy',
+        denialCause: 'skill_policy',
+      };
     }
 
     let questions: UserQuestion[] | undefined = opts.questions;
@@ -585,7 +589,7 @@ export function buildPermissionHandler(
       !onDecision;
     // Ask is a harness-enforced ceiling, including cached grants and providers
     // without a native read-only mode. Check before any on-demand worktree write.
-    const askDenial = (): PermissionResult | undefined =>
+    const askDenial = (): ApprovalPermissionResult | undefined =>
       !nativeApproval &&
       !questions &&
       effectivePermissionMode(session) === 'ask' &&
@@ -595,6 +599,7 @@ export function buildPermissionHandler(
             behavior: 'deny',
             message:
               'Ask mode only allows read-only tools. Switch to Agent or Auto to make changes.',
+            denialCause: 'ask_mode',
           }
         : undefined;
     const deniedByMode = askDenial();
@@ -606,7 +611,7 @@ export function buildPermissionHandler(
       outOfRootHint: handlerOpts?.outOfRootHint,
     });
     if (worktreeViolation) {
-      return { behavior: 'deny', message: worktreeViolation };
+      return { behavior: 'deny', message: worktreeViolation, denialCause: 'worktree_policy' };
     }
 
     // The mode may have changed while the worktree check was awaiting I/O.
@@ -745,7 +750,7 @@ export function buildPermissionHandler(
       let notificationTimer: ReturnType<typeof setTimeout> | undefined;
       let timeout: ReturnType<typeof setTimeout> | undefined = undefined;
       // Shared pre/post-observer fence; callbacks cannot make a checked allow stale.
-      const revalidateAllow = (result: PermissionResult): PermissionResult => {
+      const revalidateAllow = (result: ApprovalPermissionResult): ApprovalPermissionResult => {
         try {
           if (result.behavior !== 'allow') return result;
           const refusal = authorityRefusal();
@@ -758,7 +763,11 @@ export function buildPermissionHandler(
             return { behavior: 'deny', message: 'Session permissions changed; retry the tool' };
           if (modeDenial) return modeDenial;
           if (!opts.controlPlane && checkSkillPolicy(registry, activeClient, toolName) === 'deny')
-            return { behavior: 'deny', message: 'Tool not allowed by active skill policy' };
+            return {
+              behavior: 'deny',
+              message: 'Tool not allowed by active skill policy',
+              denialCause: 'skill_policy',
+            };
           if (request.expiresAt! <= Date.now()) return expiredApprovalResult();
           if (onDecision) {
             try {

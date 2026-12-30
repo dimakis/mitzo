@@ -1,3 +1,4 @@
+import { GithubRepositoryScopeApiClient } from '@mitzo/client';
 import { apiFetch } from './api-fetch';
 import type {
   ConnectionAuditEntry,
@@ -349,6 +350,17 @@ export async function retryConnection(input: {
       ),
     )
   ).connection;
+}
+const githubRepositoryScope = new GithubRepositoryScopeApiClient(apiFetch);
+/** Add one repository to a read-only GitHub connection (needs the recent
+ * reauthorization capability; widens PR Watch and repository checkout). */
+export function addGithubRepository(input: {
+  id: string;
+  revision: number;
+  repository: string;
+  csrf: string;
+}): Promise<ManagedConnection> {
+  return githubRepositoryScope.add<ManagedConnection>(input);
 }
 export async function updateAssignments(input: {
   id: string;

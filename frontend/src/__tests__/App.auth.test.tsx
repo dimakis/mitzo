@@ -123,6 +123,62 @@ describe('ProtectedRoute authentication recovery', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
+  it('keeps a foreground recovery that arrives while the last automatic retry is still checking', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Load failed'));
+    mountRoute();
+    await act(async () => {});
+    for (const delay of [1_000, 2_000]) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(delay);
+      });
+    }
+    let failLastAutomaticRetry: (error: Error) => void = () => {};
+    fetchMock.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        failLastAutomaticRetry = reject;
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    // The server is reachable again and the app is foregrounded while the
+    // final automatic attempt is still waiting on its stale request.
+    fetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
+    await act(async () => {
+      window.dispatchEvent(new Event('mitzo:app-foreground'));
+      window.dispatchEvent(new Event('online'));
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await act(async () => {
+      failLastAutomaticRetry(new TypeError('Load failed'));
+    });
+    // One deferred recovery, not one per notification, and no Retry click.
+    expect(screen.getByText('Chats ready')).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('drops a recovery requested during a check that then succeeds', async () => {
+    let succeed: (response: Response) => void = () => {};
+    fetchMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        succeed = resolve;
+      }),
+    );
+    mountRoute();
+    await act(async () => {
+      window.dispatchEvent(new Event('mitzo:app-foreground'));
+    });
+    await act(async () => {
+      succeed(new Response('{}', { status: 200 }));
+    });
+    expect(screen.getByText('Chats ready')).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it.each(['online', 'visibilitychange'])(
     'recovers after %s without changing routes',
     async (event) => {

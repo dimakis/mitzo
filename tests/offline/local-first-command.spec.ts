@@ -19,6 +19,7 @@ import {
 } from '../../packages/protocol/src/local-codex-first-command';
 import { SwitchSessionMessage } from '../../packages/protocol/src/ws-schemas-v2';
 import { expectTapTargetHeight } from '../support/motion-settled';
+import { installOfflineEventSource } from '../support/offline-event-source';
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const preparationId = '11111111-1111-4111-8111-111111111111';
 const sessionId = 'local-fixture';
@@ -41,6 +42,7 @@ async function offline(
   const attachments: Array<string | null> = [];
   const controls: string[] = [];
   const forbidden: string[] = [];
+  const beacons: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
   const inventory =
     location === 'local' ? localInventoryFixture() : ordinaryRuntimeInventoryFixture();
@@ -70,32 +72,13 @@ async function offline(
             },
           }),
         );
-      class OfflineEventSource extends EventTarget {
-        readyState = 1;
-        onmessage: ((event: MessageEvent) => void) | null = null;
-        constructor(url: string) {
-          super();
-          if (url.includes('/api/chat/events')) {
-            (window as unknown as Record<string, unknown>).__localFixtureSource = this;
-            setTimeout(
-              () =>
-                this.dispatchEvent(
-                  new MessageEvent('welcome', {
-                    data: JSON.stringify({ connectionId: 'local-offline-sse' }),
-                  }),
-                ),
-              0,
-            );
-          }
-        }
-        close() {
-          this.readyState = 2;
-        }
-      }
-      window.EventSource = OfflineEventSource as unknown as typeof EventSource;
     },
     { restore, intent },
   );
+  await installOfflineEventSource(page, {
+    connectionId: 'local-offline-sse',
+    exposeAs: '__localFixtureSource',
+  });
   await page.routeWebSocket('**/*', (socket) => socket.close());
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -225,6 +208,10 @@ async function offline(
         },
       });
     if (url.pathname.startsWith('/api/')) {
+      if (method === 'POST' && url.pathname === '/api/telemetry/client/events') {
+        beacons.push(route.request().postDataJSON() as Record<string, unknown>);
+        return route.fulfill({ status: 204 });
+      }
       if (method !== 'GET') {
         if (
           ![
@@ -283,7 +270,7 @@ async function offline(
       return route.fulfill({ status: 404, body: '' });
     }
   });
-  return { requests, forbidden, errors, attachments, controls, inventory };
+  return { requests, forbidden, errors, attachments, controls, inventory, beacons };
 }
 async function emitLocalState(page: Page, state: 'running' | 'idle') {
   await page.evaluate(
@@ -558,6 +545,16 @@ test('Local first command: metadata failure stays blocked and Retry restores the
     path: testInfo.outputPath('local-metadata-recovered.png'),
     fullPage: true,
   });
+  // The failed read reached the server with its step, not only the console.
+  const readFailures = fixture.beacons.filter((beacon) => beacon.kind === 'read_failed');
+  expect(readFailures).toHaveLength(1);
+  expect(readFailures[0]).toMatchObject({
+    read: 'session_metadata',
+    code: 'runtime_session_metadata_unavailable',
+    stage: 'http',
+    httpStatus: 503,
+  });
+  expect(JSON.stringify(readFailures)).not.toContain(sessionId);
   expect(fixture.requests).toEqual([]);
   expect(fixture.forbidden).toEqual([]);
   expect(fixture.errors).toEqual([]);
@@ -808,6 +805,11 @@ test('Local conversation: future thinking and queued command retain independent 
   await page.getByRole('button', { name: 'Queue message', exact: true }).click();
   // Handed to the server's own queue mid-turn; it runs after this turn without the page.
   await expect.poll(() => fixture.requests.length).toBe(2);
+  // It waits in "Up next", not inside the running turn's transcript.
+  await expect(page.getByRole('region', { name: 'Up next' })).toContainText('Queued follow-up');
+  await expect(page.locator('.chat-messages')).toContainText('First follow-up');
+  await expect(page.locator('.chat-messages')).not.toContainText('Queued follow-up');
+  await page.screenshot({ path: testInfo.outputPath('waiting-prompt-up-next.png') });
   await emitLocalState(page, 'idle');
   expect(fixture.requests).toMatchObject([
     { sessionId, selection: { thinking: 'high' }, payload: { text: 'First follow-up' } },

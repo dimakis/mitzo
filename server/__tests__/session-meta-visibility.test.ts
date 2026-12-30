@@ -389,8 +389,10 @@ it('reads a pinned session’s recorded context by ID without catalog, runtime o
     sessionTotal: 900000,
     tokenLimits: { model: 'fixture', source: 'runtime', contextWindow: 200000 },
   });
+  store.append('older-pin', 'context_compaction', { id: 'pin-compaction', phase: 'completed' });
   catalog.refresh.mockClear();
   const before = store.getLatestEvent('older-pin', 'token_update');
+  const compacted = store.getLatestEvent('older-pin', 'context_compaction');
   const response = await request(server).get('/api/sessions/older-pin/context');
   expect(response.status).toBe(200);
   expect(response.body).toEqual({
@@ -400,6 +402,9 @@ it('reads a pinned session’s recorded context by ID without catalog, runtime o
       measuredAt: before!.createdAt,
       limits: { model: 'fixture', source: 'runtime', contextWindow: 200000, stale: false },
     },
+    compactions: 1,
+    compactionsTruncated: false,
+    lastCompactedAt: compacted!.createdAt,
   });
   expect(catalog.refresh).not.toHaveBeenCalled();
   expect(store.getLatestEvent('older-pin', 'token_update')).toEqual(before);
@@ -407,6 +412,10 @@ it('reads a pinned session’s recorded context by ID without catalog, runtime o
   expect((await request(server).get('/api/sessions/no-measurement/context')).body).toEqual({
     sessionId: 'no-measurement',
     contextUsage: null,
+    // No runtime binding and no compaction events: not reported, never 0.
+    compactions: null,
+    compactionsTruncated: false,
+    lastCompactedAt: null,
   });
   store.hideSession('older-pin');
   expect((await request(server).get('/api/sessions/older-pin/context')).status).toBe(404);

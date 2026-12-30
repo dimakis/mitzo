@@ -91,6 +91,7 @@ export type {
   AgentOutputConventions,
   ProviderFailure,
   ProviderFailureCategory,
+  ProviderUsageLimitType,
 } from './types.js';
 
 // Constants
@@ -325,6 +326,7 @@ export {
   SessionRuntimeBindingV1Schema,
   SessionRuntimeBindingV2Schema,
   SessionRuntimeBindingSchema,
+  isOrdinaryCodexWorkspaceBinding,
   isOrdinaryRepositoryParticipantBinding,
 } from './session-runtime-binding.js';
 export type {
@@ -380,9 +382,10 @@ export {
 export type { RuntimeFailure, SessionRuntimeFailureCode } from './runtime-failure.js';
 export {
   DISK_FLOOR_DETAIL,
-  DISK_FLOOR_ITEM_ID,
+  DISK_LOW_ITEM_ID,
   DISK_PAGE_PATH,
   diskFloorTitle,
+  diskNotice,
   formatDiskGb,
   parseDiskFloorReading,
 } from './disk-floor.js';
@@ -391,6 +394,7 @@ export * from './ordinary-command-timeouts.js';
 
 export * from './profile-builder.js';
 export * from './default-mitzo-profile.js';
+export * from './readonly-reviewer-profile.js';
 
 export * from './ordinary-openshell-admission.js';
 
@@ -447,6 +451,7 @@ export {
 
 export * from './chat-input-limits.js';
 export * from './codex-steering.js';
+export * from './model-modality.js';
 
 export {
   MessageReplyIdSchema,
@@ -463,7 +468,9 @@ export * from './session-control-support.js';
 export * from './message-retraction.js';
 export * from './pr-monitor.js';
 export * from './pr-monitor-view.js';
+export * from './pr-watch-coverage.js';
 export * from './seat.js';
 export * from './context-usage.js';
 export * from './seat-charter.js';
 export * from './transport-reset.js';
+export { isOperatorCommandId, isWaitingPrompt, waitedPromptPosition } from './waiting-prompt.js';

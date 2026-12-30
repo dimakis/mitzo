@@ -1,8 +1,6 @@
 import {
-  DISK_FLOOR_DETAIL,
-  DISK_FLOOR_ITEM_ID,
   DISK_PAGE_PATH,
-  diskFloorTitle,
+  diskNotice,
   type DiskFloorReading,
   type MitzoNotification,
   type NeedsYouItem,
@@ -35,6 +33,8 @@ export interface NeedsYouEntry {
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
   /** kind `resume`: the exact blocked timers one tap resumes. */
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
+  /** kind `question`: its card expired before anyone answered; answer it in the chat. */
+  unanswered?: true;
 }
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
@@ -43,20 +43,23 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   inbox: 'Inbox',
   resume: 'Timers',
   merge_ready: 'Merge queue',
+  orphaned_prs: 'Workers',
+  worker_held: 'Workers',
   disk: 'Disk',
 };
 
 const DISK_TARGET_LABEL = 'See what can be reclaimed';
 
-/** The "Not enough disk" row: from the seat view, or from the live reading when
+/** The disk row (low, or not enough): from the seat view, or from the live reading when
  * Needs you falls back to Inbox (no seat). One row either way. */
 export function diskEntry(reading: DiskFloorReading, now: number): NeedsYouEntry | null {
-  if (!reading.belowFloor) return null;
+  const notice = diskNotice(reading);
+  if (!notice) return null;
   return {
-    id: DISK_FLOOR_ITEM_ID,
+    id: notice.id,
     kind: 'disk',
-    asked: diskFloorTitle(reading),
-    excerpt: DISK_FLOOR_DETAIL,
+    asked: notice.title,
+    excerpt: notice.detail,
     where: 'Mitzo',
     relation: 'unlinked',
     createdAt: now,
@@ -142,6 +145,7 @@ export function entryFromSeatItem(
           },
         }
       : {}),
+    ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
   };
 }
 
@@ -229,7 +233,12 @@ export function entryFromNotification(
       (item.permId && item.body) ||
       'Untitled chat',
     createdAt: item.createdAt,
-    ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+    // An unanswered question has no deadline left; it waits for the operator.
+    ...(item.unanswered
+      ? { unanswered: true as const }
+      : item.expiresAt === undefined
+        ? {}
+        : { expiresAt: item.expiresAt }),
     target: item.sessionId
       ? `/chat/${encodeURIComponent(item.sessionId)}`
       : `/inbox?notice=${encodeURIComponent(item.id)}`,

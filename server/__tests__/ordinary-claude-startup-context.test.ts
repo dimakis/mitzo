@@ -45,6 +45,7 @@ vi.mock('../hook-bridge.js', async (original) => ({
   loadProjectHooks: vi.fn(),
 }));
 
+const TASK_RULES = '# Task rules\nKeep the admitted branch.';
 const cleanups: Array<() => void | Promise<void>> = [];
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -57,13 +58,15 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function fixture(personal: boolean, consumeInput = false) {
+async function fixture(personal: boolean, consumeInput = false, editFirst?: string) {
   const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
   const { OrdinaryLocalVertexOwnedRuntime } =
     await import('../ordinary-local-vertex-owned-runtime.js');
   const { OrdinaryLocalVertexSdkAuthority } =
     await import('../ordinary-local-vertex-sdk-authority.js');
   const f = await ownedVertexRuntimeFixture(cleanups, { personal, chatRoute: true });
+  // A send from the app carries no separate intent.
+  if (editFirst) delete (f.request.payload as { intent?: string }).intent;
   if (personal) {
     const { ClaudeSubscriptionCustody } = await import('../claude-subscription-custody.js');
     const capture = ClaudeSubscriptionCustody.capture;
@@ -99,8 +102,15 @@ async function fixture(personal: boolean, consumeInput = false) {
     credentialIsolation: true,
   } as never);
   const knowledge = await import('../published-host-knowledge.js');
-  const first = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory');
-  const second = hostKnowledgePublication(f.root, 'b', 'Next accepted shared memory');
+  // The task checkout is an MGMT checkout: its AGENTS.md is the published one.
+  const first = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory', '0644', TASK_RULES);
+  const second = hostKnowledgePublication(
+    f.root,
+    'b',
+    'Next accepted shared memory',
+    '0644',
+    TASK_RULES,
+  );
   const reconcile = vi.fn().mockResolvedValueOnce(first).mockResolvedValue(second);
   // Startup reaching publication reconcile is an event, not a deadline: a loaded
   // CI shard can take longer than vi.waitFor's 1 s default to get there.
@@ -176,10 +186,7 @@ async function fixture(personal: boolean, consumeInput = false) {
       );
       return;
     }
-    await writeFile(
-      join(selected.workspace.directory!, 'AGENTS.md'),
-      '# Task rules\nKeep the admitted branch.',
-    );
+    await writeFile(join(selected.workspace.directory!, 'AGENTS.md'), TASK_RULES);
     const authority = new OrdinaryLocalVertexSdkAuthority({
       store: f.events,
       custody: f.events.getOrdinaryLocalVertexCustody(selected.sessionId)!,
@@ -228,10 +235,22 @@ async function fixture(personal: boolean, consumeInput = false) {
           return {
             enqueue: async () => {
               await apply(selected.expected.selection);
+              if (editFirst) {
+                // A reopened owner can put its first command behind older work.
+                const { text } = selected.payload;
+                const { sessionId, commandId } = selected;
+                f.events.append(sessionId, 'user_message', { v: 2, messageId: commandId, text });
+                expect(
+                  f.events.editQueuedCommand(
+                    { sessionId, commandId, from: text, text: editFirst },
+                    () => true,
+                  ).status,
+                ).toBe('edited');
+              }
               send(
                 selected.commandId,
                 f.events.getOrdinaryLocalVertexCommandAdmission(selected.commandId)!,
-                selected.payload,
+                editFirst ? { ...selected.payload, text: editFirst } : selected.payload,
               );
             },
             inputObserved: () => {},
@@ -339,6 +358,15 @@ it.each([false, true])(
   20_000,
 );
 
+it('sends the edited wording of the command this start was called with', async () => {
+  const x = await fixture(false, true, 'Reworded while it waited');
+  await x.owner.admit(x.f.request);
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  const input = JSON.stringify(x.inputs[0]);
+  expect(input).toContain('Reworded while it waited');
+  expect(input).not.toContain(x.f.request.payload.text);
+}, 20_000);
+
 it('retains a cleanup failure without retrying it beside the first SDK input', async () => {
   const x = await fixture(true, true);
   const release = vi
@@ -435,6 +463,14 @@ it.each([false, true])(
     expect(append(0)).toContain(x.first.sourceCommit);
     expect(append(0)).toContain('ReadKnowledge with action published');
     expect(append(0)).toContain('PrepareLocalRepository');
+    // Prompt snapshot (ordinary chat, MGMT workspace): AGENTS.md once, as the
+    // published copy; no lead-only Telos tool guidance; no redundant pointer
+    // to re-read CLAUDE.md and .cursor/rules/ beside the injected context.
+    expect(append(0).split(TASK_RULES)).toHaveLength(2);
+    expect(append(0)).not.toContain('# Project instructions');
+    expect(append(0)).not.toContain('Read CLAUDE.md and .cursor/rules/');
+    expect(append(0)).not.toMatch(/[Uu]se TelosGetItem|[Uu]se TelosUpdateItem/);
+    expect(append(0)).toContain('Ordinary chats use TelosManageItem read/update.');
     expect(x.calls[0].settingSources).toEqual([]);
     // Native per-account/per-checkout memory would strand learning where other
     // accounts and engines cannot reach it; CaptureMemoryCandidate is the path.

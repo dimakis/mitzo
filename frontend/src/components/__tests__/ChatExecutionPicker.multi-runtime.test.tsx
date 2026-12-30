@@ -142,6 +142,27 @@ it('settings leaves unknown binding recovery intact', () => {
   expect(refresh).toHaveBeenCalledOnce();
 });
 
+it('explains refused conversation settings without a retry that cannot help', () => {
+  render(
+    <MemoryRouter>
+      <ChatExecutionPicker
+        presentation="settings"
+        runtime={
+          {
+            visible: true,
+            intent: createChatRuntimeSelection(),
+            metadataUnavailable: true,
+            metadataMismatch: true,
+            reason: 'Start a new chat.',
+          } as never
+        }
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole('alert').textContent).toBe('Start a new chat.');
+  expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+});
+
 it.each([{ disabled: true }, { executionLocked: true }])(
   'settings retains guarded environment controls for %j',
   (guard) => {

@@ -532,6 +532,18 @@ const hotReadSql = {
   nativeTurnTarget:
     'SELECT status,attempt,native_turns FROM codex_commands WHERE conversation_id=? AND id=?',
   commandStatus: 'SELECT status FROM codex_commands WHERE conversation_id=? AND id=?',
+  // Owner-fence reads (chat admission's primary-source assert and the bootstrap
+  // selection fence run these on every synchronous check).
+  pendingThreadDispatch: 'SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?',
+  commands:
+    'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
+  pendingModelSelections: `SELECT json_extract(input,'$.model') AS model,
+      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
+      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
+  nativeExecutionHistory:
+    'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
+  latestStartedCommand: `SELECT id,status,attempt,native_turns FROM codex_commands
+      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
   pendingNativeHostTool: `SELECT t.command_id AS commandId,
         t.turn_id AS turnId,t.tool_name AS toolName,t.request_hash AS requestHash,
         t.result_content AS resultContent,t.result_is_error AS resultIsError,c.attempt
@@ -819,6 +831,8 @@ export class CodexConversationStore {
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN retryable INTEGER');
       if (!columns.some((column) => column.name === 'ambiguous'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN ambiguous INTEGER');
+      if (!columns.some((column) => column.name === 'original_input'))
+        this.db.exec('ALTER TABLE codex_commands ADD COLUMN original_input TEXT');
       if (!columns.some((column) => column.name === 'attempt'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1');
       if (!columns.some((column) => column.name === 'native_turns'))
@@ -1890,11 +1904,7 @@ export class CodexConversationStore {
   }
   assertNoPendingThreadDispatch(id: string, b: AccountBinding) {
     this.read(id, b);
-    if (
-      this.db
-        .prepare('SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?')
-        .get(id)
-    )
+    if (this.hotReadStatement('pendingThreadDispatch').get(id))
       throw new Error('Codex pending provider thread dispatch requires explicit recovery');
   }
   rejectThreadReplacementDispatch(
@@ -2201,7 +2211,9 @@ export class CodexConversationStore {
         throw Error('Message ID is reserved for a correction');
       const json = JSON.stringify(data);
       const old = this.db
-        .prepare('SELECT input FROM codex_commands WHERE conversation_id=? AND id=?')
+        .prepare(
+          'SELECT COALESCE(original_input,input) AS input FROM codex_commands WHERE conversation_id=? AND id=?',
+        )
         .get(id, data.id) as { input: string } | undefined;
       if (old) {
         const stored = JSON.parse(old.input) as Record<string, unknown>;
@@ -4148,11 +4160,11 @@ export class CodexConversationStore {
   commands(id: string, b: AccountBinding): CodexCommand[] {
     this.read(id, b);
     return (
-      this.db
-        .prepare(
-          'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
-        )
-        .all(id) as { input: string; status: CodexCommand['status']; attempt: number }[]
+      this.hotReadStatement('commands').all(id) as {
+        input: string;
+        status: CodexCommand['status'];
+        attempt: number;
+      }[]
     ).map((row) => ({
       ...CommandInput.parse(JSON.parse(row.input)),
       status: row.status,
@@ -4190,13 +4202,7 @@ export class CodexConversationStore {
     binding: AccountBinding,
   ): Array<{ model: string; thinking: string | null }> {
     this.read(id, binding);
-    const rows = this.db
-      .prepare(
-        `SELECT json_extract(input,'$.model') AS model,
-      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
-      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
-      )
-      .all(id);
+    const rows = this.hotReadStatement('pendingModelSelections').all(id);
     return z
       .array(
         z.strictObject({
@@ -4225,6 +4231,20 @@ export class CodexConversationStore {
       cancelledIds: cancelled.slice(0, limit).map((c) => c.id),
       hasMore: queued.length > limit,
     };
+  }
+  /** Queued commands no start has ever claimed. A row that a failed start or a
+   * retry put back in line is excluded: it may already have run, or be recorded,
+   * in the wording it was claimed with. */
+  unstartedCommandIds(id: string, b: AccountBinding): Set<string> {
+    this.read(id, b);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM codex_commands WHERE conversation_id=? AND status='queued'
+          AND attempt=1 AND pre_dispatch_failure=0 AND original_input IS NULL
+          AND native_turns IS NULL AND native_execution_history IS NULL`,
+      )
+      .all(id) as Array<{ id: string }>;
+    return new Set(rows.map((row) => row.id));
   }
   /** Lightweight status for the frequent session metadata poll. It deliberately
    * leaves command JSON in SQLite: full command deserialization can include
@@ -4490,11 +4510,8 @@ export class CodexConversationStore {
     commandId: string,
   ): CodexNativeExecutionReceipt[] {
     this.read(id, b);
-    const row = this.db
-      .prepare(
-        'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
-      )
-      .get(id, commandId) as { native_execution_history: string | null } | undefined;
+    const row = this.hotReadStatement('nativeExecutionHistory').get(id, commandId) as
+      { native_execution_history: string | null } | undefined;
     return row ? this.nativeExecutions(row.native_execution_history) : [];
   }
   readNativeExecution(
@@ -4908,12 +4925,7 @@ export class CodexConversationStore {
   ) {
     const state = this.read(id, binding);
     if ((!queuedRecovery && state.recovery) || this.pendingThreadOwnership(id, binding)) return;
-    const row = this.db
-      .prepare(
-        `SELECT id,status,attempt,native_turns FROM codex_commands
-      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
-      )
-      .get(id) as
+    const row = this.hotReadStatement('latestStartedCommand').get(id) as
       { id: string; status: string; attempt: number; native_turns: string | null } | undefined;
     if (!row || row.status !== 'completed') return;
     const turns = this.nativeTurns(row.native_turns).filter((turn) => turn.attempt === row.attempt);
@@ -5492,6 +5504,9 @@ export class CodexConversationStore {
     id: string,
     b: AccountBinding,
     canClaim?: (commandId: string) => boolean,
+    /** The operator's latest wording. It becomes the stored input as the command
+     * starts, so every later reader sees what ran. */
+    edited?: (command: CodexCommandInput) => CodexCommandInput | undefined,
   ): CodexCommand | undefined {
     return this.db.transaction(() => {
       const state = this.read(id, b);
@@ -5550,6 +5565,18 @@ export class CodexConversationStore {
         )
         .run(id, next.id).changes;
       if (changed !== 1) throw Error('Native command changed before claim');
+      const input = CommandInput.strip().parse(next);
+      const reworded = edited?.(input);
+      if (reworded) {
+        const { prompt, intent } = CommandInput.parse(reworded);
+        Object.assign(next, { prompt, ...(next.intent === undefined ? {} : { intent }) });
+        // The original stays beside it: a late retry of the send must still match.
+        this.db
+          .prepare(
+            'UPDATE codex_commands SET original_input=COALESCE(original_input,input),input=? WHERE conversation_id=? AND id=?',
+          )
+          .run(JSON.stringify(CommandInput.strip().parse(next)), id, next.id);
+      }
       if (recovery?.status === 'queued') {
         recovery.status = 'running';
         this.writeCapacityRecovery(id, recovery);
@@ -5777,31 +5804,59 @@ export class CodexConversationStore {
     })();
   }
   /** Read-only native retirement fence. The repository lifecycle owner supplies
-   * its current task identity and separately proves operator/session disposal. */
+   * its current task identity and separately proves operator/session disposal.
+   * Any operator-only recovery qualifies, with or without held queued commands:
+   * claimNext refuses every command until acknowledgeRecovery, which only an
+   * operator action reaches when automatic and capacity recovery are absent.
+   * Uncertain effects behind that recovery still need reconciliation before
+   * acknowledgement after restore. Native history, recovery flags and tool
+   * receipts are never changed here. */
   assertRepositoryTaskStopped(
-    record: import('./repository-workspaces.js').RepositoryWorkspace,
+    record: Readonly<
+      Pick<
+        import('./repository-workspaces.js').RepositoryWorkspace,
+        'conversationId' | 'directory' | 'binding'
+      >
+    >,
   ): void {
     if (!record.conversationId || !record.directory)
       throw Error('Stopped repository task identity unavailable');
     this.db.transaction(() => {
       const id = record.conversationId!;
       const state = this.read(id, record.binding);
+      const work = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(status='running'),0) AS running,COALESCE(MAX(status='queued'),0) AS queued FROM codex_commands WHERE conversation_id=? AND status IN ('queued','running')",
+        )
+        .get(id) as { running: number; queued: number };
+      const pendingTools = this.db
+        .prepare(
+          'SELECT tool_name FROM codex_tools WHERE conversation_id=? AND result_content IS NULL',
+        )
+        .all(id) as Array<{ tool_name: string | null }>;
       if (
         state.cwd !== record.directory ||
-        state.recovery ||
-        this.commands(id, record.binding).some(
-          (command) => command.status === 'queued' || command.status === 'running',
-        ) ||
+        work.running ||
+        (work.queued && !state.recovery) ||
         this.hasPreparedRepositoryTransitionHold(id, record.binding) ||
-        this.db
-          .prepare(
-            'SELECT 1 FROM codex_tools WHERE conversation_id=? AND result_content IS NULL LIMIT 1',
-          )
-          .get(id)
+        // Reviewed built-in reads have no effect to settle; others stay fenced.
+        pendingTools.some((tool) => !isIntrinsicRecoveryRead(tool.tool_name ?? ''))
       )
         throw Error('Repository task native work remains active or uncertain');
       this.assertNoPendingThreadDispatch(id, record.binding);
       this.assertNoPendingThreadOwnership(id, record.binding);
+      if (
+        state.recovery &&
+        this.db
+          .prepare(
+            'SELECT 1 FROM codex_conversations WHERE id=? AND automatic_recovery<>0 UNION ALL SELECT 1 FROM codex_capacity_recoveries WHERE conversation_id=? LIMIT 1',
+          )
+          .get(id, id)
+      )
+        throw Object.assign(
+          Error('Repository task native recovery can resume without operator acknowledgement'),
+          { code: 'native_recovery_unacknowledged' },
+        );
     })();
   }
   /** Native observation only; repository custody and current disposal authority
@@ -6793,6 +6848,7 @@ export class CodexConversationStore {
   close() {
     this.liveThreadStoreClosed = true;
     this.liveThreadObservers.clear();
+    this.hotReadStatements.clear();
     this.db.close();
   }
 }

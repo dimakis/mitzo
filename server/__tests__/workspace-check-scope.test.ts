@@ -6,9 +6,15 @@ import { realpathSync } from 'node:fs';
 import {
   invalidateWorkspaceChecks,
   registerWorkspaceMutationSource,
+  reuseCredentialCheck,
   reuseWorkspaceCheck,
   withWorkspaceCheckScope,
 } from '../workspace-check-scope.js';
+import {
+  newWorkspaceCheckTally,
+  withWorkspaceCheckTally,
+  workspaceCheckTallyFields,
+} from '../workspace-check-tally.js';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
 
 // Capture the listener the scope module registers for human permission waits.
@@ -223,4 +229,141 @@ it("checks again itself when another caller's cancellation ended the shared chec
     await second;
   });
   expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('verifies a credential once per request and identity, and again after a wait or in the next request', async () => {
+  const check = vi.fn(async () => {});
+  const tally = newWorkspaceCheckTally();
+  await withWorkspaceCheckTally(tally, () =>
+    withWorkspaceCheckScope(async () => {
+      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      const reused = await reuseCredentialCheck(
+        { account: 'personal', executable: 1 },
+        live(),
+        check,
+      );
+      expect(check).toHaveBeenCalledTimes(1);
+      // A reuse counts once, and only when the caller accepts it.
+      expect(tally.credentialChecksReused).toBe(0);
+      expect(reused.accept()).toBe(true);
+      expect(reused.accept()).toBe(true);
+      expect(tally.credentialChecksReused).toBe(1);
+      // A reuse the caller declines (stale by then) is never counted.
+      const declined = await reuseCredentialCheck(
+        { account: 'personal', executable: 1 },
+        live(),
+        check,
+      );
+      invalidateWorkspaceChecks();
+      expect(declined.accept()).toBe(false);
+      expect(tally.credentialChecksReused).toBe(1);
+      // Another identity (for example a replaced executable) verifies itself.
+      await reuseCredentialCheck({ account: 'personal', executable: 2 }, live(), check);
+      expect(check).toHaveBeenCalledTimes(2);
+      // A human permission wait can last minutes: verify again after it.
+      permissionWait.listener!();
+      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      expect(check).toHaveBeenCalledTimes(3);
+    }),
+  );
+  expect(workspaceCheckTallyFields(tally)).toMatchObject({
+    credentialChecks: 3,
+    credentialChecksReused: 1,
+  });
+  await withWorkspaceCheckScope(() =>
+    reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check),
+  );
+  expect(check).toHaveBeenCalledTimes(4);
+  // Outside a request scope every call verifies.
+  await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+  expect(check).toHaveBeenCalledTimes(5);
+});
+
+it('verifies a credential again once its result is older than the maximum age', async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    await reuseCredentialCheck({ id: 1 }, live(), check, 5_000);
+    clock.now = 5_000;
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toMatchObject({
+      reused: true,
+    });
+    expect(check).toHaveBeenCalledTimes(1);
+    clock.now = 5_001;
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toMatchObject({
+      reused: false,
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+});
+
+it("reports a reused result's validity at the moment the caller asks", async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    const own = await reuseCredentialCheck({ id: 3 }, live(), check, 5_000);
+    const reused = await reuseCredentialCheck({ id: 3 }, live(), check, 5_000);
+    expect(reused.reused).toBe(true);
+    expect(reused.stillValid()).toBe(true);
+    clock.now = 5_001;
+    expect(reused.stillValid()).toBe(false);
+    expect(own.stillValid()).toBe(true);
+    clock.now = 0;
+    invalidateWorkspaceChecks();
+    expect(reused.stillValid()).toBe(false);
+  });
+});
+
+it('does not reuse a shared check that outlived the age bound or was voided while waiting', async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+  const deferred = () => {
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => (release = resolve));
+    return { done, release };
+  };
+  for (const voidWhileWaiting of [
+    () => {
+      clock.now = 9_000; // a slow native check finishes long after the bound
+    },
+    () => {
+      permissionWait.listener!(); // a human wait settled meanwhile
+    },
+  ]) {
+    clock.now = 0;
+    const first = deferred();
+    const check = vi.fn().mockReturnValueOnce(first.done).mockResolvedValue(undefined);
+    await withWorkspaceCheckScope(async () => {
+      const owner = reuseCredentialCheck({ id: 2 }, live(), check, 5_000);
+      clock.now = 4_999;
+      const joined = reuseCredentialCheck({ id: 2 }, live(), check, 5_000);
+      voidWhileWaiting();
+      first.release();
+      await expect(owner).resolves.toMatchObject({ reused: false });
+      await expect(joined).resolves.toMatchObject({ reused: false });
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  }
+});
+
+it('never reuses a failed credential verification and is not voided by workspace writes', async () => {
+  let writes = 0;
+  const unregister = registerWorkspaceMutationSource(() => writes);
+  try {
+    const check = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error('signed out'))
+      .mockResolvedValue(undefined);
+    await withWorkspaceCheckScope(async () => {
+      await expect(reuseCredentialCheck({ id: 1 }, live(), check)).rejects.toThrow('signed out');
+      await reuseCredentialCheck({ id: 1 }, live(), check);
+      writes++;
+      await reuseCredentialCheck({ id: 1 }, live(), check);
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  } finally {
+    unregister();
+  }
 });

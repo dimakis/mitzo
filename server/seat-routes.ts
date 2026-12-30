@@ -28,6 +28,7 @@ import { seatMayUseProfile, SeatTelosItemError, type SeatTelosItems } from './se
 import type { SeatRotationService } from './seat-rotation.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
+import { withSpan } from './tracing.js';
 
 const log = createLogger('seat-routes');
 const seatParams = z.object({ id: z.string().min(1).max(80) });
@@ -73,6 +74,12 @@ export interface SeatRouteDeps {
   bindingDecided?(request: SeatBindingRequest): void;
   /** Automatic term rotation, once the prompt queue it moves check-ins in runs. */
   rotation?(): SeatRotationService | undefined;
+  /**
+   * Run one synchronous read over several seats with one shared live-runtime
+   * snapshot, in a span named `name` (seat-runtime-snapshot.ts), so the seat
+   * list computes the session overview once rather than once per seat.
+   */
+  runtimeScope?<T>(name: string, read: () => T): T;
 }
 
 /** The interactive operator login of this request (set by operatorAuth). */
@@ -82,6 +89,9 @@ function operatorLogin(res: Parameters<RequestHandler>[1]): AuthSession | null {
 }
 
 function summary(deps: SeatRouteDeps, id: string): SeatSummary {
+  return withSpan('seat.summary', {}, () => seatSummary(deps, id));
+}
+function seatSummary(deps: SeatRouteDeps, id: string): SeatSummary {
   const seat = deps.seats.seat(id);
   return {
     seat,
@@ -145,6 +155,24 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
     return res.status(502).json(error.toJSON());
   log.error('Seat request failed', { err: error, stage, code: 'seat_store_unavailable', seatId });
   return res.status(503).json({ status: 'failed', code: 'seat_store_unavailable', stage });
+}
+
+/**
+ * The 400 body for a seat input that fails its schema: the first issue as the
+ * message, its top-level `field`, and for a worker rotation policy the bounds
+ * the editor shows (the same details the store's own refusal carries).
+ */
+export function seatInvalidBody(error: z.ZodError) {
+  const issue = error.issues[0];
+  const field = typeof issue?.path[0] === 'string' ? issue.path[0] : undefined;
+  return {
+    status: 'refused' as const,
+    code: 'seat_invalid' as const,
+    message: issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'Invalid seat',
+    ...(field ? { field } : {}),
+    ...(field === 'workerRotation' ? { min: 50, max: 90 } : {}),
+    ...(field === 'workerRetirement' ? { min: 30, max: 7 * 24 * 60 } : {}),
+  };
 }
 
 /**
@@ -217,20 +245,14 @@ export function seatRouter(deps: SeatRouteDeps) {
     }
   };
   const invalid = (res: Parameters<RequestHandler>[1], error: z.ZodError) =>
-    res.status(400).json({
-      status: 'refused',
-      code: 'seat_invalid',
-      message: error.issues[0]
-        ? `${error.issues[0].path.join('.') || 'body'}: ${error.issues[0].message}`
-        : 'Invalid seat',
-    });
+    res.status(400).json(seatInvalidBody(error));
   /** Active seats in order; `?include=archived` adds archived seats after them. */
   router.get('/', (req, res) => {
     try {
       const includeArchived = req.query.include === 'archived';
-      res.json({
-        seats: deps.seats.seats({ includeArchived }).map((seat) => summary(deps, seat.id)),
-      });
+      const list = () =>
+        deps.seats.seats({ includeArchived }).map((seat) => summary(deps, seat.id));
+      res.json({ seats: deps.runtimeScope ? deps.runtimeScope('seat.list', list) : list() });
     } catch (error) {
       fail(res, error, 'seat_list');
     }
@@ -294,6 +316,17 @@ export function seatRouter(deps: SeatRouteDeps) {
           request,
         });
       let result: SeatBindingRequest['result'] = null;
+      // The chat came to hold the binding another way while the card waited:
+      // approving resolves the card instead of failing on the existing membership.
+      if (
+        body.data.decision === 'approve' &&
+        deps.seats.holdsBinding(request.seat, request.chatId, request.role)
+      ) {
+        const resolved = deps.seats.resolveAlreadyBound(request.id);
+        settled(resolved);
+        deps.changed?.(resolved.seat);
+        return res.json(resolved);
+      }
       if (body.data.decision === 'approve') {
         if (request.role === 'term') {
           const seat = deps.seats.seat(request.seat);
@@ -592,6 +625,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         status: rotation?.status(id) ?? null,
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
+        workerReceipts: deps.seats.workerRotationReceipts(id),
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
@@ -612,6 +646,23 @@ export function seatRouter(deps: SeatRouteDeps) {
       res.status(202).json(rotation.startNow(id, login));
     } catch (error) {
       fail(res, error, 'seat_rotation_start', id);
+    }
+  });
+  /** Cancel rotation (Needs you, worker held): supersedes the worker's open
+   * rotation and releases its hold at once. Operator only; never automatic. */
+  router.post('/:id/workers/:chatId/rotation/cancel', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const chatId = String(req.params.chatId ?? '');
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    if (!operatorLogin(res))
+      return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.json(rotation.cancelWorkerRotation(id, chatId));
+      deps.changed?.(id);
+    } catch (error) {
+      fail(res, error, 'worker_rotation_cancel', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

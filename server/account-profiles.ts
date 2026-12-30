@@ -16,6 +16,51 @@ import {
   readCodexModels,
   ModelDiscoveryError,
 } from './model-catalog.js';
+import { modelAcceptsImages, modelCatalogProviderImages } from './model-input-modality.js';
+
+const modalityLog = createLogger('account-profiles');
+
+/** Whether the bound account's selected model accepts image input blocks.
+ * Falls back to the reviewed allowlist when the account catalog is
+ * unavailable or no longer knows the account, so neither a catalog outage
+ * nor a mid-chat account removal silently drops images a text-only model
+ * must not see; unknown model ids still resolve conservatively text-only
+ * inside the allowlist. A missing selection is permissive (matching the
+ * composer): the account's default model applies and its modality has not
+ * been resolved yet, so the composer cannot reject an attachment it may
+ * still accept. Callers that already resolved an AccountProfiles instance
+ * pass it as `profiles` so this hot-path check does not reload the catalog
+ * per call. */
+export function modelAcceptsImagesForBinding(
+  binding: { accountId: string; provider?: string } | undefined,
+  model?: string,
+  profiles?: AccountProfiles,
+): boolean {
+  if (binding && model) {
+    try {
+      const loaded = profiles ?? loadAccountProfiles();
+      if (loaded.has(binding.accountId)) return loaded.modelAcceptsImages(binding.accountId, model);
+      modalityLog.warn('Account missing from the catalog for model modality; using allowlist', {
+        code: 'model_modality_account_unresolved',
+        stage: 'model_selection',
+        accountId: binding.accountId,
+        provider: binding.provider,
+      });
+    } catch (error) {
+      modalityLog.warn('Account catalog unavailable for model modality; using reviewed allowlist', {
+        code: 'model_modality_catalog_unavailable',
+        stage: 'model_selection',
+        accountId: binding.accountId,
+        causeType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  }
+  if (!model) return true;
+  return modelAcceptsImages(
+    { images: modelCatalogProviderImages(binding?.provider ?? 'anthropic-api') },
+    { id: model },
+  );
+}
 import { CredentialReferenceSchema, credentials } from './credentials.js';
 import { discoverOpenAIModels } from './openai-enrollment-models.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
@@ -31,7 +76,11 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { SessionRuntimeBindingV1Schema, type AccountBinding } from '@mitzo/protocol';
+import {
+  SessionRuntimeBindingV1Schema,
+  normalizeModelSpecId,
+  type AccountBinding,
+} from '@mitzo/protocol';
 import type { CodexAccountProfile } from './codex-account.js';
 import type { OrdinarySessionRuntimeCatalog } from './ordinary-session-runtime.js';
 
@@ -274,12 +323,37 @@ function routingRevision(profile: z.infer<typeof Profile>): string {
     .digest('hex');
 }
 
+/** Resolve one model's image-input capability for a profile. An operator
+ * declaration on the model itself wins; otherwise the declaration for the same
+ * id on the configured profile applies. Discovery replaces the configured model
+ * list and carries no declaration, so without this fallback an operator-declared
+ * modality would be silently dropped as soon as discovery runs. */
+function profileModelAcceptsImages(
+  profile: { provider: string; models: { id: string; inputModalities?: unknown }[] },
+  model: { id: string; inputModalities?: unknown },
+): boolean {
+  const inputModalities =
+    model.inputModalities ??
+    profile.models.find((candidate) => candidate.id === model.id)?.inputModalities;
+  return modelAcceptsImages(
+    { images: modelCatalogProviderImages(profile.provider) },
+    { id: model.id, inputModalities },
+  );
+}
+
 function supportedModels(profile: z.infer<typeof Profile>, models: z.infer<typeof CatalogModel>[]) {
   // API sessions always expose tools. Nano models reject requests that include
   // tool_search, so reject both current and dated aliases before execution.
-  return profile.provider === 'openai' && !profile.connection
-    ? models.filter((model) => !/(?:^|-)nano(?:$|-)/i.test(model.id))
-    : models;
+  const admitted =
+    profile.provider === 'openai' && !profile.connection
+      ? models.filter((model) => !/(?:^|-)nano(?:$|-)/i.test(model.id))
+      : models;
+  // Publish the model's resolved image-input capability beside its id so the
+  // composer can gate attachments without re-deriving modality client-side.
+  return admitted.map((model) => ({
+    ...model,
+    inputImages: profileModelAcceptsImages(profile, model),
+  }));
 }
 
 function withDiscoveryDeadline<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -439,6 +513,11 @@ export class AccountProfiles {
                   ),
                 }
               : {}),
+            // Publish the resolved image-input capability beside the id, the
+            // same derivation the catalog uses, so the composer gates
+            // attachments for local Claude/Vertex/API chats without
+            // re-deriving modality client-side.
+            inputImages: profileModelAcceptsImages(profile, model),
           })),
           modelDiscovery: {
             source: discovered?.models ? ('cached' as const) : ('configured' as const),
@@ -451,6 +530,29 @@ export class AccountProfiles {
   }
 
   ordinaryLocalCodexInventory() {
+    // One shared projection for both billing classes, so a future catalog
+    // field cannot silently appear on one branch only. The strict capability
+    // inventory admits model identity, thinking metadata and the resolved
+    // image-input flag: the composer and the server gate image attachments
+    // on this one derived value. Operator-declared inputModalities never
+    // cross the boundary; the derived flag carries their effect.
+    const projectModel = (
+      model: {
+        id: string;
+        label: string;
+        reasoningEfforts?: string[];
+        defaultReasoningEffort?: string;
+      },
+      inputImages: boolean,
+    ) => ({
+      id: model.id,
+      label: model.label,
+      ...(model.reasoningEfforts ? { reasoningEfforts: model.reasoningEfforts } : {}),
+      ...(model.defaultReasoningEffort
+        ? { defaultReasoningEffort: model.defaultReasoningEffort }
+        : {}),
+      inputImages,
+    });
     const subscriptions = this.ordinaryLocalCodexAccounts().map((account) => {
       const profile = this.profiles.find((candidate) => candidate.id === account.accountId)!;
       const discovered = cachedModels(JSON.stringify(profile));
@@ -459,7 +561,9 @@ export class AccountProfiles {
         account: { accountId, provider, profileRevision },
         planType,
         label: profile.label,
-        models: structuredClone(discovered?.models ?? profile.models),
+        models: structuredClone(discovered?.models ?? profile.models).map((model) =>
+          projectModel(model, profileModelAcceptsImages(profile, model)),
+        ),
         modelDiscovery: {
           source: discovered?.models ? ('cached' as const) : ('configured' as const),
           stale: !!discovered?.error,
@@ -473,6 +577,8 @@ export class AccountProfiles {
           ...this.ordinaryApiInventory().map((account) => ({
             ...account,
             planType: 'api' as const,
+            // supportedModels already resolved each model against its profile.
+            models: account.models.map((model) => projectModel(model, model.inputImages)),
           })),
         ]
       : subscriptions;
@@ -1214,6 +1320,32 @@ export class AccountProfiles {
       ?.models.find((candidate) => candidate.id === model);
     if (!entry?.reasoningEfforts?.includes(reasoningEffort))
       throw new Error('Thinking level unavailable for this model');
+  }
+
+  /** Whether the account's selected model accepts image input blocks. A model
+   * missing from the catalog falls back to the shared reviewed allowlist (the
+   * API can report a full id for an alias selection, which the catalog lists
+   * under its alias); a model unknown to both is conservatively text-only.
+   * `resolve` owns the model-availability refusal, so this answers capability,
+   * not existence. A legacy spec's `:effort` suffix is stripped the same way
+   * the server parses model specs, so a raw spec selection resolves like its
+   * parsed model. */
+  /** Whether the account id resolves to a configured profile. */
+  has(accountId: string): boolean {
+    return this.profiles.some((profile) => profile.id === accountId);
+  }
+
+  modelAcceptsImages(accountId: string, model?: string): boolean {
+    const profile = this.profiles.find((p) => p.id === accountId);
+    if (!profile || !model) return false;
+    const models = supportedModels(
+      profile,
+      cachedModels(JSON.stringify(profile))?.models ?? profile.models,
+    );
+    const entry =
+      models.find((candidate) => candidate.id === model) ??
+      models.find((candidate) => candidate.id === normalizeModelSpecId(model));
+    return entry?.inputImages ?? profileModelAcceptsImages(profile, { id: model });
   }
 
   resume(binding: AccountBinding): AccountBinding {

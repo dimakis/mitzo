@@ -27,6 +27,7 @@ import {
   AUTH_LOST_EVENT,
 } from '../lib/api-fetch';
 import { createChatDraft, getChatDraft, saveChatDraft } from '../lib/chat-drafts';
+import { chatStorage } from '../lib/large-chat-storage';
 import { createBrowserId } from '../lib/browser-crypto';
 import { createConversationJoiningApplicationOwner } from '../lib/conversation-joining-application-owner';
 import { useConversationPresentation } from '../hooks/useConversationPresentation';
@@ -356,6 +357,15 @@ function useSharedConversation({
       if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
   }, [owner, api, sourceConversationId, clientId, authScope, getVerifiedAuthScope, attempt]);
+  // A setup refused only because saved chats had not loaded finishes by itself
+  // once they have. Other refusals keep their explicit Refresh.
+  const setupFailed = !!association.error;
+  useEffect(() => {
+    if (!setupFailed || chatStorage.loaded) return;
+    return chatStorage.subscribe(() => {
+      if (chatStorage.loaded) setAttempt((n) => n + 1);
+    });
+  }, [setupFailed]);
   const presentation = useConversationPresentation({
     api: api.collaborations,
     collaborationId: association.begun ? (association.group ?? null) : null,

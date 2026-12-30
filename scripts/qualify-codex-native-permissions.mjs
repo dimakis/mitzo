@@ -53,13 +53,14 @@ const developerGit = (() => {
 const binary = process.argv[2];
 assert.ok(binary && isAbsolute(binary), 'Supply the pinned executable absolute path');
 const digest = createHash('sha256').update(readFileSync(binary)).digest('hex');
-assert.equal(digest, 'fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42');
+assert.equal(digest, '0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532');
 const root = mkdtempSync(join(tmpdir(), 'mitzo-native-enforcement-'));
 const home = join(root, 'private-home');
 const workspace = join(root, 'work');
 const extra = join(root, 'extra');
 const secrets = join(home, 'credentials');
-// Upstream 0.171.0 isolates helper cleanup by OS; legacy tmp/arg0 stays unused.
+// Upstream isolates helper cleanup by OS (since 0.171.0; unchanged in the 0.178.0
+// arg0/src/lib.rs); legacy tmp/arg0 stays unused.
 const runtime = join(home, 'tmp', 'arg0-macos');
 const osTemp = join(root, 'os-temp');
 const credentialChild = join(secrets, 'child');
@@ -214,7 +215,7 @@ const env = {
 };
 const version = spawnSync(binary, ['--version'], { env, encoding: 'utf8' });
 assert.equal(version.status, 0);
-assert.equal(version.stdout.trim(), 'codex-cli 0.171.0');
+assert.equal(version.stdout.trim(), 'codex-cli 0.178.0');
 // Its own process group, so cleanup can retire commands it started as well.
 const child = spawn(binary, ['app-server', '--listen', 'stdio://'], {
   cwd: workspace,

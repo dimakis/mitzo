@@ -11,7 +11,7 @@ import {
   type ClaudeLoginAttempt,
 } from '../lib/claude-account-api';
 import { invalidateSymposiumAccountCatalog } from '../lib/symposium-account-catalog';
-import { createChatDraft, saveChatDraft } from '../lib/chat-drafts';
+import { chatDraftStorageKey, createChatDraft, saveChatDraft } from '../lib/chat-drafts';
 import { chatStorage } from '../lib/large-chat-storage';
 import { createBrowserId } from '../lib/browser-crypto';
 import { getConnectionsAccess } from '../lib/connections-access-api';
@@ -365,7 +365,7 @@ export function ClaudeAccountConnection({ accountId: selectedAccountId }: { acco
         runtimeSelection,
       };
       if (!saveChatDraft(draft)) throw Error('Draft storage unavailable');
-      await chatStorage.flush();
+      await chatStorage.flush(chatDraftStorageKey(draft.id));
       if (mounted.current && generation === version.current)
         navigate(`/chat?draft=${encodeURIComponent(draft.id)}`);
     } catch {

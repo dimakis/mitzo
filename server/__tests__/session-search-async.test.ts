@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readdirSync, statSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Database } from 'better-sqlite3';
 
 const stores: EventStore[] = [];
 const roots: string[] = [];
@@ -50,6 +51,31 @@ it('indexes newly appended events and rechecks current session visibility', asyn
   ]);
   store.hideSession('second');
   expect(await store.searchSessionsAsync('new-result')).toEqual([]);
+});
+
+it('finds an edited message by its new wording only, also when it was indexed before the edit', async () => {
+  const store = fixture();
+  store.append('first', 'user_message', { messageId: 'waiting', text: 'original-wording' });
+  store.append('second', 'user_message', { messageId: 'waiting', text: 'original-wording other' });
+  const found = async (query: string) => {
+    const hits = await store.searchSessionsAsync(query);
+    expect(hits).toEqual(store.searchSessions(query));
+    return hits.map((hit) => [hit.sessionId, hit.snippet]);
+  };
+  expect(await found('original-wording')).toHaveLength(2);
+  for (const text of ['second-wording', 'third-wording']) {
+    // As the edit does it: the stored message changes and an event names it.
+    (store as unknown as { db: Database }).db
+      .prepare(
+        `UPDATE events SET payload=json_set(payload,'$.text',?)
+         WHERE session_id='first' AND json_extract(payload,'$.messageId')='waiting'`,
+      )
+      .run(text);
+    store.append('first', 'ordinary_command_edited', { messageId: 'waiting', text });
+    expect(await found(text)).toEqual([['first', text]]);
+  }
+  expect(await found('second-wording')).toEqual([]);
+  expect(await found('original-wording')).toEqual([['second', 'original-wording other']]);
 });
 
 it('recovers a stopped process cache, preserves live owners, and awaits disposal', async () => {

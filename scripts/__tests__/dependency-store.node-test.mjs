@@ -25,6 +25,7 @@ import {
   restoreSharedCache,
   restoreDependencySet,
   pruneDependencyStore,
+  sharedCacheKinds,
 } from '../lib/dependency-store.mjs';
 
 const roots = [];
@@ -306,6 +307,63 @@ it('selects the newest shared toolchain for the task toolchain specification', a
     }),
     { status: 'miss' },
   );
+});
+
+it('keeps one cargo registry and two Rust toolchains keyed by version and host', async () => {
+  const f = await fixture();
+  assert.deepEqual(sharedCacheKinds, [
+    'toolchains',
+    'node-gyp',
+    'npm-cache',
+    'cargo-registry',
+    'rust-toolchain',
+  ]);
+  const publish = async (kind, key, selector, now) => {
+    const source = join(f.cwd, '.mitzo-devtools', `${kind}-${now}`);
+    await mkdir(join(source, 'bin'), { recursive: true });
+    await writeFile(join(source, 'bin', 'cargo'), key);
+    return publishSharedCache({ store: f.store, kind, key, selector, source, now });
+  };
+  const [first, second, third] = ['1.95.0', '1.96.0', '1.96.1'].map(
+    (version) => `${version}-aarch64-apple-darwin`,
+  );
+  await publish('rust-toolchain', first, '1.95.0', 1);
+  await publish('rust-toolchain', second, 'stable', 2);
+  assert.deepEqual((await publish('rust-toolchain', third, '1.96.1', 3)).removed, [first]);
+  // Directory-shaped keys only: no ledger names, traversal or bare channels.
+  for (const [key, selector] of [
+    ['usage.json', undefined],
+    ['../1.96.1', undefined],
+    ['stable', undefined],
+    [third, 'Stable/x'],
+  ])
+    await assert.rejects(publish('rust-toolchain', key, selector, 4), {
+      code: 'invalid_shared_cache',
+    });
+  const target = join(f.target, '.mitzo-devtools/rust');
+  await mkdir(target, { recursive: true });
+  for (const [selector, key] of [
+    ['1.96.1', third],
+    ['stable', second],
+  ]) {
+    assert.deepEqual(
+      await restoreSharedCache({
+        store: f.store,
+        kind: 'rust-toolchain',
+        selector,
+        target,
+        replace: true,
+      }),
+      { status: 'hit', key },
+    );
+    assert.equal(await readFile(join(target, 'bin/cargo'), 'utf8'), key);
+  }
+  await publish('cargo-registry', 'a'.repeat(64), undefined, 1);
+  const registry = await publish('cargo-registry', 'b'.repeat(64), undefined, 2);
+  assert.deepEqual(registry.removed, ['a'.repeat(64)]);
+  await assert.rejects(publish('cargo-registry', third, undefined, 3), {
+    code: 'invalid_shared_cache',
+  });
 });
 
 it('reports an unexpected shared clone failure instead of failing setup', async () => {

@@ -6,7 +6,11 @@ import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 import express from 'express';
 import request from 'supertest';
-import { ConnectionStore, RevisionConflictError } from '../connections-store.js';
+import {
+  ConnectionStore,
+  RevisionConflictError,
+  onGithubRepositoryScopeExtended,
+} from '../connections-store.js';
 import { ConnectionsService } from '../connections-service.js';
 import { createConnectionsRouter } from '../connections-router.js';
 
@@ -240,6 +244,51 @@ describe('GitHub repository scope', () => {
       ),
     ).rejects.toThrow('Operator logged out');
     expect(store.get(connection.id)).toEqual(connection);
+  });
+
+  it('notifies the scope listener after an addition commits, and a failing listener never undoes it', () => {
+    const { store, connection } = fixture();
+    const seen: unknown[] = [];
+    onGithubRepositoryScopeExtended((change) => {
+      // The change is committed before the listener runs.
+      seen.push({ change, revision: store.get(change.connectionId)!.revision });
+      throw new Error('listener failed');
+    });
+    cleanups.push(() => onGithubRepositoryScopeExtended(undefined));
+    const updated = store.extendGithubRepositories(
+      connection.id,
+      connection.revision,
+      ['dimakis/mgmt', 'dimakis/mitzo'],
+      'operator',
+      'pr_watch_coverage',
+    );
+    expect(updated.revision).toBe(connection.revision + 1);
+    expect(seen).toEqual([
+      {
+        change: {
+          connectionId: connection.id,
+          fromRevision: connection.revision,
+          toRevision: connection.revision + 1,
+          repository: 'dimakis/mitzo',
+          route: 'pr_watch_coverage',
+        },
+        revision: connection.revision + 1,
+      },
+    ]);
+    // The audit trail PR Watch re-pins against.
+    expect(store.audit(connection.id).at(-1)).toMatchObject({
+      revision: connection.revision + 1,
+      operation: 'github_repository',
+      outcome: 'added',
+    });
+    // An unchanged scope is no change: no revision, no notification.
+    store.extendGithubRepositories(
+      connection.id,
+      updated.revision,
+      ['dimakis/mgmt', 'dimakis/mitzo'],
+      'operator',
+    );
+    expect(seen).toHaveLength(1);
   });
 
   it('refuses scope removal or multiple additions in the atomic store operation', () => {

@@ -4,7 +4,7 @@ Status: accepted contract spike for Telos outcome `11241b89c0aac3df`.
 
 ## Supported protocol
 
-The ordinary OpenShell runtime is pinned by `docs/spikes/openshell-codex/runtime-codex-version` (currently `codex-cli 0.171.0`). On 20 November 2026 the current fixture was regenerated offline from the checksum-qualified official macOS ARM64 binary. The search approval and lifecycle fields below are unchanged from 0.160.0; the obsolete `currentTime/read` request is absent. This qualifies the schema without claiming a deployed image upgrade. Host validation and the lifecycle probe read the same pin. The runtime builder automatically regenerates the stable `app-server-contract.json` fixture from the built image without networking.
+The ordinary OpenShell runtime is pinned by `docs/spikes/openshell-codex/runtime-codex-version` (currently `codex-cli 0.178.0`). On 23 December 2026 the current fixture was regenerated offline from the checksum-qualified official macOS ARM64 binary. The search approval and lifecycle fields below are unchanged from 0.171.0 and 0.160.0; the obsolete `currentTime/read` request remains absent. This qualifies the schema without claiming a deployed image upgrade. Host validation and the lifecycle probe read the same pin. The runtime builder automatically regenerates the stable `app-server-contract.json` fixture from the built image without networking.
 The host launcher runs `codex --version` and refuses to start if the executable
 does not match that exact reviewed version. The lifecycle probe performs the
 same check before opening app-server stdio.

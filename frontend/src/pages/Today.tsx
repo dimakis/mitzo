@@ -14,6 +14,7 @@ import { SessionContextUsage } from '../components/SessionContextUsage';
 import { useSessionDisplay } from '../hooks/useSessionDisplay';
 import { apiFetch } from '../lib/api-fetch';
 import { WorkspacePageHeading } from '../components/WorkspacePageHeading';
+import { markBootMilestone } from '../lib/boot-milestones';
 
 const BRIEFING_REFRESH_MS = 60_000;
 interface Briefing {
@@ -42,6 +43,12 @@ export function Today() {
     const timer = window.setInterval(() => setNow(new Date()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
+  // Usable: the recent chats have rendered (the frame after the list commits).
+  useEffect(() => {
+    if (loading || sessionsError) return;
+    const frame = requestAnimationFrame(() => markBootMilestone('usable'));
+    return () => cancelAnimationFrame(frame);
+  }, [loading, sessionsError]);
   const today = localDate(now);
   const briefingResult = briefingState.date === today ? briefingState.result : null;
   useEffect(() => {

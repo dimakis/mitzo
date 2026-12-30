@@ -18,6 +18,8 @@ const rotation = (patch: Partial<SeatRotation> = {}): SeatRotation => ({
   id: 'r1',
   handoverId: 'h-1a2b3c4d',
   seat: 'mitzo',
+  subject: 'term',
+  subjectChatId: null,
   fromTerm: 4,
   fromChatId: 'fcc83bb0',
   trigger: 'context',

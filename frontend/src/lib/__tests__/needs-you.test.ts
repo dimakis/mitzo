@@ -33,6 +33,12 @@ describe('not enough disk', () => {
     expect(entries).toHaveLength(2);
     expect(withDiskEntry([approval()], { ...below, belowFloor: false }, now)).toHaveLength(1);
     expect(withDiskEntry([approval()], null, now)).toHaveLength(1);
+    const low = { ...below, freeBytes: 31 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+    expect(withDiskEntry([approval()], low, now)[0]).toMatchObject({
+      id: 'disk:low',
+      asked: 'Disk space is low: 31 GB free',
+      target: '/disk',
+    });
   });
 
   it('keeps the seat view’s own disk row first and never adds a second', () => {
@@ -158,6 +164,31 @@ describe('entryFromNotification (seat store unavailable)', () => {
       target: '/inbox?item=proposal.md',
       respond: null,
     });
+  });
+
+  it('keeps a question whose card expired as unanswered, without a deadline', () => {
+    const base = approvalFixture();
+    const question = approvalFixture({
+      kind: 'question',
+      resolvedAt: now - 1,
+      resolution: 'expired',
+      unanswered: true,
+      request: {
+        ...base.request!,
+        questions: [
+          { id: 'q', question: 'Who fixes it?', header: '', options: [], multiSelect: false },
+        ],
+      },
+    });
+    const entry = entryFromNotification(question, new Map());
+    expect(entry).toMatchObject({ kind: 'question', asked: 'Who fixes it?', unanswered: true });
+    expect(entry.expiresAt).toBeUndefined();
+    expect(
+      entryFromSeatItem(
+        { ...seatItemFixture(now), kind: 'question', unanswered: true, expiresAt: null },
+        new Map(),
+      ),
+    ).toMatchObject({ kind: 'question', unanswered: true });
   });
 
   it('excerpts the request input on one bounded line', () => {

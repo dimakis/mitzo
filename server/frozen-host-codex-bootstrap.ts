@@ -674,8 +674,10 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
           current();
           stage = 'workspace_check';
           strictVoid(
-            await observeLocalCodexPhase('workspace_check', () =>
-              Reflect.apply(workspaceCurrent, this.owners, [expected, signal]),
+            await observeLocalCodexPhase(
+              'workspace_check',
+              () => Reflect.apply(workspaceCurrent, this.owners, [expected, signal]),
+              signal,
             ),
           );
           current();
@@ -851,10 +853,15 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
         const revalidate = async () => {
           current();
           strictVoid(
-            await Reflect.apply(
-              full.value,
-              ownedLogin,
-              loginReferences.assertCredentialCurrent ? [signal] : [],
+            await observeLocalCodexPhase(
+              'workspace_credential_proof',
+              () =>
+                Reflect.apply(
+                  full.value,
+                  ownedLogin,
+                  loginReferences.assertCredentialCurrent ? [signal] : [],
+                ),
+              signal,
             ),
           );
           current();
@@ -870,7 +877,13 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
             assertCurrentSync: Object.freeze(current),
             revalidate: Object.freeze(revalidate),
           });
-          strictVoid(await Reflect.apply(physical, undefined, [owner]));
+          strictVoid(
+            await observeLocalCodexPhase(
+              'workspace_physical_read',
+              () => Reflect.apply(physical, undefined, [owner]),
+              signal,
+            ),
+          );
           current();
           await revalidate();
           current();

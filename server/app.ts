@@ -37,8 +37,9 @@ import {
   hasPersistentRevocationAuthority,
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
+  newestOperatorSession,
 } from './auth.js';
-import { createApplicationPrMonitor } from './pr-monitor-application.js';
+import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import { setPrStatusSource } from './pr-status-tool.js';
 import {
@@ -63,7 +64,11 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
+import {
+  getSessionPrompts,
+  getSessionPromptStore,
+  peekSessionPrompts,
+} from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -90,6 +95,7 @@ import {
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   retryOwnedVertexFailedTurn,
 } from './ordinary-local-vertex-queue.js';
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
@@ -153,10 +159,10 @@ import {
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
 import {
+  mergeQueueKey,
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
-  type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
@@ -197,24 +203,34 @@ import { createHostBackupService } from './backup/host.js';
 import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
+import { createNeedsYouChatProgress } from './needs-you-chat-progress.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
+import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
+import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
-import { needsYouView } from './seat-needs-you.js';
 import {
   createSeatPrFeed,
-  mergeReadyItems,
-  withWorkerRuntime,
   MERGE_READY_EVIDENCE_MS,
   type SeatChatRuntimeSource,
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { MessageReactionsStore } from './message-reactions-store.js';
+import { messageReactionContext } from './message-reactions-context.js';
+import { messageReactionsRouter } from './message-reactions-routes.js';
+import { setMessageTurnSink } from './message-turn-binding.js';
+import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { sessionSeatRetired } from './seat-retired-chats.js';
+import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
+import { createSeatRuntimeViews } from './seat-runtime-views.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
@@ -346,23 +362,36 @@ import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-sel
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
 import {
+  isLocalCodexLaunchProvider,
   qualifySessionLaunchConfig,
   qualifyTelosSessionLaunchConfig,
   prepareTelosSessionSettings,
 } from './session-launch-runtime.js';
-import { createSessionLaunchRouter } from './session-launch-routes.js';
+import { createSessionLaunchRouter, withOperatorLaunchAuthority } from './session-launch-routes.js';
+import { SESSION_LAUNCH_OWNER } from './session-launch-defaults.js';
+import {
+  ReviewerLifecycle,
+  installReviewerAutoStart,
+  reviewerNoticeWake,
+} from './reviewer-auto-start.js';
+import {
+  recordReviewerAutoStartNotification,
+  resolveReviewerAutoStartNotification,
+} from './notification-center.js';
 import { createSymposiumProfileProposalRouter } from './symposium-profile-proposal-routes.js';
 import {
   readCodexQueue,
   getCodexRuntime,
   getCodexConversationStore,
   waitForCodexRuntimeBySessionId,
-  readCodexQueueOverview,
+  readEditableCodexQueueOverview,
+  editCodexQueuedCommand,
   cancelCodexQueuedCommand,
   stopCodexCapacityRecovery,
   readCodexCapacityRecovery,
 } from './codex-chat-session.js';
 import { createCodexQueueRouter } from './codex-queue-routes.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
@@ -452,6 +481,7 @@ import {
   renameSessionById,
   startChat,
   stopChat,
+  stopOrdinaryChat,
   sendToChat,
   continueOwnedLocalCodexQueue,
   AVAILABLE_MODELS,
@@ -489,8 +519,13 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
-import { getLocalCommit, isUpdateAvailable } from './git-version.js';
-import { requestPerformance, mountObservedRouter } from './request-performance.js';
+import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
+import {
+  CLIENT_ATTRIBUTION_ACCEPTED_HEADER,
+  CLIENT_ATTRIBUTION_HEADER,
+  requestPerformance,
+  mountObservedRouter,
+} from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
   resolvePending,
@@ -639,12 +674,17 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        `Content-Disposition, ${CLIENT_BUILD_HEADER}, ${CLIENT_ATTRIBUTION_ACCEPTED_HEADER}`,
+      );
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent',
+        `Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent, ${CLIENT_ATTRIBUTION_HEADER}`,
       );
+      // The native client sends its attribution header only while this says it may.
+      res.setHeader(CLIENT_ATTRIBUTION_ACCEPTED_HEADER, '1');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       // Cache transport permission, not authentication or API responses.
       if (req.method === 'OPTIONS') res.setHeader('Access-Control-Max-Age', '600');
@@ -1012,11 +1052,27 @@ export const notificationCenter = new NotificationCenter(
     configured: apnsConfigured,
     devices: () => pushTokens().length,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    chatProgress: createNeedsYouChatProgress(eventStore),
   },
 );
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
 setNotificationCenter(notificationCenter);
 if (process.env.NODE_ENV !== 'test') notificationCenter.start();
+/** An archived or deleted chat (all chats without an ID) no longer waits on the
+ * operator. The chat is already removed: a failure here leaves stale Needs you
+ * rows the operator can dismiss, so report it rather than fail the removal. */
+function clearUnansweredQuestions(sessionId?: string): void {
+  try {
+    notificationCenter.clearUnanswered(sessionId);
+  } catch (error) {
+    log.warn('Unanswered questions not cleared for a removed chat', {
+      stage: 'notification_unanswered_clear',
+      code: 'unanswered_clear_failed',
+      sessionId,
+      errorType: error instanceof Error ? error.name : 'non-Error',
+    });
+  }
+}
 
 export function setUpdateBroadcast(fn: () => void) {
   onUpdateAvailable = fn;
@@ -1058,6 +1114,12 @@ app.get('/api/version', (_req, res) =>
 app.post('/api/version/check', authMiddleware, async (_req, res) => {
   await runUpdateCheck();
   res.json({ updateAvailable });
+});
+
+// The iOS app asks whether its bundled build is older than this release.
+app.get('/api/version/client', authMiddleware, async (req, res) => {
+  const client = typeof req.query.sha === 'string' ? req.query.sha : '';
+  res.json({ status: await clientBuildStatus(client, startupCommit), server: startupCommit });
 });
 
 app.post('/api/permission/:permId/respond', (req, res) => {
@@ -1456,6 +1518,108 @@ const sessionLaunchController = initializeSessionLaunches(
       prepareSettings: prepareTelosSessionSettings,
     }),
 );
+// A live turn that stops reaches Needs you and, while a login is current, the
+// chat whose StartSession proposal started it (9 Dec 2026, 00:39 incident).
+// The server entry installs it on chat.ts; dependencies resolve lazily.
+export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
+  launches: () => sessionLaunchController.launches.store,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  // The store, not the service: shutdown stops dispatch before it interrupts
+  // live turns, and a wake queued then is delivered after the restart.
+  prompts: () => getSessionPromptStore(),
+});
+// Read-only cross-family reviewers that seat workers start without a card, and
+// the proposer notice for reviewer cards that never start (17 Dec 2026).
+// Sources resolve lazily; the sweep starts with the seat runtime.
+const reviewerLifecycle = new ReviewerLifecycle({
+  launches: sessionLaunchController.launches,
+  owner: SESSION_LAUNCH_OWNER,
+  withAuthority: withOperatorLaunchAuthority,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  // The store, as for stoppedChatFollowUp: a notice queued during shutdown is
+  // delivered after the restart.
+  wake: (raw, auth) => reviewerNoticeWake(getSessionPromptStore())(raw, auth),
+  fyi: recordReviewerAutoStartNotification,
+  resolveFyi: resolveReviewerAutoStartNotification,
+  state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
+  verdict: (reviewer, proposer) =>
+    eventStore.agentCommunication.verdictDelivery(reviewer, proposer),
+  seatPolicy: (seatId) => seatStore.seat(seatId).reviewerAutoStart,
+  proposerLogin: (chatId) => {
+    const id = registry.findBySessionId(chatId)?.session.ordinaryRuntimeOwner?.authSessionId;
+    return id ? authenticatedOperatorSession(id) : undefined;
+  },
+  stop: (chatId) => {
+    const found = registry.findBySessionId(chatId);
+    if (!found) return;
+    if (found.session.ordinaryRuntimeOwner?.sdkTurns) stopOrdinaryChat(found.clientId);
+    else stopChat(found.clientId);
+  },
+  changed: (sessionId) => sessionLaunchController.changed(sessionId),
+});
+installReviewerAutoStart({
+  eligibility: {
+    // The seat store is created later in this module; read it at decision time.
+    get seats() {
+      return seatStore;
+    },
+    launches: sessionLaunchController.launches.store,
+    provider: (chatId) => {
+      const binding = eventStore.getSession(chatId)?.accountBinding;
+      return binding && typeof binding.provider === 'string' ? binding.provider : undefined;
+    },
+    codexProvider: isLocalCodexLaunchProvider,
+  },
+  lifecycle: reviewerLifecycle,
+  reviewerOf: (chatId) => sessionLaunchController.launches.store.reviewerByChild(chatId),
+});
+// A peer message reported queued that then fails (or becomes unknown) owes its
+// sender a wake (17 Dec 2026, 22:24 incident), recorded with the receipt. The
+// same Mitzo notice queue as above delivers it once a login is current.
+const agentMessageOutcomeNotices = createAgentMessageOutcomeNotices({
+  owed: (after) => eventStore.agentCommunication.owedSenderNotices(after),
+  settle: (messageId, outcome) =>
+    eventStore.agentCommunication.settleSenderNotice(messageId, outcome),
+  alreadyQueued: (requestId) => getSessionPrompts().store.hasRequest(requestId),
+  senderClosed: (id) => getSessionPrompts().store.isSessionClosed(id),
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (message) => {
+    const { operatorAuthSessionId } = eventStore.agentCommunication.forHost(message.messageId);
+    const retained = authenticatedOperatorSession(operatorAuthSessionId);
+    if (retained) return retained;
+    // The same operator may have signed in again since the send; use the
+    // sender chat's current owner login only when it is that operator.
+    const owner = registry.findBySessionId(message.senderConversationId)?.session
+      .ordinaryRuntimeOwner?.authSessionId;
+    return owner && ordinaryOperatorOwnsConversation(operatorAuthSessionId, owner)
+      ? authenticatedOperatorSession(owner)
+      : undefined;
+  },
+  wake: (raw, auth, aboutSessionId) => {
+    getSessionPrompts().store.notice(raw, auth, aboutSessionId);
+  },
+});
+/** Installed once by the server entry (like stoppedChatFollowUp), so importing
+ * this module starts no timer or store subscription. */
+export function installAgentMessageOutcomeNotices(): () => void {
+  const reconcile = () => {
+    // The notice queue starts with the server; owed notices simply wait for it.
+    if (peekSessionPrompts()) agentMessageOutcomeNotices.reconcile();
+  };
+  const unsubscribe = eventStore.agentCommunication.onSenderNoticeOwed(reconcile);
+  // Startup recovery owes notices before this owner exists, and a login can
+  // return later: one indexed read per minute retries whatever is still owed.
+  const first = setTimeout(reconcile, 30_000);
+  const every = setInterval(reconcile, 60_000);
+  first.unref?.();
+  every.unref?.();
+  return () => {
+    unsubscribe();
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,
@@ -1476,6 +1640,8 @@ mountObservedRouter(
         ? { title: session.summary || 'Originating chat' }
         : undefined;
     },
+    reviewerCardEnded: (record, outcome, auth) =>
+      reviewerLifecycle.cardEnded(record, outcome, auth),
   }),
 );
 mountObservedRouter(
@@ -3731,6 +3897,27 @@ mountObservedRouter(
   }),
 );
 
+/** Reported once until it recovers: the list is still served, unflagged. */
+let seatRetiredUnavailable = false;
+/** Former seat terms and retired workers, for the chat list's Show retired filter. */
+function listedSeatRetired(chatId: string, lastActivityAt: number | null) {
+  try {
+    const seatRetired = sessionSeatRetired(seatStore, chatId, lastActivityAt);
+    seatRetiredUnavailable = false;
+    return seatRetired ? { seatRetired } : {};
+  } catch (error) {
+    if (!seatRetiredUnavailable)
+      log.warn('Seat retirement unavailable for the chat list; listing chats unflagged', {
+        stage: 'session_list',
+        code: 'seat_retired_unavailable',
+        chatId,
+        err: error,
+      });
+    seatRetiredUnavailable = true;
+    return {};
+  }
+}
+
 app.get('/api/sessions', async (req, res) => {
   const offset = Math.max(0, parseInt(req.query.offset as string) || 0);
   const limit = Math.min(Math.max(1, parseInt(req.query.limit as string) || 20), 100);
@@ -3791,15 +3978,13 @@ app.get('/api/sessions', async (req, res) => {
             readSessionModelSelection(eventStore, s.id),
           ),
           numTurns: meta?.numTurns,
+          ...listedSeatRetired(s.id, meta ? (meta.lastSpeakerAt ?? meta.lastStateChange) : null),
           ...sessionRuntimeIdentity(eventStore, meta),
           closedBy: meta?.closedBy ?? undefined,
           ...sessionConversationNavigation(
             eventStore,
             s.id,
-            () =>
-              sessionLaunchController.launches.store
-                .forSession(s.id, 'user')
-                .find((record) => record.childSessionId === s.id)?.sourceSessionId,
+            () => launchRequester(sessionLaunchController.launches.store, s.id),
             readWork,
           ),
         };
@@ -3846,11 +4031,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  res.json({ sessionId: meta.sessionId, contextUsage: contextUsage ?? null });
 });
 
 app.get(
@@ -4059,7 +4250,10 @@ mountObservedRouter(
           !!process.env.MITZO_OPENSHELL_SANDBOX_NAME || process.env.MITZO_OPENSHELL_ENABLED === '1',
       });
     },
-    hide: hideSession,
+    hide: (id) => {
+      hideSession(id);
+      clearUnansweredQuestions(id);
+    },
     changed: (id) => {
       // An archived or deleted worker chat leaves its seat's Workers ledger.
       scheduleSeatRetention();
@@ -4095,9 +4289,46 @@ export const prMonitorController = createApplicationPrMonitor({
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),
+  // A Watch whose own login ended renews under the operator's newest login.
+  operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  ownerAssigned: (view, from) => seatPrFeedRef.current?.ownerAssigned(view, from),
+  // Ever a term or worker of the seat (a removed or retired worker too).
+  ownerInSeat: (seatId, chatId) => seatStore.joinedSeats(chatId).includes(seatId),
+  // One approval card per pushed repository the read-only connection omits;
+  // approval uses the audited additive Connections scope operation.
+  extendConnection: async (input) => {
+    const runtime = getConnectionsRuntime();
+    if (!runtime) throw Error('connections_unavailable');
+    await runtime.service.addGithubRepository(
+      input.connectionId,
+      input.connectionRevision,
+      input.repository,
+      'operator',
+      input.signal,
+      input.assertAuthorized,
+      'pr_watch_coverage',
+    );
+  },
+  coverageNotices: {
+    requested: (request) =>
+      notificationCenter.prWatchCoverageRequest({
+        requestId: request.id,
+        sessionId: request.conversationId,
+        repository: request.repository,
+        expiresAt: request.expiresAt,
+      }),
+    resolved: (request, resolution) =>
+      notificationCenter.resolvePrWatchCoverageRequest(
+        request.conversationId,
+        request.id,
+        resolution,
+      ),
+  },
 });
+// Watches pinned to a read-only GitHub connection follow an added repository.
+installPrWatchScopeRepin(prMonitorController);
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
 // structured diagnostic and never change the publication result.
@@ -4141,6 +4372,10 @@ setPrStatusSource({
       ...row,
       title: prMonitorSessionTitle(row.conversationId) ?? null,
     })),
+  coverage: (caller, repository) => ({
+    coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
+    request: prMonitorController.coverage.forRepository(repository),
+  }),
 });
 mountObservedRouter(
   app,
@@ -4159,8 +4394,10 @@ mountObservedRouter(
   operatorAuthMiddleware,
   createPrMonitorOverviewRouter({
     monitor: prMonitorController,
+    coverage: prMonitorController.coverage,
     hasSession: prMonitorVisibleSession,
     title: prMonitorSessionTitle,
+    isLoginCurrent: (session) => isAuthSessionCurrent(session),
   }),
 );
 mountObservedRouter(
@@ -4857,7 +5094,33 @@ mountObservedRouter(
               eventStore.getSessionRuntimeBinding(id)?.harness.implementation ?? '',
             )
           ? readOwnedResponsesQueueOverview(eventStore, getNativeResponsesStore(), id, binding)
-          : readCodexQueueOverview(id, binding),
+          : readEditableCodexQueueOverview(eventStore, id, binding),
+    edit: (id, binding, input, authorization) => {
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      const edit = { sessionId: id, ...input };
+      const result =
+        harness === 'claude-sdk'
+          ? editOwnedVertexQueuedCommand(eventStore, edit, authorization)
+          : harness === 'codex'
+            ? editCodexQueuedCommand(eventStore, binding, edit)
+            : ({ status: 'not_editable' } as const);
+      if (result.status === 'edited' && result.seq !== undefined)
+        deliverRetainedSessionEvent(
+          {
+            v: 2,
+            type: 'ordinary_command_edited',
+            sessionId: id,
+            messageId: input.commandId,
+            text: input.text,
+            seq: result.seq,
+            prevSessionSeq: eventStore.getSessionPredecessorSeq(id, result.seq),
+          },
+          registry.findBySessionId(id)?.clientId ?? '',
+          registry,
+          getConnectionRegistry() ?? undefined,
+        );
+      return result.status;
+    },
     cancel: (id, binding, commandId, authorization) => {
       const result =
         eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'claude-sdk'
@@ -5048,6 +5311,7 @@ app.delete('/api/sessions', (_req, res) => {
     });
   }
   hideAllSessions();
+  clearUnansweredQuestions();
   clearPublicationControllerSessionGrants(registry);
   overviewEmitter?.scheduleBroadcast();
   sseRegistry.broadcast('sessions_changed', {});
@@ -6055,6 +6319,15 @@ try {
     code: 'seat_store_unavailable',
   });
 }
+// Operator reactions on agent messages: host-only evidence, never agent context.
+const messageReactions = new MessageReactionsStore(join(mitzoDir, 'message-reactions.db'));
+setMessageTurnSink((binding) => {
+  const profile = eventStore.getSession(binding.conversationId)?.agentProfile;
+  messageReactions.recordTurn({
+    ...binding,
+    agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
+  });
+});
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6068,6 +6341,20 @@ const seatChatRuntime: SeatChatRuntimeSource = {
           lastActivityAt: meta.lastSpeakerAt ?? meta.lastStateChange,
         }
       : undefined;
+  },
+  context: (chatId) => {
+    try {
+      return readChatContext(eventStore, chatId);
+    } catch (error) {
+      // The Workers ledger stays readable; this worker's context reads as unknown.
+      log.warn('Worker context reading unavailable', {
+        stage: 'seat_worker_runtime',
+        code: 'chat_context_unavailable',
+        chatId,
+        err: error,
+      });
+      return null;
+    }
   },
 };
 // The owner's Watch for this PR is running and its evidence is recent.
@@ -6118,6 +6405,33 @@ seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
 });
+// mitzo-core#36: the seat reassigning a PR (a Workers row's prs, owns or
+// landing) moves its owner Watch, so CI and review wakes reach the new owner
+// and stop reaching the former one. Each PR is independent; failures are
+// logged with the PR and chat.
+seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
+  for (const reference of prs) {
+    const [repository, number] = reference.split('#');
+    try {
+      prMonitorController.transferOwner({
+        repository: repository!,
+        pr: Number(number),
+        to: chatId,
+        seatId,
+      });
+    } catch (error) {
+      log.error('PR Watch could not follow the seat reassignment', {
+        stage: 'transfer',
+        code: 'pr_watch_transfer_failed',
+        seatId,
+        conversationId: chatId,
+        pr: reference,
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  }
+});
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.
 let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -6125,6 +6439,26 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
   seatFeedSyncTimer = setTimeout(() => {
     seatFeedSyncTimer = undefined;
+    // Membership changed (or the server started): close approval cards whose
+    // chat already holds the binding another way, including stale ones.
+    try {
+      const swept = sweepBoundBindingRequests({
+        seats: seatStore,
+        settled: (request) =>
+          notificationCenter.resolveSeatBindingRequest(
+            request.chatId,
+            request.id,
+            bindingNoticeResolution(request),
+          ),
+      });
+      if (swept.length) sseRegistry.broadcast('seats_changed', {});
+    } catch (error) {
+      log.error('Seat binding sweep failed', {
+        stage: 'seat_binding_sweep',
+        code: 'seat_binding_sweep_failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
@@ -6149,41 +6483,56 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   seatFeedSyncTimer.unref?.();
 };
 scheduleSeatFeedSync(5000);
-const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
-  withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
-const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
-  needsYouView({
-    seatId,
-    seats: seatStore,
-    inbox: notificationCenter,
-    sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    seatItems: ({ termChats, workerChats, now }) =>
-      mergeReadyItems({
+// Needs you, the Workers ledger and worker retirement (seat-runtime-views.ts):
+// one indexed runtime snapshot per seat read, Needs you derivation or sweep.
+// The overview behind `activity` is a full recompute, so reading it once per
+// worker cost seconds per seat read from deploy-10 (15 Dec 2026).
+const seatRuntimeViews = createSeatRuntimeViews({
+  seats: seatStore,
+  runtime: { ...seatChatRuntime, activities: () => overviewEmitter?.getSnapshot() ?? [] },
+  inbox: notificationCenter,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+  watchCurrent: seatWatchCurrent,
+  watches: (chatId) =>
+    eventStore.prMonitor
+      .list('ordinary:user', chatId)
+      .filter((view) => view.subscription.lifecycle === 'watching')
+      .map(({ subscription: { github } }) =>
+        mergeQueueKey(`${github.owner}/${github.name}`, github.pr),
+      ),
+  liveTimers: (chatId) => {
+    const prompts = peekSessionPrompts();
+    // Timers unknown before the prompt queue starts: keep the worker, never guess.
+    if (!prompts) return 1;
+    return prompts
+      .list(chatId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
+  },
+  blockedTimers: (seatId) => {
+    try {
+      return peekSessionPrompts()?.resumableTimers() ?? [];
+    } catch (error) {
+      // Requests still load; the missing resume item is reported, not hidden.
+      log.warn('Blocked timers unavailable for Needs you', {
+        stage: 'needs_you',
+        code: 'session_timers_unavailable',
         seatId,
-        seats: seatStore,
-        runtime: seatChatRuntime,
-        watchCurrent: seatWatchCurrent,
-        termChats,
-        workerChats,
-        now,
-      }),
-    blockedTimers: () => {
-      try {
-        return peekSessionPrompts()?.resumableTimers() ?? [];
-      } catch (error) {
-        // Requests still load; the missing resume item is reported, not hidden.
-        log.warn('Blocked timers unavailable for Needs you', {
-          stage: 'needs_you',
-          code: 'session_timers_unavailable',
-          seatId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return [];
-      }
-    },
-    diskFloor: () => currentDiskFloor(),
-    scope,
-  });
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  },
+  diskFloor: () => currentDiskFloor(),
+  changed: () => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed worker row or a moved owner changes what the Merge queue feeds.
+    scheduleSeatFeedSync();
+  },
+});
+const seatLedgerView = seatRuntimeViews.ledgerView;
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts = seatRuntimeViews.retirementPorts;
+const seatNeedsYou = seatRuntimeViews.needsYou;
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
   const artifacts = new TelosArtifactStore(telosDatabasePath());
   try {
@@ -6250,6 +6599,7 @@ installSeatLedgerRuntime({
 installSeatTermGuard(seatStore);
 // Automatic term rotation starts with the prompt queue it moves check-ins in.
 let seatRotation: SeatRotationService | undefined;
+let seatRetirement: SeatWorkerRetirementService | undefined;
 export function startSeatRotation(prompts: SessionPromptService) {
   if (seatRotation) return seatRotation;
   const runtime = createSeatRotationRuntime({
@@ -6269,11 +6619,19 @@ export function startSeatRotation(prompts: SessionPromptService) {
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;
   seatRotation.start();
+  // Retirement reads timers from the same prompt queue, so it starts with it.
+  seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
+  seatRetirement.start();
+  // Reviewer lapses wake proposers through the same prompt queue.
+  reviewerLifecycle.startSweep();
   return seatRotation;
 }
 export function stopSeatRotation() {
   seatRotation?.close();
   seatRotation = undefined;
+  seatRetirement?.close();
+  seatRetirement = undefined;
+  reviewerLifecycle.close();
 }
 mountObservedRouter(
   app,
@@ -6285,6 +6643,7 @@ mountObservedRouter(
     operatorAuth: operatorAuthMiddleware,
     items: seatTelosItemPort,
     ledgerView: seatLedgerView,
+    runtimeScope: seatRuntimeViews.runtimeScope,
     changed: () => {
       sseRegistry.broadcast('seats_changed', {});
       scheduleSeatFeedSync();
@@ -6294,8 +6653,20 @@ mountObservedRouter(
       notificationCenter.resolveSeatBindingRequest(
         request.chatId,
         request.id,
-        request.status === 'approved' ? 'allowed' : 'denied',
+        bindingNoticeResolution(request),
       ),
+  }),
+);
+
+mountObservedRouter(
+  app,
+  '/api/message-reactions',
+  messageReactionsRouter({
+    store: messageReactions,
+    operatorAuth: operatorAuthMiddleware,
+    context: (chatId) => messageReactionContext(seatStore, chatId),
+    isAssistantMessage: (conversationId, messageId) =>
+      eventStore.hasAssistantMessage(conversationId, messageId),
   }),
 );
 

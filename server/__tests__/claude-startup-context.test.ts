@@ -75,6 +75,30 @@ it.each(['AGENTS.md', 'CLAUDE.md', ''])(
     f.context.assertCurrent();
   },
 );
+const TASK_RULES = '# Task instructions\nKeep the selected branch.';
+const occurrences = (text: string, part: string) => text.split(part).length - 1;
+// Prompt snapshot per workspace: the checkout's instructions reach the agent
+// exactly once, and the published copy wins when both are the same document.
+it.each([
+  { workspace: 'MGMT checkout matching its publication', published: TASK_RULES, project: 0 },
+  { workspace: 'other repository', published: '# MGMT rules\nUse Telos.', project: 1 },
+  { workspace: 'publication without AGENTS.md', published: undefined, project: 1 },
+  { workspace: 'no verified publication', published: null, project: 1 },
+])('delivers AGENTS.md once per turn: $workspace', async ({ published, project }) => {
+  const f = await fixture();
+  if (published !== null) {
+    const publication = hostKnowledgePublication(f.root, 'a', 'Accepted', '0644', published);
+    cleanups.push(installHostKnowledgeStore({ id: 'mgmt', reconcile: async () => publication }));
+  }
+  await f.context.prepare(f.controller.signal);
+  const text = f.context.text();
+  expect(occurrences(text, TASK_RULES)).toBe(1);
+  expect(occurrences(text, '# Project instructions')).toBe(project);
+  if (published) expect(occurrences(text, published)).toBe(1);
+  expect(occurrences(text, '# Published MGMT knowledge')).toBe(published === null ? 0 : 1);
+  // Receipts still hash the exact published context the agent received.
+  if (published !== null) f.context.assertCurrent();
+});
 it('does not invent a publication for an unknown enrollment', async () => {
   const f = await fixture();
   await f.context.prepare(f.controller.signal);

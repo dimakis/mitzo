@@ -88,15 +88,20 @@ import {
 } from './ordinary-local-vertex-sdk-query.js';
 import { LocalVertexClaudeFirstCommandSchema } from '@mitzo/protocol';
 import type { OrdinaryLocalVertexCommandOwner } from './ordinary-local-vertex-command-owner.js';
+import { observeOrdinarySdkResult } from './ordinary-sdk-turn-evidence.js';
 import type { OrdinarySdkQueryControl } from './ordinary-local-vertex-sdk-query.js';
 import { SdkAgentMessageRuntime } from './sdk-agent-message-runtime.js';
 import { watchAgentMessageTranscript } from './agent-message-transcript.js';
 import { registerAgentMessageRuntime, steerNativeAgentMessage } from './agent-message-runtime.js';
 import { PEER_MESSAGE_INSTRUCTIONS } from './peer-message-instructions.js';
 import { TASK_EXECUTION_INSTRUCTIONS } from './task-execution-definitions.js';
+import {
+  provisionWorkspaceBuildCaches,
+  WORKSPACE_BUILD_CACHE_INSTRUCTIONS,
+} from './workspace-build-caches.js';
 import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
-import { getOrdinarySessionPromptPort } from './session-prompt-runtime.js';
+import { getOrdinarySessionPromptPort, peekSessionPrompts } from './session-prompt-runtime.js';
 import { agentMessagePrompt } from '@mitzo/protocol';
 import type { AccountBinding, OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
@@ -237,9 +242,11 @@ import {
   trackCodexProviderAdmission,
   publicCodexRuntimeError,
   publicCodexStartupError,
+  readCodexQueueOverview,
 } from './codex-chat-session.js';
 import {
   loadAccountProfiles,
+  modelAcceptsImagesForBinding,
   resolveAccountSelection,
   resolveEffectiveAccountSelection,
   LEGACY_MODELS,
@@ -448,6 +455,80 @@ function notifyTurnStart(clientId: string): void {
   _onSessionChange?.(clientId, 'turn_start');
 }
 
+/** A command's input was queued, so a turn starts for that command. Unlike a
+ * provider message start (notifyTurnStart from the query loop), this names
+ * the command, so the observer can tell the operator's message from automated
+ * ones. */
+function notifyCommandTurnStart(clientId: string, commandId: string): void {
+  notifyTurnStart(clientId);
+  const observer = _turnInterruptionObserver;
+  const sessionId = registry.get(clientId)?.sessionId;
+  if (!observer || !sessionId) return;
+  // The command's input is already queued: an observer failure is reported
+  // here and never fails that command.
+  try {
+    observer.resumed(sessionId, commandId);
+  } catch (err) {
+    log.warn('Stopped chat resume follow-up failed', {
+      code: 'stopped_chat_resume_failed',
+      stage: 'turn_start',
+      sessionId,
+      commandId,
+      err,
+    });
+  }
+}
+
+/** Told when a live owned turn is settled as interrupted, and when a chat
+ * starts a turn for a command (operator or automated; the observer decides).
+ * Observer failures are logged here and never affect settlement or dispatch. */
+export interface TurnInterruptionObserver {
+  stopped(turn: StoppedTurn): void;
+  resumed(sessionId: string, commandId: string): void;
+}
+let _turnInterruptionObserver: TurnInterruptionObserver | undefined;
+export function setTurnInterruptionObserver(observer: TurnInterruptionObserver | undefined): void {
+  _turnInterruptionObserver = observer;
+}
+
+/** Report a settled interruption from the notices settlement just wrote. */
+function reportStoppedTurn(pending: PendingSdkSettlement, notices: StoredEvent[]): void {
+  const observer = _turnInterruptionObserver;
+  if (!observer) return;
+  const payloads = notices
+    .filter((notice) => notice.type === 'error')
+    .map((notice) => notice.payload as Record<string, unknown>);
+  const turn = payloads.find((payload) => payload.interruption)?.interruption as
+    { reason?: unknown; uncertainOperations?: unknown[] } | undefined;
+  // Only an interrupted turn, or an input whose delivery is unknown (settled
+  // with a command notice only), may have done work. A not_delivered
+  // settlement proved the CLI never received the input, and the chat's own
+  // notice says so: nothing stopped mid-turn and nobody needs to be told.
+  if (!turn && !payloads.some((payload) => payload.restartSettlement === 'unknown')) return;
+  try {
+    observer.stopped({
+      sessionId: pending.ended.sessionId,
+      commandId: pending.ended.commandId,
+      // A delivery-unknown settlement writes no turn notice: its cause is the
+      // ended turn's own (an expired or ended login), never a guess.
+      cause:
+        typeof turn?.reason === 'string' ? turn.reason : (pending.ended.cause ?? 'runtime_ended'),
+      uncertainOperations: Array.isArray(turn?.uncertainOperations)
+        ? turn.uncertainOperations.length
+        : undefined,
+      authSessionId: pending.authSessionId,
+    });
+  } catch (err) {
+    log.warn('Stopped turn follow-up failed', {
+      code: 'stopped_chat_follow_up_failed',
+      stage: 'runtime_end_settlement',
+      sessionId: pending.ended.sessionId,
+      commandId: pending.ended.commandId,
+      err,
+    });
+  }
+}
+
 function notifyTurnEnd(clientId: string): void {
   _onSessionChange?.(clientId, 'turn_end');
 }
@@ -498,6 +579,22 @@ import { admitCloseout, type CloseoutAdmission } from './closeout-admission.js';
 import type { ProviderAttemptToken } from '@mitzo/protocol';
 import { getAccountUseStore } from './account-use-store.js';
 import { settleEndedOrdinarySdkTurn } from './restart-interruption.js';
+import {
+  modelInputModalityFailure,
+  providerFailureTelemetry,
+  ProviderFailureError,
+} from './provider-failure.js';
+import {
+  MODEL_IMAGE_PLACEHOLDER,
+  createSdkHistoryImageRepair,
+  repairSdkSessionHistory,
+} from './model-input-history.js';
+import {
+  MODEL_READ_IMAGE_EXTENSIONS,
+  modelImageReadDeniedMessage,
+} from './model-input-modality.js';
+import type { StoredEvent } from '@mitzo/protocol';
+import type { StoppedTurn } from './stopped-chat-follow-up.js';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
 import { sessionLearningGuidance, parseSessionLearningPolicy } from '@mitzo/protocol';
 
@@ -1703,6 +1800,9 @@ async function _startChatInner(
   let apiCredentialRef: Parameters<typeof credentials.resolve>[0] | undefined;
   let gemini: GeminiOptions | undefined;
   let accountEnv: Record<string, string> | undefined;
+  // Resolved once per start: the startup modality gate and every per-turn
+  // modelImageSupport check reuse it instead of reloading the catalog.
+  let profiles: AccountProfiles | undefined;
   try {
     if (options.resume && eventStore.getLatestEvent(options.resume, 'adviser_task_scope'))
       throw Error('Adviser history is read-only; ask again with a reviewed snapshot');
@@ -1717,7 +1817,7 @@ async function _startChatInner(
       throw Error('Original scoped adviser context required');
     const storedMeta = options.resume ? eventStore.getSession(options.resume) : undefined;
     const storedBinding = storedMeta?.accountBinding;
-    const profiles =
+    profiles =
       options.accountProfiles ??
       (options.accountId || storedBinding ? loadAccountProfiles() : undefined);
     if (options.ordinarySdkAuthority && storedBinding) {
@@ -1817,6 +1917,15 @@ async function _startChatInner(
         ...options,
         ...resolveEffectiveAccountSelection(options, storedMeta, accountBinding),
       };
+      // Refuse image attachments the selected model cannot read, before any
+      // credential preflight, workspace creation, or prompt staging. A missing
+      // selection is permissive (matching the composer) and still guarded by
+      // the history-repair paths.
+      if (
+        options.images?.length &&
+        !modelAcceptsImagesForBinding(accountBinding, options.model, profiles)
+      )
+        throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
       if (
         accountBinding.provider === 'openai' ||
         accountBinding.provider === 'google-vertex' ||
@@ -1929,6 +2038,23 @@ async function _startChatInner(
   } catch (err: unknown) {
     const failure = annotateAuthorityFailure(err, 'chat.startup_selection');
     options.onStartupAdmission?.(failure);
+    if (err instanceof ProviderFailureError) {
+      // Reviewed, stable-code admission refusals (e.g. image input the selected
+      // model cannot read) get their own telemetry instead of a generic warning.
+      log.warn('Chat startup admission refused', {
+        clientId,
+        ...(options.initialSessionId ? { sessionId: options.initialSessionId } : {}),
+        ...(options.clientMsgId ? { clientMsgId: options.clientMsgId } : {}),
+        stage: 'chat.startup_selection',
+        ...providerFailureTelemetry(err.failure),
+      });
+      send(transport, {
+        type: 'error',
+        error: err.failure.message,
+        providerFailure: err.failure,
+      });
+      return;
+    }
     const diagnostic = err instanceof Error ? codexRuntimeDiagnostic(err) : undefined;
     if (diagnostic)
       log.warn('Codex account preflight failed', {
@@ -1951,6 +2077,24 @@ async function _startChatInner(
     });
     return;
   }
+  /** Whether the selected model accepts image input blocks, from the account
+   * catalog where one is bound and otherwise the shared reviewed allowlist.
+   * Unknown models are conservatively text-only. A send without an explicit
+   * model still guards against the account's bound default: the repair and
+   * Read-denial gates must not turn permissive just because the operator did
+   * not name a model. */
+  const modelImageSupport = (model?: string): boolean =>
+    modelAcceptsImagesForBinding(
+      accountBinding as AccountBinding | undefined,
+      model ?? accountBinding?.model,
+      profiles,
+    );
+  // Delivery evidence shared with the query loop: cleared whenever a history
+  // repair proves the resumed transcript no longer carries image blocks, so
+  // later failures are not misclassified as modality refusals.
+  const imagesInConversationHistory = {
+    current: !!imagePreviews(options.images)?.length,
+  };
   const openShellSelected = !!codexProfile && openShellRequested;
   const openShellWorkdir = openShellSelected
     ? process.env.MITZO_OPENSHELL_ENABLED === '1'
@@ -2766,7 +2910,8 @@ async function _startChatInner(
             : '') +
           '- Read operations are fine without asking.\n' +
           '- Keep responses concise — small screen.\n' +
-          (agentContext
+          // Injected boot or project/publication context already carries these instructions.
+          (agentContext || bootContextAppend || sdkStartupContext?.text()
             ? ''
             : '- Read CLAUDE.md and .cursor/rules/ for project context before doing substantive work.') +
           buildClientCapabilitiesPrompt() +
@@ -3115,11 +3260,11 @@ async function _startChatInner(
                 );
                 assertToolCurrent?.();
               },
-              assertRuntimeCurrentSync: () => {
-                assertToolCurrent?.();
-                options.ordinarySdkAuthority!.assertCurrentSync(abortController.signal);
-                assertToolCurrent?.();
-              },
+              assertRuntimeCurrentSync: () =>
+                options.ordinarySdkAuthority!.assertCurrentSync(abortController.signal),
+              // The sending command's frozen tool ceiling, which ends with this
+              // turn: checked during the tool call only, never at delivery.
+              assertSenderTurnCurrentSync: () => assertToolCurrent?.(),
               approve: createAgentMessageApprover({
                 toolName: 'mcp__mitzo-connections__AgentCommunication',
                 events: eventStore,
@@ -3279,6 +3424,32 @@ async function _startChatInner(
             message:
               'The outer host sandbox remains enforced for this chat. Disabling the SDK sandbox cannot expand task or credential access. Retry without dangerouslyDisableSandbox inside the admitted task directory.',
           };
+        // A text-only model cannot consume a Read that renders image or PDF
+        // blocks; denying at the permission layer keeps those blocks out of the
+        // turn's history instead of failing the whole turn at the provider.
+        if (
+          name === 'Read' &&
+          typeof input?.file_path === 'string' &&
+          !modelImageSupport(session.model)
+        ) {
+          const extension = input.file_path.split('.').pop()?.toLowerCase() ?? '';
+          if (MODEL_READ_IMAGE_EXTENSIONS.has(extension)) {
+            log.warn('Image file Read denied for a model without image input', {
+              code: 'model_input_image_read_denied',
+              stage: 'tool_permission',
+              sessionId: session.sessionId,
+              model: session.model,
+              extension,
+            });
+            return {
+              behavior: 'deny',
+              message: modelImageReadDeniedMessage({
+                extension,
+                filePath: input.file_path,
+              }),
+            };
+          }
+        }
         if (!agentToolAllowed(session, name))
           return {
             behavior: 'deny',
@@ -3524,6 +3695,9 @@ async function _startChatInner(
           : cause;
       });
       if (sdkToolLibrary) bindToolLibraryStatus(session, sdkToolLibrary);
+      // The first command of the turn already sees the shared build caches.
+      if (sdkCredentialBoundary?.confinesWorkspaceWrites)
+        await provisionWorkspaceBuildCaches(cwd, { signal: abortController.signal });
       await authorizeSdkContext(abortController.signal);
       const sdkOptions: NonNullable<Parameters<typeof query>[0]['options']> = {
         cwd,
@@ -3557,6 +3731,9 @@ async function _startChatInner(
             append:
               currentSystemPromptAppend() +
               WEB_ACCESS_INSTRUCTIONS +
+              (sdkCredentialBoundary?.confinesWorkspaceWrites
+                ? WORKSPACE_BUILD_CACHE_INSTRUCTIONS
+                : '') +
               (options.ordinarySdkAuthority
                 ? (agentToolAllowed(session, 'mcp__mitzo-connections__TaskExecution')
                     ? TASK_EXECUTION_INSTRUCTIONS
@@ -3642,6 +3819,15 @@ async function _startChatInner(
           : {}),
       };
       assertSessionPermissionGate(sdkOptions);
+      // A resumed claude-sdk turn reloads the CLI's saved transcript, so before
+      // the first query reads it, remove image blocks the selected model cannot
+      // accept. A chat bricked by an earlier image recovers on this turn.
+      if (resolvedResume && !modelImageSupport(options.model))
+        await repairSdkSessionHistory({
+          sdkSessionId: resolvedResume,
+          cwd,
+          env: sessionEnv,
+        });
       if (options.ordinarySdkAuthority) {
         // query() can consume its prompt immediately. Source cleanup changes
         // the ledger row, so settle it before the first input's ownership read.
@@ -3674,6 +3860,14 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           authorizeSync: (signal) => options.ordinarySdkAuthority!.assertCurrentSync(signal),
           prepareContext: prepareSdkStartupContext,
+          repairHistoryBeforeResume: (selection) =>
+            createSdkHistoryImageRepair({
+              modelImageSupport: (model) => modelImageSupport(model ?? options.model),
+              sdkSessionId: () => options.ordinarySdkAuthority!.sdkSessionId(),
+              cwd,
+              env: sessionEnv,
+              imagesInConversationHistory,
+            })(selection?.model),
           beforeInput: (commandId) => {
             if (!liveOrdinarySdkOwner) throw Error('Original SDK command owner unavailable');
             return liveOrdinarySdkOwner.assertInputCurrent(commandId);
@@ -3758,9 +3952,41 @@ async function _startChatInner(
               throw Error('Original SDK profile prompt changed');
             const frozenPayload =
               LocalVertexClaudeFirstCommandSchema.shape.payload.parse(commandPayload);
-            const message =
-              id === initialMessageId
-                ? fullPrompt
+            // A restaged command must not re-send image blocks the selected
+            // model cannot read; keep the text and note the omission.
+            const restagedModel = parseModelSpec(_admission.selection.model, exactSdkModelId).model;
+            const omitRestagedImages =
+              !!frozenPayload.images?.length && !modelImageSupport(restagedModel);
+            if (omitRestagedImages) {
+              log.warn('Restaged command images omitted for a model without image input', {
+                code: 'model_input_modality_unsupported',
+                stage: 'ordinary_restage',
+                sessionId: session.sessionId,
+                commandId: id,
+                model: restagedModel,
+              });
+            }
+            const restagedPayload = {
+              text: frozenPayload.text,
+              replyToMessageId: frozenPayload.replyToMessageId,
+              sourceSnapshots: frozenPayload.sourceSnapshots,
+            };
+            const restagedCommandText = assembleCommandPrompt(
+              eventStore,
+              session.sessionId!,
+              id,
+              restagedPayload,
+            );
+            // The text this start was called with may have waited behind older
+            // work and been reworded since; `frozenPayload` is what must run.
+            const asStarted =
+              id === initialMessageId && eventStore.getSendCommand(id)?.editedText === undefined;
+            const message = asStarted
+              ? omitRestagedImages
+                ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                : fullPrompt
+              : omitRestagedImages
+                ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
                 : assemblePrompt(
                     assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
                     cwd,
@@ -3777,7 +4003,14 @@ async function _startChatInner(
             if (!eventStore.agentCommunication.forCommand(id))
               echoOwnedSdkCommand(session.sessionId!, id, frozenPayload);
             ownedQuery.push(
-              makeUserMessage(message, 'now', id, undefined, undefined, frozenPayload.images),
+              makeUserMessage(
+                message,
+                'now',
+                id,
+                undefined,
+                undefined,
+                omitRestagedImages ? undefined : frozenPayload.images,
+              ),
             );
           },
           ownedQuery.apply,
@@ -3860,6 +4093,17 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           create: (request) => startGatedSdkQuery(request.options, () => query(request)),
           adapt: adaptSdkQuery,
+          // Every later turn resumes this session's own SDK transcript, so
+          // the repair is not gated on a cold resume: an image that entered
+          // a fresh session through a tool result is removed before the next
+          // turn replays it.
+          repairHistoryBeforeResume: createSdkHistoryImageRepair({
+            modelImageSupport: () => modelImageSupport(options.model),
+            sdkSessionId: () => resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
+            cwd,
+            env: sessionEnv,
+            imagesInConversationHistory,
+          }),
           options: (state) => ({
             ...sdkOptions,
             mcpServers: {
@@ -3986,7 +4230,7 @@ async function _startChatInner(
         yield message;
       }
     };
-    if (!options.reattachOnly) notifyTurnStart(clientId);
+    if (!options.reattachOnly) notifyCommandTurnStart(clientId, initialMessageId);
     await runQueryLoop(
       sdkContextEvents(),
       clientId,
@@ -3998,6 +4242,7 @@ async function _startChatInner(
         : publicCommandText,
       {
         connRegistry: _connRegistry ?? undefined,
+        usageRuntime: gemini ? 'google-vertex' : apiKey ? 'openai-responses' : 'claude-sdk',
         onFirstEventOutcome: options.onFirstEventOutcome,
         onTerminalOutcome: options.onTerminalOutcome,
         onEvent: (event) => {
@@ -4010,6 +4255,7 @@ async function _startChatInner(
         },
         initialClientMsgId: initialMessageId,
         initialImages: imagePreviews(options.images),
+        imagesInConversationHistory,
         initialContextBlocks: options.contextBlocks,
         initialSourceSnapshots: options.sourceSnapshots,
         onSessionResolved: (sessionId: string) => {
@@ -4035,14 +4281,25 @@ async function _startChatInner(
         onTurnEnd: notifyTurnEnd,
         isCommandInputEcho,
         ...(sdkTurnAttribution
-          ? { turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution) }
+          ? {
+              turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution),
+              // What woke each turn: timers, PR Watches, peer messages and
+              // rotations carry session-prompt command ids; collaboration and
+              // retry commands carry their own prefixes.
+              turnTriggerLookups: {
+                deliveryKind: (commandId: string) =>
+                  peekSessionPrompts()?.store.deliveryKindForCommand(commandId),
+                agentCommunicationCommand: (commandId: string) =>
+                  !!eventStore.agentCommunication.forCommand(commandId),
+              },
+            }
           : {}),
         onUserInput: (cId, inputUuid) => {
           const active = registry.get(cId);
           if (active) markFallbackCloseoutInputObserved(active, inputUuid);
           liveOrdinarySdkOwner?.inputObserved(inputUuid);
         },
-        onResult: async (cId, result, inputUuid) => {
+        onResult: async (cId, result, inputUuid, evidence) => {
           const active = registry.get(cId);
           if (active)
             finishFallbackCloseout(
@@ -4052,9 +4309,7 @@ async function _startChatInner(
             );
           if (liveOrdinarySdkOwner) {
             try {
-              await liveOrdinarySdkOwner.resultObserved(inputUuid, result.is_error === true, {
-                dispatchSuccessor: false,
-              });
+              await observeOrdinarySdkResult(liveOrdinarySdkOwner, inputUuid, result, evidence);
             } catch (err) {
               log.error('Original SDK result authority unavailable', {
                 err,
@@ -4285,8 +4540,12 @@ function settleEndedOwnedSdkTurn(
   abortController: AbortController,
   connRegistry: ConnectionRegistry | null,
 ): void {
-  const ended = owner.runtimeEnded();
-  if (!ended) return;
+  const runtimeEnded = owner.runtimeEnded();
+  if (!runtimeEnded) return;
+  const ended: EndedOrdinarySdkTurn = {
+    ...runtimeEnded,
+    cause: endedTurnCause(session.ordinaryRuntimeOwner, runtimeEnded),
+  };
   // Release the ended native query before recording its outcome.
   if (!abortController.signal.aborted)
     abortController.abort(new SessionRuntimeError('runtime_unavailable'));
@@ -4360,7 +4619,36 @@ function isStorageUnavailable(error: unknown): boolean {
 
 type EndedOrdinarySdkTurn = NonNullable<
   ReturnType<OrdinaryLocalVertexCommandOwner['runtimeEnded']>
->;
+> &
+  Pick<Parameters<typeof settleEndedOrdinarySdkTurn>[1], 'cause'>;
+
+/** Name an ended operator login as the interruption cause. Today an owned
+ * runtime stops when the login it holds ends, so without this several chats
+ * can stop together with an unexplained "stopped unexpectedly" notice. A
+ * failure to read the classification falls back to runtime_ended and is
+ * logged with the turn's identity, never thrown. */
+export function endedTurnCause(
+  owner: Pick<NonNullable<ManagedSession['ordinaryRuntimeOwner']>, 'authorityFailure'> | undefined,
+  turn: Pick<EndedOrdinarySdkTurn, 'sessionId' | 'commandId'>,
+): NonNullable<EndedOrdinarySdkTurn['cause']> {
+  let failure: 'auth_expired' | 'auth_revoked' | undefined;
+  try {
+    failure = owner?.authorityFailure?.();
+  } catch (err) {
+    log.warn('Interruption cause classification failed', {
+      code: 'ordinary_sdk_interruption_cause_unavailable',
+      stage: 'runtime_end_settlement',
+      sessionId: turn.sessionId,
+      commandId: turn.commandId,
+      err,
+    });
+  }
+  return failure === 'auth_expired'
+    ? 'operator_login_expired'
+    : failure === 'auth_revoked'
+      ? 'operator_signed_out'
+      : 'runtime_ended';
+}
 interface PendingSdkSettlement {
   ended: EndedOrdinarySdkTurn;
   deliver(event: Record<string, unknown>): void;
@@ -4381,17 +4669,20 @@ export const ordinarySdkSettlementRetry = {
 /** Settle the retained turn and deliver its notices. Returns the failure, if any. */
 function attemptSdkSettlement(pending: PendingSdkSettlement): SessionRuntimeError | undefined {
   const { ended, deliver } = pending;
+  let notices: StoredEvent[];
   try {
-    for (const notice of settleEndedOrdinarySdkTurn(eventStore, ended))
+    notices = settleEndedOrdinarySdkTurn(eventStore, ended);
+    for (const notice of notices)
       deliver({
         ...notice.payload,
         seq: notice.seq,
         prevSessionSeq: eventStore.getSessionPredecessorSeq(ended.sessionId, notice.seq),
       });
-    return undefined;
   } catch (err) {
     return new SessionRuntimeError('recovery_unavailable', { cause: err });
   }
+  reportStoppedTurn(pending, notices);
+  return undefined;
 }
 
 /** One retry of a retained settlement. A successor runtime, or a turn that is
@@ -5068,6 +5359,8 @@ export async function startOwnedLocalCodexCommand(
           signal,
           assertPermissionCurrent,
         ),
+      agentMessageAdmissionBlocker: (options) =>
+        retainedDriver.agentMessageAdmissionBlocker(options),
       retryInitial: (command) =>
         preparationOperationId !== undefined
           ? retainedDriver.admitPreparedFirst(preparationOperationId, command)
@@ -5591,6 +5884,14 @@ export async function prepareOwnedCodexChat(
             onTurnStart: notifyTurnStart,
             onTurnEnd: notifyTurnEnd,
             onSuccessfulAccountUse: (binding) => getAccountUseStore().record(binding),
+            // Trace-only identity of this owned command, as the SDK loop records
+            // it, so each turn (and an operator reaction on it) names its model.
+            turnTraceAttributes: () => ({
+              'mitzo.route': expected.binding.account.provider,
+              'mitzo.account.id': expected.binding.account.accountId,
+              'gen_ai.request.model': expected.selection.model,
+              'mitzo.command.id': commandId,
+            }),
           },
         );
       } catch (error) {
@@ -5977,6 +6278,31 @@ export async function sendToChat(
       });
       return false;
     }
+    // Refuse image attachments the chat's selected model cannot read, before
+    // they enter the prompt or the persisted history. The requested model
+    // selection (committed below) decides, not the previously selected one.
+    if (
+      images?.length &&
+      session.accountBinding &&
+      !modelAcceptsImagesForBinding(session.accountBinding, model ?? session.model)
+    ) {
+      const failure = modelInputModalityFailure(randomUUID());
+      log.warn('Image attachments refused for a model without image input', {
+        code: failure.code,
+        stage: 'chat.send',
+        clientId,
+        ...(session.sessionId ? { sessionId: session.sessionId } : {}),
+        model: model ?? session.model,
+        ...providerFailureTelemetry(failure),
+      });
+      send(session.transport, {
+        type: 'error',
+        sessionId: session.sessionId,
+        error: failure.message,
+        providerFailure: failure,
+      });
+      return false;
+    }
     if (
       responses &&
       images?.length &&
@@ -6265,7 +6591,7 @@ export async function sendToChat(
             responses ? images : undefined,
           ),
         );
-        notifyTurnStart(clientId);
+        notifyCommandTurnStart(clientId, messageId);
       } catch (error) {
         failPreparedProviderCommand(error);
       }
@@ -6392,6 +6718,31 @@ export async function interruptChat(
         });
         return false;
       }
+    }
+    // Refuse image attachments the chat's selected model cannot read, before
+    // they enter the prompt or the persisted history. The requested model
+    // selection (committed below) decides, not the previously selected one.
+    if (
+      images?.length &&
+      session.accountBinding &&
+      !modelAcceptsImagesForBinding(session.accountBinding, model ?? session.model)
+    ) {
+      const failure = modelInputModalityFailure(randomUUID());
+      log.warn('Image attachments refused for a model without image input', {
+        code: failure.code,
+        stage: 'chat.interrupt',
+        clientId,
+        ...(session.sessionId ? { sessionId: session.sessionId } : {}),
+        model: model ?? session.model,
+        ...providerFailureTelemetry(failure),
+      });
+      send(session.transport, {
+        type: 'error',
+        sessionId: session.sessionId,
+        error: failure.message,
+        providerFailure: failure,
+      });
+      return false;
     }
     const messageId = clientMsgId || `umsg-${Date.now()}-${randomUUID().slice(0, 8)}-interrupt`;
     if (replyToMessageId && !session.sessionId) throw Error('Reply conversation is unavailable');
@@ -7358,23 +7709,60 @@ export function reconcileSessionsBackground(): void {
     });
 }
 
+// The first reconcile (startup) always logs at info. Later runs follow every
+// session-list refresh, so they log at info only when they changed something or
+// were slow enough to matter for event-loop stalls.
+let sessionTimestampReconcileLogged = false;
+const SLOW_SESSION_TIMESTAMP_RECONCILE_MS = 1000;
+
 /**
  * Full timestamp sync: scan filesystem and update EventStore timestamps
  * for all sessions to match their actual lastModified time.
  */
 export async function syncSessionTimestamps(): Promise<void> {
+  const started = performance.now();
+  // Counts and durations only: these fields diagnose startup event-loop stalls
+  // without recording session identities, paths or transcript content.
+  const stats = {
+    dirs: 0,
+    sessionsListed: 0,
+    transcriptsParsed: 0,
+    listSessionsMs: 0,
+    maxListSessionsMs: 0,
+    maxTranscriptParseMs: 0,
+    dirFailures: 0,
+    firstDirFailureCode: undefined as string | undefined,
+  };
   const seen = new Map<
     string,
     { lastModified: number; summary: string; branch?: string; cwd?: string }
   >();
   const fetchLimit = 250;
   for (const dir of await getSessionDirs()) {
+    stats.dirs++;
     try {
+      const listStarted = performance.now();
       const sessions = await listSessions({ dir, limit: fetchLimit, includeWorktrees: true });
+      const listMs = performance.now() - listStarted;
+      stats.listSessionsMs += listMs;
+      stats.maxListSessionsMs = Math.max(stats.maxListSessionsMs, listMs);
       for (const s of sessions) {
+        // Transcript parsing is synchronous inside the SDK; let queued requests run.
+        if (stats.sessionsListed > 0 && stats.sessionsListed % 50 === 0)
+          await new Promise<void>((resolveYield) => setImmediate(resolveYield));
+        stats.sessionsListed++;
         const registered = eventStore.getSession(s.sessionId);
         if (!isRegisteredConversation(registered) || registered.isHidden) continue;
-        if (!registered.sdkTranscriptVerified && !(await hasSdkConversation(s, dir))) continue;
+        if (!registered.sdkTranscriptVerified) {
+          const parseStarted = performance.now();
+          const hasConversation = await hasSdkConversation(s, dir);
+          stats.transcriptsParsed++;
+          stats.maxTranscriptParseMs = Math.max(
+            stats.maxTranscriptParseMs,
+            performance.now() - parseStarted,
+          );
+          if (!hasConversation) continue;
+        }
         const existing = seen.get(s.sessionId);
         if (!existing || s.lastModified > existing.lastModified) {
           seen.set(s.sessionId, {
@@ -7385,8 +7773,13 @@ export async function syncSessionTimestamps(): Promise<void> {
           });
         }
       }
-    } catch {
-      // Expected when session dir doesn't exist
+    } catch (error: unknown) {
+      // A directory without Claude project history is expected, but a failure while
+      // reading registered sessions is not: count both so the summary shows them.
+      stats.dirFailures++;
+      stats.firstDirFailureCode ??=
+        (error as NodeJS.ErrnoException | undefined)?.code ??
+        (error instanceof Error ? error.name : 'unknown');
     }
   }
 
@@ -7418,9 +7811,25 @@ export async function syncSessionTimestamps(): Promise<void> {
       });
     }
   }
-  if (synced > 0) {
-    log.info('reconciled session timestamps', { synced, total: seen.size });
-  }
+  const durationMs = Math.round(performance.now() - started);
+  const notable =
+    !sessionTimestampReconcileLogged ||
+    synced > 0 ||
+    durationMs >= SLOW_SESSION_TIMESTAMP_RECONCILE_MS;
+  sessionTimestampReconcileLogged = true;
+  (notable ? log.info : log.debug)('reconciled session timestamps', {
+    synced,
+    total: seen.size,
+    durationMs,
+    dirs: stats.dirs,
+    sessionsListed: stats.sessionsListed,
+    transcriptsParsed: stats.transcriptsParsed,
+    listSessionsMs: Math.round(stats.listSessionsMs),
+    maxListSessionsMs: Math.round(stats.maxListSessionsMs),
+    maxTranscriptParseMs: Math.round(stats.maxTranscriptParseMs),
+    dirFailures: stats.dirFailures,
+    ...(stats.firstDirFailureCode ? { firstDirFailureCode: stats.firstDirFailureCode } : {}),
+  });
 }
 
 /** Explicit import invoked by the user, scoped to configured project histories. */
@@ -7472,6 +7881,26 @@ const transcriptReader = createSessionTranscriptReader({
       dir,
       limit: SESSION_MESSAGES_LIMIT,
     })) as import('./conversation-transcript.js').RawSdkMessage[],
+  heldPrompts: (sessionId) => {
+    try {
+      const harness = eventStore.getSessionRuntimeBinding(sessionId)?.harness.implementation;
+      if (harness === 'claude-sdk')
+        return new Set(eventStore.getPendingOrdinaryLocalVertexCommandIds(sessionId));
+      const binding = eventStore.getSession(sessionId)?.accountBinding;
+      if (harness !== 'codex' || !binding) return undefined;
+      const { queued, hasMore } = readCodexQueueOverview(sessionId, binding);
+      return hasMore ? undefined : new Set(queued.map(({ id }) => id));
+    } catch (error) {
+      // The page then reaches back on the stored state alone, within its cap.
+      log.warn('Held prompts could not be read for a transcript page', {
+        stage: 'transcript_page',
+        code: 'held_prompts_unreadable',
+        sessionId,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return undefined;
+    }
+  },
   onLegacyParseError: (sessionId, error) =>
     log.warn('failed to parse session messages', {
       sessionId,
@@ -7885,6 +8314,24 @@ export async function startOwnedLocalResponsesCommand(
         running = true;
         void runQueryLoop(query!, clientId, registry, controller, eventStore, undefined, {
           connRegistry: _connRegistry ?? undefined,
+          usageRuntime:
+            options.reservation.binding.provider === 'google-vertex'
+              ? 'google-vertex'
+              : 'openai-responses',
+          // The owned loop runs provider-backed turns under one reserved
+          // binding: attribute its account/route (and the active command for
+          // trigger classification) like the ordinary SDK loop does.
+          turnTraceAttributes: () => {
+            const active = owner.activeCommandId();
+            return {
+              'mitzo.route': options.reservation.binding.provider,
+              'mitzo.account.id': options.reservation.binding.accountId,
+              ...(options.reservation.binding.model
+                ? { 'gen_ai.request.model': options.reservation.binding.model }
+                : {}),
+              ...(active ? { 'mitzo.command.id': active } : {}),
+            };
+          },
           initialClientMsgId: commandId,
           onTurnStart: notifyTurnStart,
           onTurnEnd: notifyTurnEnd,

@@ -23,7 +23,13 @@ npm run test:parity
   (`createMitzoStore`) over the SSE transport. A small fetch-based EventSource
   stands in for the browser's and can simulate a lost network. Scenarios act
   through store actions and observe the store's state and the raw frames the
-  device received.
+  device received. A device can also open the apps' broadcast stream
+  (`device.listen()`: `@mitzo/client`'s EventBus over `/api/events`) and call
+  the REST routes `@mitzo/client` spells (`device.fetch`).
+- **Captured fixtures.** A scenario can keep a message it received as a wire
+  fixture (`support/wire-capture.ts`). Ordinary runs compare the committed
+  fixture with what the server sent; `npm run capture:wire-fixtures` records.
+  See `docs/protocol/wire-fixtures.md`.
 - **Model.** The real Claude Code CLI bundled with the Agent SDK, pointed at a
   scripted Messages API on loopback (`support/stub-model.ts`). No model is
   called and no credential is used. The prompt scripts each turn:
