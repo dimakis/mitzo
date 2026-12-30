@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  diskFloorTitle,
   SessionLaunchConfigSchema,
   type AccountBinding,
+  type DiskFloorReading,
   type NeedsYouScope,
   type NeedsYouView,
   type SessionLaunchConfig,
@@ -14,6 +16,7 @@ import { handoverSeat, type SeatSnapshotSink } from './seat-snapshot.js';
 import type { SeatTelosItems } from './seat-telos-item.js';
 import {
   derivedUuid,
+  SeatRotationFailure,
   SeatRotationService,
   type SeatTermLaunch,
   type SeatTermLauncher,
@@ -23,6 +26,7 @@ import {
 import type { SessionPromptSeatHooks, SessionPromptService } from './session-prompt-service.js';
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
+import { DiskSpaceFloorError } from './disk-guard.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
 import { readChatContextSince } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
@@ -239,6 +243,9 @@ export function createSeatWorkerRotationPorts(deps: {
   };
 }
 
+const noSpaceMessage = (reading: Pick<DiskFloorReading, 'freeBytes' | 'floorBytes'>) =>
+  `${diskFloorTitle(reading)}. Nothing was started. Free space (see the Disk page); the rotation retries by itself.`;
+
 /** Launch the new term through the reviewed StartSession owner, under the
  * seat's operator login. The launch identity derives from the rotation id. */
 export function createSeatTermLauncher(deps: {
@@ -248,6 +255,7 @@ export function createSeatTermLauncher(deps: {
   port: () => Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
+  diskFloor?: () => DiskFloorReading | undefined;
   now?: () => number;
 }): SeatTermLauncher {
   /**
@@ -301,10 +309,30 @@ export function createSeatTermLauncher(deps: {
       release();
     }
   }
+  /**
+   * The successor is committed before its workspace is claimed, and the claim
+   * refuses below the disk floor. So refuse here, while the old holder is still
+   * in place and nothing is prepared; the rotation then retries.
+   */
+  async function assertSpace(port: SessionLaunchPort, launch: SeatTermLaunch) {
+    try {
+      await port.assertSpace(SessionLaunchConfigSchema.parse(launch.config));
+    } catch (error) {
+      if (!(error instanceof DiskSpaceFloorError)) throw error;
+      throw Object.assign(new SeatRotationFailure('launch_no_space', noSpaceMessage(error)), {
+        cause: error,
+      });
+    }
+  }
   return {
     configure: (chatId) => seatTermLaunchConfig(deps.events, chatId),
+    spaceRefusal() {
+      const reading = deps.diskFloor?.();
+      return reading?.belowFloor ? noSpaceMessage(reading) : null;
+    },
     async start(launch) {
       const port = await deps.port();
+      await assertSpace(port, launch);
       await withAuthority(launch, (authority) =>
         port.start(record(launch), authority, (child) => launch.onPrepared(child)),
       );
@@ -319,11 +347,22 @@ export function createSeatTermLauncher(deps: {
         if (seen.accepted) return { childSessionId: child, state: 'accepted' as const };
         // The owner records the first command before any dispatch effect.
         const command = deps.events.getSendCommand(commandId);
-        if (command && (!child || command.sessionId === child))
+        if (command && (!child || command.sessionId === child)) {
+          // A recorded command is not a running one: the workspace claim comes
+          // after it and can refuse (free disk fell since the check above).
+          const stopped = !command.error && (await port.stoppedBeforeWork?.(retained)) === true;
+          if (stopped)
+            log.warn('Seat handover never ran: its chat stopped before work', {
+              stage: 'seat_rotation_inspect',
+              code: 'seat_handover_stopped_before_work',
+              rotationId: launch.rotationId,
+              chatId: command.sessionId ?? child,
+            });
           return {
             childSessionId: command.sessionId ?? child,
-            state: command.error ? ('admission_failed' as const) : ('admitted' as const),
+            state: command.error || stopped ? ('admission_failed' as const) : ('admitted' as const),
           };
+        }
         if (child && deps.isLive(child))
           return { childSessionId: child, state: 'in_flight' as const };
         if (!port.canResume)
@@ -348,6 +387,8 @@ export function createSeatTermLauncher(deps: {
     async resume(launch) {
       const port = await deps.port();
       if (!port.resume) throw Error('This launch owner cannot resume a startup.');
+      // `resumable` means no command was recorded, so no workspace is claimed yet.
+      await assertSpace(port, launch);
       await withAuthority(launch, (authority) =>
         port.resume!(record(launch), authority, (child) => launch.onPrepared(child)),
       );
@@ -408,6 +449,8 @@ export interface SeatRotationRuntimeDeps {
   launchPort(): Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
+  /** Free disk against the floor, for the check before a worker is flushed. */
+  diskFloor?(): DiskFloorReading | undefined;
   changed(seatId: string): void;
   /**
    * Worker rotation (docs/features/worker-rotation.md). Off unless
@@ -427,6 +470,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
       port: deps.launchPort,
       bindOperator: deps.bindOperator,
       isLoginCurrent: deps.isLoginCurrent,
+      diskFloor: () => deps.diskFloor?.(),
     }),
     observe: (chatId, startedAt) => observeSeatTerm(events, registry, chatId, startedAt),
     authority(seatId, chatIds) {

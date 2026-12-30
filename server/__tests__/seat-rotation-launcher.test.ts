@@ -41,6 +41,8 @@ const HOUR = 3_600_000;
 const cleanup: Array<() => void> = [];
 let root: string;
 beforeEach(() => {
+  // The real port checks free disk; only the disk tests set a floor.
+  vi.stubEnv('MITZO_DISK_FLOOR_GB', '0');
   root = mkdtempSync(join(tmpdir(), 'seat-launcher-'));
   host.events = new EventStore(join(root, 'events.db'));
   host.live.clear();
@@ -48,6 +50,7 @@ beforeEach(() => {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   cleanup
     .splice(0)
     .reverse()
@@ -317,6 +320,74 @@ describe('rotation with the real launch owner', () => {
     expect(seats.seat('cos').currentTerm).toMatchObject({ term: 2, chatId: 'term-chat' });
     expect(seats.rotationReceipts('cos')[0]).toMatchObject({ handover: 'admitted' });
     expect(seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('resolved');
+  });
+
+  it('keeps the current term while disk is below the floor, then rotates once there is space', async () => {
+    const clock = { value: Date.now() };
+    const launched = vi.fn<NonNullable<SessionLaunchPort['resume']>>(
+      async (record, _a, onPrepared) => {
+        const rotationId = record.sourceSessionId.replace('seat-rotation:', '');
+        await prepare(rotationId, 'term-chat');
+        onPrepared('term-chat', 'ws');
+        admit(rotationId, 'term-chat');
+      },
+    );
+    const { seats, rotation } = service(
+      await realPort({ start: launched, resume: launched }),
+      clock,
+    );
+    bind(seats);
+    clock.value += 3 * HOUR;
+    vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+    // The first launch and its retry: neither prepares a chat.
+    await rotation.tick();
+    clock.value += HOUR;
+    await rotation.tick();
+    expect(launched).not.toHaveBeenCalled();
+    expect(seats.seat('cos').currentTerm).toMatchObject({ term: 1, chatId: 'chat-a' });
+    expect(seats.openRotation('cos')!.lastError).toMatchObject({
+      code: 'launch_no_space',
+      message: expect.stringMatching(
+        /^Not enough disk: .* need 99999999 GB\. Nothing was started\./,
+      ),
+    });
+    expect(seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('open');
+
+    vi.stubEnv('MITZO_DISK_FLOOR_GB', '0');
+    clock.value += HOUR;
+    await rotation.tick();
+    expect(launched).toHaveBeenCalledTimes(1);
+    expect(seats.seat('cos').currentTerm).toMatchObject({ term: 2, chatId: 'term-chat' });
+    expect(seats.rotationReceipts('cos')[0]).toMatchObject({ handover: 'admitted' });
+    expect(seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('resolved');
+  });
+
+  it('records a failed handover when the new chat stopped before running it', async () => {
+    const clock = { value: Date.now() };
+    const port = await realPort({
+      start: vi.fn(async (record, _a, onPrepared) => {
+        const rotationId = record.sourceSessionId.replace('seat-rotation:', '');
+        await prepare(rotationId, 'term-chat');
+        onPrepared('term-chat', 'ws');
+        admit(rotationId, 'term-chat');
+        throw new Error('workspace claim refused');
+      }),
+      stoppedBeforeWork: vi.fn(async () => true),
+    });
+    const { seats, rotation } = service(port, clock);
+    bind(seats);
+    clock.value += 3 * HOUR;
+    await rotation.tick();
+    clock.value += HOUR;
+    await rotation.tick();
+    // Never reported as a handover that reached the term.
+    const receipt = seats.rotationReceipts('cos')[0]!;
+    expect(receipt).toMatchObject({ handover: 'failed', toChatId: 'term-chat' });
+    const row = seats
+      .ledger('cos', 'incidents')
+      .entries.find((entry) => entry.key === `seat-handover-${receipt.handoverId}`)!;
+    expect(row.data).toMatchObject({ status: 'open' });
+    expect(String(row.data.action)).toContain('start a new term from Seat info');
   });
 
   it('resumes after a restart between preparation and dispatch, with one chat and one new term', async () => {

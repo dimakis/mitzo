@@ -920,6 +920,15 @@ and retries after 1, 2, 5, 10, 15, then every 30 min. It is never reported as
 done before its receipt exists. A term bound by the operator meanwhile marks the
 rotation `superseded`.
 
+**Disk floor.** A new chat's workspace is refused while free disk is below the
+floor (#1691), and that refusal comes after the term is committed. So the
+launcher checks the floor first, before every start and resume, and fails with
+`launch_no_space`: nothing is prepared, the old term stays holder and the
+rotation retries. If space runs out between that check and the workspace claim,
+the handover command is recorded but never runs. The launch owner proves this
+(`stoppedBeforeWork`), the receipt says `handover: failed`, and one Incident
+asks for a new term.
+
 ### What moves with the seat
 
 - **Timers:** every live timer of the old term re-points at the new chat under
@@ -1086,10 +1095,11 @@ fresh workspace. Transferring the predecessor's workspace is part B2, which
 reverses decision 5 and adds a custody operation.
 
 - **Preflight before any flush.** A due worker is planned only when its
-  successor could launch: an operator login for the seat and a reusable
-  configuration (`launcher.configure`). Otherwise nothing is flushed or held,
-  and one Incident per worker and cause (`worker-rotation-unavailable-<chat>`:
-  `login_required` or `launch_unavailable`) stays open until it can launch.
+  successor could launch: an operator login for the seat, free disk above the
+  floor and a reusable configuration (`launcher.configure`). Otherwise nothing
+  is flushed or held, and one Incident per worker and cause
+  (`worker-rotation-unavailable-<chat>`: `login_required`, `launch_no_space` or
+  `launch_unavailable`) stays open until it can launch.
 - **Launch.** After the flush, `buildWorkerHandover` (server/worker-handoff.ts)
   is frozen with the configuration, and the term launcher starts the
   successor, titled `<seat> worker · <role>`. A launch not running in this

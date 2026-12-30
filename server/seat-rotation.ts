@@ -76,8 +76,12 @@ export interface SeatTermLauncher<Config = unknown> {
   configure(termChatId: string): Config;
   /** Prepare the chat, call `onPrepared` synchronously before its first command
    * is dispatched, then dispatch the handover as that first command. A throw
-   * from `onPrepared` aborts before dispatch. */
+   * from `onPrepared` aborts before dispatch. Refuses with `launch_no_space`
+   * before anything is prepared when free disk is below the floor. */
   start(launch: SeatTermLaunch<Config>): Promise<void>;
+  /** Why free disk would refuse a new chat right now, or null. Read before a
+   * worker is flushed or held; `start` and `resume` check again. */
+  spaceRefusal?(): string | null;
   /**
    * Read-only, for a launch this process is not running (after a failure or a
    * restart): the chat it prepared and its retained state.
@@ -85,7 +89,8 @@ export interface SeatTermLauncher<Config = unknown> {
    * - `accepted`: the handover command was acknowledged by the provider.
    * - `admitted`: the handover command was admitted into the chat (its turn
    *   may still be running, or its outcome is the chat's own to settle).
-   * - `admission_failed`: the handover command was recorded with a failure.
+   * - `admission_failed`: the handover command was recorded with a failure, or
+   *   its chat provably stopped before running it (its workspace was refused).
    *   The original identity cannot be reused.
    * - `in_flight`: the prepared chat has a live runtime; never start another.
    * - `resumable`: provably nothing was admitted; resume the same identity.
@@ -212,6 +217,7 @@ export class SeatRotationFailure extends Error {
     readonly code:
       | 'login_required'
       | 'launch_unavailable'
+      | 'launch_no_space'
       | 'launch_failed'
       | 'launch_blocked'
       | 'launch_stalled'
@@ -689,8 +695,8 @@ export class SeatRotationService {
 
   /**
    * Whether a due worker's successor could launch now: an operator login for
-   * the seat and a reusable configuration (Local Mac ordinary chat with an
-   * agent profile). Checked before planning, so a worker on an unsupported
+   * the seat, free disk above the floor and a reusable configuration (Local
+   * Mac ordinary chat with an agent profile). Checked before planning, so a worker on an unsupported
    * route is never flushed or held for nothing. A refusal opens one Incident
    * per worker and cause (its request id is derived, so repeats write
    * nothing); it resolves once the worker can launch.
@@ -703,11 +709,13 @@ export class SeatRotationService {
   private launchBlocker(seatId: string, chatId: string): SeatRotationFailure | null {
     const key = `worker-rotation-unavailable-${chatId}`.slice(0, 160);
     let failure: SeatRotationFailure | null = null;
+    const noSpace = this.ports.launcher.spaceRefusal?.() ?? null;
     if (!this.ports.authority(seatId, [chatId]))
       failure = new SeatRotationFailure(
         'login_required',
         'No current operator login for this seat. Sign in to Mitzo so the worker can rotate.',
       );
+    else if (noSpace) failure = new SeatRotationFailure('launch_no_space', noSpace);
     else
       try {
         this.ports.launcher.configure(chatId);
@@ -1442,7 +1450,7 @@ export class SeatRotationService {
         `${rotation.id}:handover-failed`,
         {
           incident: `Worker ${rotation.newChatId} took over, but its handover message failed (handover ${rotation.handoverId})`,
-          action: `Open the successor chat and retry its first message. Its Workers row and check-ins are already in place.`,
+          action: `Open the successor chat and retry its first message. If it cannot run, rotate this worker again. Its Workers row and check-ins are already in place.`,
           status: 'open',
         },
         'Mitzo worker rotation',
@@ -2481,7 +2489,7 @@ export class SeatRotationService {
         `${rotation.id}:handover-failed`,
         {
           incident: `Term ${receipt.toTerm} holds the seat, but its handover message failed (handover ${rotation.handoverId})`,
-          action: `Open the Term ${receipt.toTerm} chat and retry its first message. Its ledgers and check-ins are already in place.`,
+          action: `Open the Term ${receipt.toTerm} chat and retry its first message. If it cannot run, start a new term from Seat info. Its ledgers and check-ins are already in place.`,
           status: 'open',
         },
       );

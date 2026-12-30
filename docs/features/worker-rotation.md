@@ -594,7 +594,9 @@ mode, launched through the reviewed StartSession owner
 `manual` reuses the term's manual mode and route shape, and the launch still goes
 through StartSession, so "StartSession proposal" is covered without a parallel
 path. Without a current operator login, `auto` fails with `login_required`,
-opens an Incident and retries like terms.
+opens an Incident and retries like terms. While free disk is below the floor a
+due worker is neither flushed nor held (`launch_no_space`), and Rotate worker is
+refused with the same cause; see "Disk floor" in cos-seat.md.
 
 ## (e) Failure modes
 

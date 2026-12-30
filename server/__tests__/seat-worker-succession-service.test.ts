@@ -192,6 +192,33 @@ describe('the successor launch', () => {
     expect(seats.history('cos', 'incidents').writes).toHaveLength(1);
   });
 
+  it('neither flushes nor holds a worker while disk is below the floor, then rotates it', async () => {
+    let noSpace: string | null = 'Not enough disk: 19 GB free, need 20 GB.';
+    ports.launcher.spaceRefusal = () => noSpace;
+    await service.tick();
+    await service.tick();
+    expect(rotationOf()).toBeNull();
+    expect(deliverFlush).not.toHaveBeenCalled();
+    expect(seats.workerHold('w1')).toBeNull();
+    expect(() =>
+      service.rotateWorkerNow('cos', 'w1', { id: 'op', expiresAt: 1 } as AuthSession),
+    ).toThrowError(
+      expect.objectContaining({
+        details: expect.objectContaining({ cause: 'launch_no_space' }),
+      }),
+    );
+    const row = () => incidents().find((r) => r.key === 'worker-rotation-unavailable-w1')!;
+    expect(row().data).toMatchObject({
+      status: 'open',
+      cause: 'launch_no_space: Not enough disk: 19 GB free, need 20 GB.',
+    });
+
+    noSpace = null;
+    await service.tick();
+    expect(deliverFlush).toHaveBeenCalledTimes(1);
+    expect(row().data).toMatchObject({ status: 'resolved' });
+  });
+
   it('refuses before any flush prompt without an operator login (login_required)', async () => {
     authority = null;
     await service.tick();

@@ -6617,6 +6617,7 @@ export function startSeatRotation(prompts: SessionPromptService) {
     launchPort: async () => (await import('./session-launch-runtime.js')).createSessionLaunchPort(),
     bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+    diskFloor: () => currentDiskFloor(),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
     // Worker rotation activation (docs/features/worker-rotation.md, step 5):
     // each seat's worker policy decides (default auto at 65%, or after 1

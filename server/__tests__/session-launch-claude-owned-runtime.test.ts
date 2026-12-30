@@ -289,3 +289,49 @@ it('fails a Claude launch refused for disk after its command, and a new request 
   await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
   expect(x.calls).toHaveLength(1);
 }, 30_000);
+
+it('reads a seat handover refused for disk after its command as failed, never as admitted', async () => {
+  const x = await claudeLaunchFixture();
+  const { createSeatTermLauncher } = await import('../seat-rotation-runtime.js');
+  const port = x.port;
+  const launcher = createSeatTermLauncher({
+    events: x.chat.eventStore,
+    isLive: (id) => !!x.chat.registry.findBySessionId(id),
+    port: async () => port,
+    bindOperator: () => () => undefined,
+    isLoginCurrent: () => true,
+  });
+  // The fixture's operator connection carries the login the launch needs.
+  const start = port.start.bind(port);
+  port.start = (record, _authority, prepared) => start(record, x.authority, prepared);
+  const prepared: string[] = [];
+  const launch = {
+    rotationId: randomUUID(),
+    childSessionId: null,
+    config: x.propose().proposal.configuration,
+    prompt: 'Term 2 started automatically',
+    title: 'Seat term 2',
+    auth: x.f.auth,
+    onPrepared: (id: string) => void prepared.push(id),
+  };
+  // Below the floor beforehand: nothing is prepared, so no term is committed.
+  vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+  await expect(launcher.start(launch)).rejects.toMatchObject({ code: 'launch_no_space' });
+  expect(prepared).toEqual([]);
+  expect(await launcher.inspect(launch)).toEqual({ childSessionId: null, state: 'resumable' });
+  // Space at the check, gone at the workspace claim: the term is committed and
+  // its command recorded, but nothing ever runs it.
+  vi.stubEnv('MITZO_DISK_FLOOR_GB', undefined);
+  const assertSpace = port.assertSpace.bind(port);
+  vi.spyOn(port, 'assertSpace').mockImplementationOnce(async (configuration) => {
+    await assertSpace(configuration);
+    vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+  });
+  await expect(launcher.start(launch)).rejects.toThrow();
+  expect(prepared).toHaveLength(1);
+  expect(await launcher.inspect(launch)).toEqual({
+    childSessionId: prepared[0],
+    state: 'admission_failed',
+  });
+  expect(x.calls).toHaveLength(0);
+}, 30_000);
