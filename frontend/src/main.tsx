@@ -20,17 +20,21 @@ import './styles/appearance.css';
 import './pages/TerminalView.css';
 import './styles/motion.css';
 
-import { initializeChatStorage } from './lib/large-chat-storage';
+import { initializeChatStorage, onChatStorageFailure } from './lib/large-chat-storage';
 import { bootApp } from './boot';
 import {
   installClientErrorReporting,
+  reportChatStorageFailure,
   reportClientBoot,
   reportClientError,
 } from './lib/client-diagnostics';
 import { recordClientBuild } from './lib/build-identity';
+import { startBootMilestones } from './lib/boot-milestones';
 
 // The entry chunk's hashed URL identifies this client's release.
 recordClientBuild(import.meta.url);
+onChatStorageFailure(reportChatStorageFailure);
+startBootMilestones();
 initTheme();
 
 void bootApp({

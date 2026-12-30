@@ -1,4 +1,5 @@
 import { configDefaults, defineConfig } from 'vitest/config';
+import { availableParallelism } from 'node:os';
 import { resolve } from 'path';
 import CiUnitSequencer from './scripts/ci-unit-sequencer';
 
@@ -41,14 +42,22 @@ export default defineConfig({
     },
   },
   test: {
+    // Several agents run suites on one host beside the live service, so a local
+    // run leaves it cores and memory. CI runners are dedicated and keep Vitest's
+    // default. `--maxWorkers` or VITEST_MAX_WORKERS overrides this.
+    ...(process.env.CI
+      ? {}
+      : { maxWorkers: Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))) }),
     // Removes inherited service/credential variables and points REPO_PATH and
     // HOME at per-run temporary directories before any worker starts.
     globalSetup: [resolve(__dirname, 'tests/support/isolated-test-environment.ts')],
     // Every worker refuses loopback connections to live local service ports.
     // Each test also records its resolved timeout for the CI duration budget.
+    // Under a CI step deadline, a stuck worker answers SIGUSR2 with a Node report.
     setupFiles: [
       resolve(__dirname, 'tests/support/live-service-port-guard.ts'),
       resolve(__dirname, 'tests/support/test-timeout-meta.ts'),
+      resolve(__dirname, 'tests/support/ci-hang-report.ts'),
     ],
     sequence: { sequencer: CiUnitSequencer },
     // The native/configuration adapter reads literal values from the shared
@@ -72,6 +81,9 @@ export default defineConfig({
       // The free-space floor reads the host volume; suites that only allocate
       // test workspaces must not fail on a nearly full dev disk. Floor tests set it.
       MITZO_DISK_FLOOR_GB: '0',
+      // Runtimes never clone the host's real dependency store into test
+      // workspaces. Build-cache tests pass their own fake store.
+      MITZO_WORKSPACE_BUILD_CACHES: 'off',
       AUTH_PASSPHRASE: 'test-passphrase-for-vitest',
       AUTH_SECRET: 'test-secret-that-is-definitely-long-enough-for-hs256',
       COOKIE_MAX_AGE_HOURS: '1',

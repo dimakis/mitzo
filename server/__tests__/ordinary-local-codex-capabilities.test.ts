@@ -254,14 +254,22 @@ describe('bounded configuration-only capability snapshot', () => {
     expect(boundaries.refresh).not.toHaveBeenCalled();
     expect(boundaries.launch).not.toHaveBeenCalled();
     boundaries.cached.mockReturnValue({ models: [model] });
-    expect(c.inventory().accounts[0].models).toEqual([discovered]);
+    expect(c.inventory().accounts[0].models).toEqual([
+      // The shared projection derives the per-model image flag; the stale
+      // cached discovery stays and no provider refresh runs.
+      { ...discovered, inputImages: false },
+    ]);
   });
   it('does not invent thinking values where discovery has none', () => {
     const c = snapshot(
       targetConfig,
       profiles([{ ...host, models: [{ id: 'plain', label: 'Plain' }] }]),
     );
-    expect(c.inventory().accounts[0].models[0]).toEqual({ id: 'plain', label: 'Plain' });
+    expect(c.inventory().accounts[0].models[0]).toEqual({
+      id: 'plain',
+      label: 'Plain',
+      inputImages: false,
+    });
   });
   it.each([false, true])(
     'keeps the OpenShell default without fallback when local target/account is absent (gate %s)',

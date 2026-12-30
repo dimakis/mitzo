@@ -1,7 +1,7 @@
 # Pinned native alias qualification
 
-`scripts/qualify-codex-native-aliases.mjs` now selects official Codex `0.171.0`, digest
-`fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42`, and synthetic
+`scripts/qualify-codex-native-aliases.mjs` now selects official Codex `0.178.0`, digest
+`0c74a23811249746933bfb63fa345d14486cd88f199701b600ea503466e27532`, and synthetic
 named profiles through actual `command/exec`. All files, credentials and mutations
 are disposable. It makes no model calls and uses no account, production or staging
 configuration. Run outside an existing macOS Seatbelt sandbox:
@@ -12,7 +12,7 @@ node scripts/qualify-codex-native-aliases.mjs /absolute/pinned/codex
 
 The existing checked-in JSON and results below describe the prior 0.160.0 run;
 they do not qualify the new executable. Local kernel execution was blocked by
-the host's nested Seatbelt restriction; see [the upgrade evidence](codex-runtime-0.171.0.md).
+the host's nested Seatbelt restriction; see [the upgrade evidence](codex-runtime-0.178.0.md).
 The diagnostic exits **1**
 because the deliberately host-preexisting hardlink cases violate the broader
 original-unchanged/read-denied invariants. `testedNativeControlsPreservedOriginals`

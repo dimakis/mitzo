@@ -1,4 +1,4 @@
-import { assembleCommandPrompt } from './message-reply-context.js';
+import { admittedCommandWordings, assembleCommandPrompt } from './message-reply-context.js';
 import { admitToolFailureContinuation } from './tool-failure-continuation.js';
 import { agentContextAuthenticationFailure } from './agent-context-authority.js';
 import { MessageReplyIdSchema } from '@mitzo/protocol';
@@ -201,9 +201,12 @@ export class OwnedLocalCodexChatAdmission {
         child.assertReceipt();
         if (
           child.#payload.systemPrompt !== admission.#payload.systemPrompt ||
-          queued.prompt !==
-            assembleCommandPrompt(owner.eventStore, owner.sessionId, queued.id, child.#payload) ||
-          (queued.intent ?? queued.prompt) !== (child.#payload.intent ?? child.#payload.text) ||
+          !admittedCommandWordings(owner.eventStore, queued.id, child.#payload).some(
+            (payload) =>
+              queued.prompt ===
+                assembleCommandPrompt(owner.eventStore, owner.sessionId, queued.id, payload) &&
+              (queued.intent ?? queued.prompt) === (payload.intent ?? payload.text),
+          ) ||
           !isDeepStrictEqual(queued.images ?? [], child.#payload.images ?? []) ||
           queued.model !== child.#expected.selection.model ||
           (queued.reasoningEffort ?? null) !== child.#expected.selection.thinking ||
@@ -607,15 +610,16 @@ export class OwnedLocalCodexChatAdmission {
         admitted.#expected.selection.thinking,
       );
       if (
-        command.prompt !==
-          assembleCommandPrompt(
-            this.owner.eventStore,
-            this.owner.sessionId,
-            command.id,
-            admitted.#payload,
-          ) ||
-        (command.intent ?? command.prompt) !==
-          (admitted.#payload.intent ?? admitted.#payload.text) ||
+        !admittedCommandWordings(this.owner.eventStore, command.id, admitted.#payload).some(
+          (payload) =>
+            command.prompt ===
+              assembleCommandPrompt(
+                this.owner.eventStore,
+                this.owner.sessionId,
+                command.id,
+                payload,
+              ) && (command.intent ?? command.prompt) === (payload.intent ?? payload.text),
+        ) ||
         !isDeepStrictEqual(command.images ?? [], admitted.#payload.images ?? []) ||
         command.model !== admitted.#expected.selection.model ||
         (command.reasoningEffort ?? null) !== admitted.#expected.selection.thinking

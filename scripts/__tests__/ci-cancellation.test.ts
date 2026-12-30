@@ -50,6 +50,10 @@ it('the required browser aggregator still reports cancelled or incomplete select
   expect(enabled(jobs['browser-validation'].if, 'cancelled')).toBe(true);
 });
 
+it('the required native verdict still reports a cancelled or incomplete native run', () => {
+  expect(enabled(jobs['native-validation'].if, 'cancelled')).toBe(true);
+});
+
 it('unit shards stop superseded tests but retain failure evidence', () => {
   const step = jobs.unit.steps.find((candidate) => candidate.id === 'test');
   expect(enabled(step?.if, 'failure')).toBe(true);

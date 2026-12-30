@@ -4,6 +4,7 @@ import { useIsDesktop } from '../hooks/useMediaQuery';
 import { TabBar } from './TabBar';
 import { MitzoBrand } from './MitzoBrand';
 import { UiIcon } from './UiIcon';
+import { NativeAppUpdateNotice } from './NativeAppUpdateNotice';
 import { Link } from 'react-router-dom';
 import '../styles/header-actions.css';
 
@@ -90,6 +91,8 @@ function MobileShellLayout({ children }: { children: React.ReactNode }) {
             </Link>
           )}
         </header>
+        {/* Collection pages only: chats keep their screen for the conversation. */}
+        <NativeAppUpdateNotice />
         <div className="mobile-workspace-body">{children}</div>
         <TabBar />
       </div>

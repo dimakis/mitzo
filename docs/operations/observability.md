@@ -40,6 +40,29 @@ external volumes. An infrastructure-config change rolls the fingerprinted stack;
 application-only redeployments reuse its existing containers. Do not prune the Podman machine or its volumes as deployment
 cleanup. Named volumes survive container replacement; they do not replace backups.
 
+Loki runs in the Podman VM, whose clock can lag the Mac after sleep until it is
+resynced. Mitzo stamps log lines with the host clock, so Loki rejects a line
+more than `creation_grace_period` ahead of the VM clock as "timestamp too new".
+With the default 10m this happened 931 times on 9 Dec 2026 (`server-stderr.log`,
+in bursts after wake). The size of the lag was not measured, and this repository
+does not configure how the VM clock is resynced. If the guest clock pauses while
+the Mac sleeps, the lag can approach the sleep length, so the window is 168h:
+it covers overnight and weekend sleeps. Only this host writes to Loki, so the
+wider window admits nothing foreign. A longer lag still loses Loki lines until
+the VM clock is resynced; the local JSON log files are always complete.
+
+To measure the lag, run this straight after waking the Mac from a long sleep,
+before the VM clock is resynced, and record the result with the sleep length:
+
+```sh
+date -u; curl -sI http://127.0.0.1:3200/ready | grep -i '^date:'
+```
+
+The difference between the two times is the VM lag, to the second (Loki's
+`Date` header comes from the VM clock). "timestamp too new" in
+`server-stderr.log` after a sleep shorter than a week means the window is too
+small.
+
 The checker has an eight-second total request deadline. It queries actual Loki
 logs and Jaeger v3 traces directly and through Grafana's data-source proxy, and
 queries MLflow experiments/runs. A retained diagnostic run tagged

@@ -245,6 +245,20 @@ it('blocks uncertain delivery and resumes with a fresh login only through an exp
   expect(store.get(timer.id)).toMatchObject({ status: 'active', nextRunAt: 600050, runCount: 1 });
 });
 
+it('maps session-prompt command ids to delivery kinds without throwing', () => {
+  const { store } = fixture();
+  const input = {
+    requestId: randomUUID(),
+    sessionId: 'coordinator',
+    text: 'Task T is complete.',
+    workId: 'T',
+  };
+  const delivery = store.message(input, auth, 'worker', 0);
+  expect(store.deliveryKindForCommand(delivery.commandId)).toBe('agent');
+  expect(store.deliveryKindForCommand('session-prompt:missing-delivery')).toBeUndefined();
+  expect(store.deliveryKindForCommand('plain-command')).toBeUndefined();
+});
+
 it('retains agent callback identity and rejects changed recipients or source identity on retry', () => {
   const { store } = fixture();
   const input = {

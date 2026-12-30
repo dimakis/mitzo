@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, expect, it, vi } from 'vitest';
 import type { SessionLaunchConfig } from '@mitzo/protocol';
 import { SessionLaunchConfigEditor } from '../SessionLaunchConfigEditor';
+import { QuickSettingsContext } from '../../lib/quick-settings-context';
 import { apiFetch } from '../../lib/api-fetch';
 import { localInventoryFixture } from '../../test-utils/local-inventory-fixture';
 import type { ChatRuntimeSelection } from '../../lib/chat-runtime-selection';
@@ -86,6 +87,70 @@ it('reviews existing picker observations, retains Local Mac host and edits isola
   expect(observed.contextBlocks).toEqual(['A handoff with spaces\nand newlines']);
   expect(observed.runtime).not.toHaveProperty('capabilityRevision');
   expect(screen.queryByText('Make default for new chats')).toBeNull();
+});
+
+it('keeps account, model and thinking editable when the review card opens inside chat quick settings', async () => {
+  // Links & access renders inside WorkspaceControls, whose quick-settings
+  // navigation would otherwise turn these pickers into rows that open pages
+  // of the hidden chat sheet, so a proposer's account could not be changed.
+  const inventory = localInventoryFixture();
+  const reviewer = {
+    account: {
+      accountId: 'enmaas-codex',
+      provider: 'openai-codex' as const,
+      profileRevision: 'routing-r2',
+    },
+    label: 'EnMaaS Codex',
+    models: [{ id: 'gpt-fixture', label: 'GPT fixture', reasoningEfforts: ['medium', 'xhigh'] }],
+    modelDiscovery: { source: 'configured' as const, stale: false },
+  };
+  inventory.accounts.push(reviewer);
+  inventory.routes.push({ ...inventory.routes[0], account: reviewer.account });
+  vi.mocked(apiFetch).mockImplementation(async () => Response.json(inventory));
+  const navigate = vi.fn();
+  let observed!: SessionLaunchConfig;
+  function Fixture() {
+    const [configuration, setConfiguration] = useState<SessionLaunchConfig>({
+      version: 1,
+      runtime: {
+        version: 1,
+        account: { accountId: 'personal', model: 'luna-fixture', reasoningEffort: 'high' },
+        accountReference: inventory.accounts[0].account,
+        agentProfile: null,
+        execution: { location: 'local', targetId: 'mac' },
+      },
+      mode: 'agent',
+      isolation: true,
+      repositoryWorkspaceId: null,
+      contextBlocks: [],
+      extraTools: [],
+    });
+    observed = configuration;
+    return <SessionLaunchConfigEditor configuration={configuration} onChange={setConfiguration} />;
+  }
+  render(
+    <BrowserRouter>
+      <QuickSettingsContext.Provider value={{ page: null, summaryRoot: null, navigate }}>
+        <Fixture />
+      </QuickSettingsContext.Provider>
+    </BrowserRouter>,
+  );
+  const account = await screen.findByRole('combobox', { name: 'Account' });
+  expect(account).toHaveProperty('disabled', false);
+  await waitFor(() => expect(screen.getByRole('option', { name: 'EnMaaS Codex' })).toBeTruthy());
+  fireEvent.change(account, { target: { value: 'enmaas-codex' } });
+  await waitFor(() => expect(observed.runtime.account?.accountId).toBe('enmaas-codex'));
+  expect(observed.runtime.accountReference).toEqual(reviewer.account);
+  fireEvent.change(screen.getByRole('combobox', { name: 'Model' }), {
+    target: { value: 'gpt-fixture' },
+  });
+  await waitFor(() => expect(observed.runtime.account?.model).toBe('gpt-fixture'));
+  fireEvent.change(screen.getByRole('combobox', { name: 'Thinking level' }), {
+    target: { value: 'xhigh' },
+  });
+  await waitFor(() => expect(observed.runtime.account?.reasoningEffort).toBe('xhigh'));
+  // Nothing navigated the hidden chat settings sheet.
+  expect(navigate).not.toHaveBeenCalled();
 });
 
 it.each(['mac', 'retired-host', null])(

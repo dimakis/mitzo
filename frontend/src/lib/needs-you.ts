@@ -35,6 +35,8 @@ export interface NeedsYouEntry {
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
   /** kind `resume`: the exact blocked timers one tap resumes. */
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
+  /** kind `question`: its card expired before anyone answered; answer it in the chat. */
+  unanswered?: true;
 }
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
@@ -43,6 +45,8 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   inbox: 'Inbox',
   resume: 'Timers',
   merge_ready: 'Merge queue',
+  orphaned_prs: 'Workers',
+  worker_held: 'Workers',
   disk: 'Disk',
 };
 
@@ -142,6 +146,7 @@ export function entryFromSeatItem(
           },
         }
       : {}),
+    ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
   };
 }
 
@@ -229,7 +234,12 @@ export function entryFromNotification(
       (item.permId && item.body) ||
       'Untitled chat',
     createdAt: item.createdAt,
-    ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+    // An unanswered question has no deadline left; it waits for the operator.
+    ...(item.unanswered
+      ? { unanswered: true as const }
+      : item.expiresAt === undefined
+        ? {}
+        : { expiresAt: item.expiresAt }),
     target: item.sessionId
       ? `/chat/${encodeURIComponent(item.sessionId)}`
       : `/inbox?notice=${encodeURIComponent(item.id)}`,

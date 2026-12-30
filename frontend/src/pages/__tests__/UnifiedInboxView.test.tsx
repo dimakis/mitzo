@@ -156,6 +156,40 @@ describe('combined Inbox', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Undo' }));
     await waitFor(() => expect(mutate).toHaveBeenCalledWith('/inbox%3Aidea.md/restore'));
   });
+  it('lists a question that expired unanswered and lets it be dismissed', async () => {
+    const unanswered = {
+      ...request,
+      id: 'permission:q',
+      kind: 'question',
+      permId: 'q',
+      title: 'A session has a question',
+      resolvedAt: 2,
+      resolution: 'expired',
+      unanswered: true,
+      request: { toolName: 'AskUserQuestion', toolInput: '' },
+    };
+    vi.mocked(apiFetch).mockImplementation(
+      async (path) =>
+        new Response(
+          JSON.stringify(
+            String(path).includes('/records/')
+              ? unanswered
+              : { items: [unanswered], total: 1, needsYou: 1, sources: [] },
+          ),
+        ),
+    );
+    // Start from the list: on a phone, selecting a record replaces the list.
+    show('/inbox');
+    expect(
+      await screen.findByText(
+        (_, node) => node?.tagName === 'SMALL' && node.textContent === 'Question · Unanswered',
+      ),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'A session has a question' }));
+    expect(await screen.findByText(/Question expired unanswered/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    await waitFor(() => expect(mutate).toHaveBeenCalledWith('/permission%3Aq/archive'));
+  });
   it('retains authenticated one-shot responses rather than resolving by reading', async () => {
     vi.mocked(apiFetch).mockImplementation(
       async (path) =>

@@ -98,6 +98,7 @@ it.each(['async', 'sync', 'wrapped'] as const)(
       'AgentProposeTask',
       'AttachRepositoryCheckout',
       'StartSession',
+      'SessionAccounts',
       'TelosCreateSession',
       'ReadToolOutput',
     ]);

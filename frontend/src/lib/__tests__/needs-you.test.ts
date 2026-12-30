@@ -160,6 +160,31 @@ describe('entryFromNotification (seat store unavailable)', () => {
     });
   });
 
+  it('keeps a question whose card expired as unanswered, without a deadline', () => {
+    const base = approvalFixture();
+    const question = approvalFixture({
+      kind: 'question',
+      resolvedAt: now - 1,
+      resolution: 'expired',
+      unanswered: true,
+      request: {
+        ...base.request!,
+        questions: [
+          { id: 'q', question: 'Who fixes it?', header: '', options: [], multiSelect: false },
+        ],
+      },
+    });
+    const entry = entryFromNotification(question, new Map());
+    expect(entry).toMatchObject({ kind: 'question', asked: 'Who fixes it?', unanswered: true });
+    expect(entry.expiresAt).toBeUndefined();
+    expect(
+      entryFromSeatItem(
+        { ...seatItemFixture(now), kind: 'question', unanswered: true, expiresAt: null },
+        new Map(),
+      ),
+    ).toMatchObject({ kind: 'question', unanswered: true });
+  });
+
   it('excerpts the request input on one bounded line', () => {
     const base = approvalFixture();
     const long = approvalFixture({
