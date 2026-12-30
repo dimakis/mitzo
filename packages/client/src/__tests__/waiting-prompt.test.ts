@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { isWaitingPrompt } from '@mitzo/protocol';
 import { messagesReducer, INITIAL_MESSAGES_STATE } from '../slices/messages.js';
+import { mergeLiveWithDurable } from '../store.js';
 import type { MessagesAction, MessagesState } from '../slices/messages.js';
 
 const apply = (state: MessagesState, ...actions: MessagesAction[]) =>
@@ -74,4 +75,24 @@ it('recognises a waiting prompt after a reload or on a second device, but not au
   expect(isWaitingPrompt({ ...waiting, messageId: 'agent-message:peer' })).toBe(false);
   expect(isWaitingPrompt({ ...waiting, steersMessageId: 'first' })).toBe(false);
   expect(isWaitingPrompt({ ...waiting, commandState: 'cancelled' })).toBe(false);
+});
+
+it('keeps a started prompt in place when a snapshot read before its start arrives late', () => {
+  const snapshot = {
+    messageId: 'next',
+    role: 'user' as const,
+    blocks: [],
+    startedSeq: 4,
+    commandState: 'queued' as const,
+    commandStateSeq: 5,
+  };
+  const live = { ...snapshot, startedSeq: 7, commandState: 'running' as const, commandStateSeq: 7 };
+  expect(mergeLiveWithDurable(live, snapshot)).toMatchObject({
+    startedSeq: 7,
+    commandState: 'running',
+  });
+  expect(mergeLiveWithDurable(snapshot, live)).toMatchObject({
+    startedSeq: 7,
+    commandState: 'running',
+  });
 });
