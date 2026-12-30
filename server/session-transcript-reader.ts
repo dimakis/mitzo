@@ -46,6 +46,8 @@ interface Dependencies {
     configDirectory: string,
   ): Promise<RawSdkMessage[]>;
   onLegacyParseError(sessionId: string, error: unknown): void;
+  /** Prompts the server still holds; undefined when its queue cannot tell. */
+  heldPrompts?(sessionId: string): ReadonlySet<string> | undefined;
 }
 
 /** One durable prefix per read. The store retains ownership, decoding and cursor semantics. */
@@ -205,9 +207,16 @@ export function createSessionTranscriptReader(read: Dependencies) {
       }
     });
   const paged = <T extends { messages: RestoredMessage[] }>(
+    sessionId: string,
     value: T,
     page?: TranscriptPageBounds,
-  ) => (page ? { ...value, ...selectTranscriptPage(value.messages, page) } : value);
+  ) =>
+    page
+      ? {
+          ...value,
+          ...selectTranscriptPage(value.messages, page, () => read.heldPrompts?.(sessionId)),
+        }
+      : value;
   return {
     async getMessages(sessionId: string, cursor?: number) {
       if (!sessionFor(sessionId)) return [];
@@ -220,6 +229,7 @@ export function createSessionTranscriptReader(read: Dependencies) {
     async getReconnectTranscript(sessionId: string, cursor: number, page?: TranscriptPageBounds) {
       if (!sessionFor(sessionId)) return { messages: [], current: null, currents: [] };
       return paged(
+        sessionId,
         project(sessionId, await eventsFor(sessionId, cursor), replayEventsToTranscript),
         page,
       );
@@ -230,11 +240,13 @@ export function createSessionTranscriptReader(read: Dependencies) {
       // Already observed an empty prefix: do not call getMessages and query it again.
       if (!events.length)
         return paged(
+          sessionId,
           { messages: await legacyMessages(sessionId), current: null, currents: [], cursor: 0 },
           page,
         );
       await observeTranscriptAsync('workspace_recovery', () => recoverWorkspace(sessionId));
       return paged(
+        sessionId,
         {
           ...project(sessionId, events, replayEventsToTranscript),
           cursor: events[events.length - 1].seq,

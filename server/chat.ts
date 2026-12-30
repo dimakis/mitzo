@@ -242,6 +242,7 @@ import {
   trackCodexProviderAdmission,
   publicCodexRuntimeError,
   publicCodexStartupError,
+  readCodexQueueOverview,
 } from './codex-chat-session.js';
 import {
   loadAccountProfiles,
@@ -7877,6 +7878,26 @@ const transcriptReader = createSessionTranscriptReader({
       dir,
       limit: SESSION_MESSAGES_LIMIT,
     })) as import('./conversation-transcript.js').RawSdkMessage[],
+  heldPrompts: (sessionId) => {
+    try {
+      const harness = eventStore.getSessionRuntimeBinding(sessionId)?.harness.implementation;
+      if (harness === 'claude-sdk')
+        return new Set(eventStore.getPendingOrdinaryLocalVertexCommandIds(sessionId));
+      const binding = eventStore.getSession(sessionId)?.accountBinding;
+      if (harness !== 'codex' || !binding) return undefined;
+      const { queued, hasMore } = readCodexQueueOverview(sessionId, binding);
+      return hasMore ? undefined : new Set(queued.map(({ id }) => id));
+    } catch (error) {
+      // The page then reaches back on the stored state alone, within its cap.
+      log.warn('Held prompts could not be read for a transcript page', {
+        stage: 'transcript_page',
+        code: 'held_prompts_unreadable',
+        sessionId,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return undefined;
+    }
+  },
   onLegacyParseError: (sessionId, error) =>
     log.warn('failed to parse session messages', {
       sessionId,

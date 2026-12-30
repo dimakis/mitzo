@@ -56,6 +56,7 @@ import type { UseVoiceReturn } from '../hooks/useVoice';
 import type { TokensState as TokenState } from '@mitzo/client';
 import { useDraft, type DraftSessionAssignment } from '../hooks/useDraft';
 import { useQueuedMessages } from '../hooks/useQueuedMessages';
+import type { WaitingPrompts } from '../hooks/useWaitingPrompts';
 import { useEnterSteers } from '../hooks/useEnterSteers';
 import {
   type ChatDraft,
@@ -167,6 +168,8 @@ interface Props {
   compactionError?: string;
   compactionTruncated?: boolean;
   messages?: FinishedMessage[];
+  /** Prompts the server holds behind the current turn, listed in "Up next". */
+  waitingPrompts?: WaitingPrompts;
   current?: StreamingMessage | null;
   bootContext?: BootContextMeta | null;
   sessionContext?: string | null;
@@ -307,6 +310,7 @@ function ChatInputContent({
   compactionError,
   compactionTruncated,
   messages = EMPTY_MESSAGES,
+  waitingPrompts,
   current,
   bootContext,
   sessionContext,
@@ -1515,6 +1519,11 @@ function ChatInputContent({
     (interruptLabel === 'Steer current turn' && activeContextBlocks.length
       ? 'Queue context changes as a new message. Corrections keep the active turn’s context.'
       : undefined);
+  // While its hand-off is unconfirmed a prompt keeps its row in this device's queue.
+  const waitingRows =
+    waitingPrompts?.waiting.filter(
+      (prompt) => !queuedMessages.some((draft) => draft.queueEntryId === prompt.id),
+    ) ?? [];
   const steerOnEnter =
     interruptLabel === 'Steer current turn' &&
     !!onInterrupt &&
@@ -1672,10 +1681,13 @@ function ChatInputContent({
           <em>{voice.partialTranscript}</em>
         </div>
       )}
-      {(queuedMessages.length > 0 || queueEditorOpen) && (
+      {(queuedMessages.length > 0 || waitingRows.length > 0 || queueEditorOpen) && (
         <QueuedDraftTray
           key={`queued-drafts:${composerScope}`}
           queue={queuedMessages}
+          waiting={waitingRows}
+          cancellingWaiting={waitingPrompts?.cancelling}
+          onCancelWaiting={waitingPrompts?.cancel}
           paused={queuePaused}
           busy={queueBusy}
           running={running}
@@ -1732,6 +1744,12 @@ function ChatInputContent({
         />
       )}
       {queueError?.scope === composerScope && <ChatStatusMessage error={queueError.text} />}
+      {!!waitingPrompts?.notice && (
+        <ChatStatusMessage
+          error={waitingPrompts.notice}
+          action={{ label: 'Dismiss', onClick: waitingPrompts.dismissNotice }}
+        />
+      )}
       <ChatStatusMessage
         status={sendDisabledReason}
         action={

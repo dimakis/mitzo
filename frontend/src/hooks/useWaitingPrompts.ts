@@ -1,0 +1,165 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isWaitingPrompt, type FinishedMessage, type MessageReplyContext } from '@mitzo/protocol';
+import { ServerQueueApiClient } from '@mitzo/client';
+import { useMitzoStore } from '@mitzo/client/hooks';
+import { apiFetch } from '../lib/api-fetch';
+
+/** A prompt the server already holds, shown in "Up next" until its turn starts. */
+export interface WaitingPrompt {
+  id: string;
+  text: string;
+  images: string[];
+  replyTo?: MessageReplyContext;
+  /** Not yet accepted by the server, so there is nothing to cancel there. */
+  sending: boolean;
+}
+
+export interface WaitingPrompts {
+  /** The conversation without the prompts listed in `waiting`. */
+  transcript: FinishedMessage[];
+  waiting: WaitingPrompt[];
+  cancelling: string | null;
+  notice: string;
+  cancel(id: string): Promise<void>;
+  dismissNotice(): void;
+}
+
+const NONE: ReadonlySet<string> = new Set();
+/** A just-accepted prompt may reach the server's list a moment after its state. */
+const RECHECK_MS = 1000;
+const serverQueue = new ServerQueueApiClient(apiFetch);
+
+const withId = (ids: ReadonlySet<string>, id: string) => new Set([...ids, id]);
+
+/**
+ * Split a conversation into its transcript and the operator prompts waiting on
+ * the server. Only a prompt returned in `waiting` is left out of `transcript`,
+ * so a prompt is always visible in one of the two.
+ */
+export function useWaitingPrompts(
+  sessionId: string | null | undefined,
+  messages: FinishedMessage[],
+): WaitingPrompts {
+  const queueRevision = useMitzoStore((state) => state.queueRevision);
+  /** Stored as queued, but the server no longer holds it (it started or failed). */
+  const [released, setReleased] = useState(NONE);
+  const [cancelled, setCancelled] = useState(NONE);
+  const [cancelling, setCancelling] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+  const [check, setCheck] = useState(0);
+  const session = useRef(sessionId);
+  session.current = sessionId;
+
+  useEffect(() => {
+    setReleased(NONE);
+    setCancelled(NONE);
+    setCancelling(null);
+    setNotice('');
+  }, [sessionId]);
+
+  const candidates = useMemo(() => messages.filter(isWaitingPrompt), [messages]);
+
+  // The stored state can outlive the prompt (a failed dispatch records none).
+  // Ask the server before leaving a prompt in "Up next" indefinitely.
+  const admitted = candidates
+    .filter((message) => message.commandState === 'queued')
+    .map((message) => message.messageId)
+    .join('\n');
+  useEffect(() => {
+    if (!sessionId || !admitted) return;
+    const ids = admitted.split('\n');
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reconcile = async (final: boolean): Promise<void> => {
+      const held = await serverQueue.held(sessionId, signal);
+      if (signal.aborted || !held) return;
+      const absent = ids.filter((id) => !held.has(id));
+      if (absent.length && !final) {
+        timer = setTimeout(() => void reconcile(true).catch(report), RECHECK_MS);
+        return;
+      }
+      setReleased((current) => {
+        const next = new Set([...current].filter((id) => !held.has(id)));
+        for (const id of absent) next.add(id);
+        return next.size === current.size && [...next].every((id) => current.has(id))
+          ? current
+          : next;
+      });
+    };
+    // An unreadable queue keeps the stored state: the prompt stays in "Up next".
+    const report = (cause: unknown) => {
+      if (signal.aborted) return;
+      console.warn('Waiting prompts could not be checked', {
+        code: 'waiting_prompts_unverified',
+        stage: 'read_queue',
+        sessionId,
+        cause: cause instanceof Error ? cause.name : typeof cause,
+      });
+    };
+    void reconcile(false).catch(report);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [sessionId, admitted, queueRevision, check]);
+
+  const { transcript, waiting } = useMemo(() => {
+    const listed = candidates.filter(
+      ({ messageId }) => !released.has(messageId) && !cancelled.has(messageId),
+    );
+    const hidden = new Set(listed.map(({ messageId }) => messageId));
+    return {
+      transcript:
+        hidden.size || cancelled.size
+          ? messages
+              .filter(({ messageId }) => !hidden.has(messageId))
+              .map((message) =>
+                cancelled.has(message.messageId) && isWaitingPrompt(message)
+                  ? { ...message, commandState: 'cancelled' as const }
+                  : message,
+              )
+          : messages,
+      waiting: listed.map((message): WaitingPrompt => ({
+        id: message.messageId,
+        text: message.blocks.find((block) => block.blockType === 'text')?.content ?? '',
+        images: message.images ?? [],
+        sending: message.commandState === 'sending',
+        ...(message.inReplyTo ? { replyTo: message.inReplyTo } : {}),
+      })),
+    };
+  }, [candidates, released, cancelled, messages]);
+
+  const cancel = useCallback(
+    async (id: string) => {
+      if (!sessionId || cancelling) return;
+      const current = () => session.current === sessionId;
+      setCancelling(id);
+      setNotice('');
+      try {
+        const outcome = await serverQueue.cancel(sessionId, id, AbortSignal.timeout(15000));
+        if (!current()) return;
+        if (outcome === 'cancelled') setCancelled((ids) => withId(ids, id));
+        else setNotice('Not cancelled. This prompt may have already started.');
+      } catch (cause) {
+        console.warn('Waiting prompt could not be cancelled', {
+          code: 'waiting_prompt_cancel_unconfirmed',
+          stage: 'cancel',
+          sessionId,
+          commandId: id,
+          cause: cause instanceof Error ? cause.message : typeof cause,
+        });
+        if (current()) setNotice('Could not confirm the cancellation. The prompt may still run.');
+      } finally {
+        if (current()) {
+          setCancelling(null);
+          setCheck((value) => value + 1);
+        }
+      }
+    },
+    [sessionId, cancelling],
+  );
+  const dismissNotice = useCallback(() => setNotice(''), []);
+
+  return { transcript, waiting, cancelling, notice, cancel, dismissNotice };
+}

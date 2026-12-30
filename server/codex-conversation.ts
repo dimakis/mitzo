@@ -404,7 +404,8 @@ export interface CodexConversationOptions {
   onThreadChanged?: (threadId: string) => void | Promise<void>;
   assertSteeringCurrent?: () => void;
   prepareSteeringText?: (input: CodexSteerInput) => string;
-  onCommandQueued?: (commandId: string) => void;
+  /** `behindTurn`: another command was active or queued ahead of this one. */
+  onCommandQueued?: (commandId: string, behindTurn?: boolean) => void;
   onSteeringUpdate?: (input: CodexSteerInput, status: 'steering' | CodexSteerStatus) => void;
   onProviderDispatch?: (commandId: string) => void;
   /** Persist an exact provider turn receipt after turn/start confirms its ID. */
@@ -1752,6 +1753,11 @@ export class CodexConversation {
     else if (model !== this.opts.profile.model) throw new Error('Model unavailable');
   }
   enqueue(input: CodexCommandInput) {
+    // Read before saving: a failed read then refuses the send with nothing stored.
+    const behindTurn =
+      !!this.active ||
+      (!!this.binding &&
+        this.opts.store.queueSummary(this.opts.conversationId, this.binding).queued > 0);
     const persist = () => this.persistQueuedInput(input);
     const { saved, model, reasoningEffort } = this.opts.withQueueMutation
       ? this.opts.withQueueMutation(persist)
@@ -1768,7 +1774,7 @@ export class CodexConversation {
           this.active ? 'active_turn' : this.paused ? 'recovery' : 'queued',
         );
       }
-      this.opts.onCommandQueued?.(input.id);
+      this.opts.onCommandQueued?.(input.id, behindTurn);
     }
     this.notifyQueueChange();
     return { model, reasoningEffort };
