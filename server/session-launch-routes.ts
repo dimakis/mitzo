@@ -54,7 +54,8 @@ function logSessionLaunchRouteFailure(
       : { causeType: error instanceof Error ? error.name : typeof error }),
   };
   if (cancelled) log.debug('Session launch request cancelled', fields);
-  else if (status >= 500) log.error('Session launch request failed', fields);
+  // 507 is an expected refusal: free disk space is below the floor.
+  else if (status >= 500 && status !== 507) log.error('Session launch request failed', fields);
   else log.warn('Session launch request refused', fields);
 }
 

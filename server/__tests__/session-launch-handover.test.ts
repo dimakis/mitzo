@@ -28,6 +28,7 @@ function fixture() {
   const start = vi.fn();
   const service = new SessionLaunchService(store, {
     validate: vi.fn(),
+    assertSpace: vi.fn(),
     start,
     inspect: vi.fn(),
   });
