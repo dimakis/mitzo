@@ -43,8 +43,8 @@ Reason: Dimitri reported on 23 December 2026 that a message sent during a turn
 appeared in the transcript, above the running turn's activity, instead of in the
 queue. The server hand-off above (#1553) caused this: the prompt left the tray
 at once and was drawn as a transcript row. The hand-off itself is unchanged.
-This layout is not recorded in the approved design ledger; that needs Dimitri's
-explicit approval.
+Dimitri approved this layout on 30 December 2026; the design ledger records it as
+`chat-status/waiting-prompts-up-next-2026-12-30`.
 
 - A prompt the server holds is listed first in "Up next", in dispatch order, and
   is left out of the transcript. This covers Claude SDK and Codex chats.
