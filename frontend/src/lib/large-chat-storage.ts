@@ -132,6 +132,9 @@ export class LargeChatStorage {
         return;
       } catch (error) {
         if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error;
+        // IndexedDB records hold full values: a payload would compete for the same
+        // space, and its reference would be read back as the draft's own text.
+        if (this.disk.isLegacy) throw error;
         // A draft can spill to IndexedDB while its smaller outgoing copy still
         // takes this path. Quota depends on all stored data, not just this value.
         // Use the same durable barrier below; never discard other saved records.
@@ -178,7 +181,7 @@ export class LargeChatStorage {
             );
           const reference = PREFIX + id;
           this.disk.setItem(key, reference);
-          await this.disk.flush?.();
+          await this.disk.flush?.(key);
           this.cache.set(key, { reference, value });
           this.writes.delete(key);
           this.errors.delete(key);

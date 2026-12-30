@@ -1,7 +1,7 @@
 import { createBrowserId } from './browser-crypto';
 import { ChatStorageFailure } from './chat-storage-lifecycle';
 import { readChatStorage } from './chat-storage-read';
-import { chatStorageScope } from './chat-storage-scope';
+import { chatContentKind, chatStorageScope, isChatProofKey } from './chat-storage-scope';
 import { ChatStorageWriteTimeout, writeChatStorage } from './chat-storage-write';
 
 type LegacyDisk = Pick<Storage, 'length' | 'key' | 'getItem'>;
@@ -18,7 +18,7 @@ type PendingWrite = {
   authority?: boolean;
   /** Synchronous steps that wrote it, such as a copy and its source's retirement. */
   steps: Set<number>;
-  /** Text this save clears from a draft or queue. A save still holding the only
+  /** What this save clears from a draft or queue. A save still holding the only
    * other copy of it must commit first. */
   clears: string[];
   attempts: number;
@@ -46,8 +46,14 @@ const conflict = () =>
     'chat_storage_conflict',
     'This draft changed in another tab. Keep this window open and preserve your edits.',
   );
-const busy = () =>
-  new ChatStorageFailure('chat_storage_busy', 'An earlier save is still being retried. Try again.');
+/** Another chat's failure is the cause, never the error: callers act on errors
+ * such as a full storage as their own. */
+const busy = (cause?: unknown) =>
+  new ChatStorageFailure(
+    'chat_storage_busy',
+    'An earlier save is still being retried. Try again.',
+    { cause },
+  );
 const notLoaded = () =>
   new ChatStorageFailure('chat_storage_not_loaded', 'Saved chat storage is loading');
 
@@ -198,18 +204,18 @@ export class IndexedChatDisk {
     const scope = chatStorageScope(key);
     const lane = this.laneOf(scope);
     const current = this.readValue(key);
-    const cleared = clearedText(scope, current, value);
+    const cleared = clearedContent(key, current, value);
     for (const other of this.lanes()) {
       if (other === lane) continue;
       // One step cannot span a held lane and another: nothing would keep a copy
       // ahead of its source's retirement. Neither may a later step clear text
       // whose other copy is still held. Refuse, as the ordered queue would.
       const splitsStep = step.lanes.has(other) && (this.held.has(other) || this.held.has(lane));
-      if (!splitsStep && !(this.held.has(other) && holdsText(other.queue, cleared))) continue;
+      if (!splitsStep && !(this.held.has(other) && holdsContent(other.queue, cleared))) continue;
       step.lanes.add(lane);
       const blocked = this.held.has(other) ? other : lane;
       this.schedule(blocked);
-      throw blocked.failed?.error ?? busy();
+      throw blocked === lane && lane.failed ? lane.failed.error : busy(blocked.failed?.error);
     }
     step.lanes.add(lane);
     if (lane.failed) {
@@ -269,7 +275,7 @@ export class IndexedChatDisk {
     const existing = value === null ? undefined : this.coalescible.get(key);
     const write = existing ?? { record, legacy, steps: new Set<number>(), clears: [], attempts: 0 };
     write.steps.add(step.id);
-    if (cleared !== undefined) write.clears.push(cleared);
+    write.clears.push(...cleared);
     if (existing) existing.record = record;
     else lane.queue.push(write);
     if (authority) write.authority = true;
@@ -313,7 +319,7 @@ export class IndexedChatDisk {
       if (this.queued.get(key) === write) this.queued.delete(key);
       if (this.writes.get(key) === write) this.writes.delete(key);
       lane.failed = undefined;
-      if (!lane.queue.length) this.held.delete(lane);
+      this.rejoin();
     } catch (error) {
       write.attempts++;
       // A save that keeps failing is that save's problem, whatever it reports.
@@ -333,6 +339,18 @@ export class IndexedChatDisk {
       this.changed();
     }
   }
+  /** Return set-aside saves to the main lane once their failed save commits, so
+   * a recovered chat is not treated as failing until its last save is written.
+   * No main save depends on them, so they keep their order in front of it. */
+  private rejoin() {
+    for (const lane of this.held) {
+      if (lane.failed || (lane.queue.length && this.main.failed)) continue;
+      this.held.delete(lane);
+      this.main.queue.unshift(...lane.queue);
+      this.main.retry ||= lane.retry;
+      if (this.step.lanes.delete(lane)) this.step.lanes.add(this.main);
+    }
+  }
   /** Move a failed save, and every save that must follow it, out of the way of
    * the others. Nothing is dropped and their relative order is unchanged. */
   private holdDependents(failed: PendingWrite): Lane {
@@ -348,7 +366,7 @@ export class IndexedChatDisk {
         const follows =
           lane.scopes.has(scopeOf(write)) ||
           [...write.steps].some((id) => steps.has(id)) ||
-          write.clears.some((text) => holdsText(moved, text));
+          holdsContent(moved, write.clears);
         if (!follows) continue;
         moved.add(write);
         lane.scopes.add(scopeOf(write));
@@ -390,31 +408,62 @@ export class IndexedChatDisk {
 }
 const scopeOf = (write: PendingWrite) => chatStorageScope(write.record.key);
 
-/** The user text in a draft: plain, or the text field of a rich draft. */
-function draftText(value: string): string {
+type Written = {
+  text?: unknown;
+  images?: unknown;
+  contextBlocks?: unknown;
+  queueEntryId?: unknown;
+};
+/** What identifies one draft or queued message in another record: its text, or
+ * its attachments when it has none. */
+function contentOf(written: Written): string[] {
+  if (typeof written.text === 'string' && written.text.trim()) return [written.text.trim()];
+  const images = Array.isArray(written.images) ? (written.images as Array<{ data?: unknown }>) : [];
+  const blocks = Array.isArray(written.contextBlocks) ? (written.contextBlocks as unknown[]) : [];
+  return [...images.map((image) => image?.data), ...blocks].filter(
+    (part): part is string => typeof part === 'string' && part !== '',
+  );
+}
+function writtenIn(key: string, value: string | null): Written[] {
+  const kind = chatContentKind(key);
+  if (!kind || !value) return [];
+  if (kind === 'plain') return [{ text: value }];
   try {
     const parsed: unknown = JSON.parse(value);
-    if (parsed && typeof parsed === 'object')
-      return 'text' in parsed && typeof parsed.text === 'string' ? parsed.text : '';
+    const written = kind === 'queue' ? parsed : [parsed];
+    if (Array.isArray(written) && written.every((item) => item && typeof item === 'object'))
+      return written as Written[];
   } catch {
-    // Plain text.
+    // Unreadable: only an exact copy can match it.
   }
-  return value;
+  return [{ text: value }];
 }
-/** What this save removes from a draft or queue, or undefined when it removes
- * nothing. Empty text (images, a whole queue) means its content is unknown. */
-function clearedText(scope: string, current: string | null, next: string | null) {
-  if (scope.startsWith('key:') || !current || current === next) return undefined;
-  const text = draftText(current);
-  if (next !== null && (!text || draftText(next))) return undefined;
-  return text.trim();
+/** What this save removes from a draft or queue. Editing a draft or a queued
+ * message in place removes nothing. */
+function clearedContent(key: string, current: string | null, next: string | null): string[] {
+  if (current === next) return [];
+  const before = writtenIn(key, current);
+  const after = writtenIn(key, next);
+  if (chatContentKind(key) !== 'queue')
+    return after.some((item) => contentOf(item).length) ? [] : before.flatMap(contentOf);
+  const ids = new Set(after.map((item) => item.queueEntryId));
+  const kept = new Set(after.flatMap(contentOf));
+  // Two messages may share a text, so an entry with an ID is matched by ID alone.
+  return before.flatMap((item) => {
+    if (item.queueEntryId === undefined) return contentOf(item).filter((part) => !kept.has(part));
+    return ids.has(item.queueEntryId) ? [] : contentOf(item);
+  });
 }
-/** Whether one of these saves may carry the text. Unknown content counts. */
-function holdsText(writes: Iterable<PendingWrite>, text: string | undefined): boolean {
-  if (text === undefined) return false;
-  const encoded = JSON.stringify(text).slice(1, -1);
+/** Whether one of these saves may be the copy of cleared content. */
+function holdsContent(writes: Iterable<PendingWrite>, cleared: string[]): boolean {
+  if (!cleared.length) return false;
+  const parts = cleared.flatMap((part) => [part, JSON.stringify(part).slice(1, -1)]);
   for (const { record } of writes)
-    if (record.value !== null && (record.value.includes(text) || record.value.includes(encoded)))
+    if (
+      record.value !== null &&
+      !isChatProofKey(record.key) &&
+      parts.some((part) => record.value!.includes(part))
+    )
       return true;
   return false;
 }

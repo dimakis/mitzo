@@ -117,7 +117,8 @@ it.each([
   ['a plain draft', 'Say "hi"\nthere', null],
   ['a rich draft', JSON.stringify({ text: 'Say "hi"\nthere', images: [] }), null],
   ['an emptied draft', 'Say "hi"\nthere', ''],
-  ['a draft with only images', JSON.stringify({ text: '', images: ['x'] }), null],
+  ['a draft with only images', JSON.stringify({ text: '', images: [{ data: 'aW1n' }] }), null],
+  ['a draft with only context', JSON.stringify({ text: '', contextBlocks: ['Block'] }), null],
 ])(
   'never clears %s later while its only other copy is not saved',
   async (_name, value, cleared) => {
@@ -126,7 +127,10 @@ it.each([
     disk.setItem(source, value);
     await disk.flush();
     failing.set('mitzo-queue-chat-a', conflict);
-    disk.setItem('mitzo-queue-chat-a', JSON.stringify([{ text: 'Say "hi"\nthere' }]));
+    const copy = [
+      { text: 'Say "hi"\nthere', images: [{ data: 'aW1n' }], contextBlocks: ['Block'] },
+    ];
+    disk.setItem('mitzo-queue-chat-a', JSON.stringify(copy));
     // Queued before the failure is known.
     await Promise.resolve();
     const clear = () =>
@@ -172,7 +176,7 @@ it('refuses to retire a source in the step that copies it into a held chat', asy
   disk.setItem('mitzo-draft-chat-a', 'Draft');
   await expect(disk.flush()).rejects.toThrow();
   disk.setItem('mitzo-draft-chat-a', 'Draft with handoff');
-  expect(() => disk.removeItem('mitzo-agent-handoff:1')).toThrow('Changed in another tab');
+  expect(() => disk.removeItem('mitzo-agent-handoff:1')).toThrow('still being retried');
   await disk.flush().catch(() => {});
   expect(saved('mitzo-agent-handoff:1')).toBe('Handoff');
 });
@@ -185,7 +189,7 @@ it('refuses to clear a draft once its only other copy is known to be unsaved', a
   failing.set('chat-a', conflict);
   disk.setItem('mitzo-queue-chat-a', JSON.stringify([{ text: 'Only copy' }]));
   await expect(disk.flush()).rejects.toThrow();
-  expect(() => disk.removeItem('mitzo-chat-draft:draft-1')).toThrow('Changed in another tab');
+  expect(() => disk.removeItem('mitzo-chat-draft:draft-1')).toThrow('still being retried');
   await disk.flush().catch(() => {});
   expect(saved('mitzo-chat-draft:draft-1')).toBe('Only copy');
   // Text the held chat does not contain can be cleared as usual.
@@ -193,6 +197,179 @@ it('refuses to clear a draft once its only other copy is known to be unsaved', a
   disk.removeItem('mitzo-chat-draft:draft-2');
   await disk.flush('mitzo-chat-draft:draft-2');
   expect(saved('mitzo-chat-draft:draft-2')).toBeNull();
+});
+
+const full = () => new DOMException('Full', 'QuotaExceededError');
+function spillingView(disk: IndexedChatDisk) {
+  const payloads = { get: async () => null, put: vi.fn(async () => {}), delete: async () => {} };
+  return { payloads, view: new LargeChatStorage(disk, payloads, () => {}, Infinity) };
+}
+
+it('keeps a draft whose clear is refused because another chat hit a full storage', async () => {
+  const { disk, failing, saved } = await setup();
+  const { view, payloads } = spillingView(disk);
+  view.setItem('mitzo-draft-chat-b', 'Only copy');
+  await view.flush();
+  failing.set('chat-a', full);
+  view.setItem('mitzo-queue-chat-a', JSON.stringify([{ text: 'Only copy' }]));
+  await expect(view.flush()).rejects.toThrow('Full');
+  // The other chat's full storage must not look like this chat's own.
+  let refusal: unknown;
+  try {
+    view.setItem('mitzo-draft-chat-b', '');
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toMatchObject({ code: 'chat_storage_busy', cause: { message: 'Full' } });
+  await view.flush().catch(() => {});
+  expect(payloads.put).not.toHaveBeenCalled();
+  expect(view.getItem('mitzo-draft-chat-b')).toBe('Only copy');
+  expect(saved('mitzo-draft-chat-b')).toBe('Only copy');
+});
+
+it('never saves a payload reference in place of the text when its own storage is full', async () => {
+  const { disk, failing, saved } = await setup();
+  const { view, payloads } = spillingView(disk);
+  failing.set('chat-a', full);
+  view.setItem('mitzo-draft-chat-a', 'Draft');
+  await Promise.resolve();
+  view.setItem('mitzo-queue-chat-a', '[]');
+  await expect(view.flush()).rejects.toThrow('Full');
+  expect(() => view.setItem('mitzo-draft-chat-a', 'Draft, edited')).toThrow('Full');
+  failing.clear();
+  await view.flush();
+  expect(payloads.put).not.toHaveBeenCalled();
+  expect(view.getItem('mitzo-draft-chat-a')).toBe('Draft');
+  expect(saved('mitzo-draft-chat-a')).toBe('Draft');
+});
+
+const queue = (...texts: string[]) =>
+  JSON.stringify(texts.map((text) => ({ text, contextBlocks: [], queueEntryId: `id-${text}` })));
+
+it.each([
+  ['its last queued message', 'mitzo-queue-chat-b', queue('Sent in B'), null],
+  ['one of its queued messages', 'mitzo-queue-chat-b', queue('Sent in B', 'Next'), queue('Next')],
+  ['its accepted proof', 'mitzo-draft-accepted:mitzo-draft-chat-b', '{"revisionToken":"b"}', null],
+  ['its launch receipt', 'mitzo-launch-delivery:x:draft-b', '{"clientMsgId":"b"}', null],
+  [
+    'its draft with only images',
+    'mitzo-chat-draft:draft-b',
+    JSON.stringify({ text: '', images: [{ data: 'aW1n' }] }),
+    null,
+  ],
+])('lets a chat remove %s while another chat is set aside', async (_name, key, value, next) => {
+  const { disk, failing, saved } = await setup();
+  disk.setItem(key, value);
+  await disk.flush();
+  failing.set('chat-a', conflict);
+  disk.setItem('mitzo-draft-chat-a', 'Unrelated draft in A');
+  await expect(disk.flush()).rejects.toThrow();
+  if (next === null) disk.removeItem(key);
+  else disk.setItem(key, next);
+  await disk.flush(key);
+  expect(saved(key)).toBe(next);
+  expect(disk.failedFor('mitzo-draft-chat-a')).toBe(true);
+});
+
+it.each([
+  ['known to be unsaved', true],
+  ['still being tried', false],
+])('keeps a queued message in the queue while its outgoing copy is %s', async (_name, known) => {
+  const { disk, failing, saved } = await setup();
+  const key = 'mitzo-queue-chat-b';
+  disk.setItem(key, queue('Send me', 'Next'));
+  await disk.flush();
+  failing.set('outbox', conflict);
+  disk.setItem('mitzo-local-first-command-outbox:x:1', '{"body":{"text":"Send me"}}');
+  if (known) {
+    await expect(disk.flush()).rejects.toThrow();
+    expect(() => disk.setItem(key, queue('Next'))).toThrow('still being retried');
+  } else {
+    await Promise.resolve();
+    disk.setItem(key, queue('Next'));
+  }
+  await disk.flush().catch(() => {});
+  expect(saved(key)).toBe(queue('Send me', 'Next'));
+  failing.clear();
+  disk.retryFailed();
+  await disk.flush();
+  // Rewording a queued message in place is an edit, not a removal.
+  disk.setItem(key, queue('Next').replace('"text":"Next"', '"text":"Next, reworded"'));
+  await disk.flush();
+  expect(saved(key)).toContain('Next, reworded');
+});
+
+it('protects one of two queued messages with the same text', async () => {
+  const { disk, failing, saved } = await setup();
+  const key = 'mitzo-queue-chat-b';
+  const message = (id: string) => ({ text: 'Yes', contextBlocks: [], queueEntryId: id });
+  const both = JSON.stringify([message('first'), message('second')]);
+  disk.setItem(key, both);
+  await disk.flush();
+  failing.set('outbox', conflict);
+  disk.setItem('mitzo-local-first-command-outbox:x:1', '{"body":{"text":"Yes"}}');
+  await expect(disk.flush()).rejects.toThrow();
+  expect(() => disk.setItem(key, JSON.stringify([message('second')]))).toThrow(
+    'still being retried',
+  );
+  expect(saved(key)).toBe(both);
+});
+
+it('accepts a step across chats once the failed save commits, and keeps its order', async () => {
+  const { disk, failing, commits, saved, backend } = await setup();
+  const draft = 'mitzo-draft-chat-a';
+  const outbox = 'mitzo-local-first-command-outbox:x:1';
+  failing.set('chat-a', conflict);
+  disk.setItem(draft, 'Send me');
+  await Promise.resolve();
+  disk.setItem('mitzo-queue-chat-a', queue('Later'));
+  await expect(disk.flush()).rejects.toThrow();
+
+  // Storage recovers: the failed save commits while the next one is still running.
+  failing.clear();
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const write = backend.write.getMockImplementation()!;
+  backend.write.mockImplementation(async (record, expected) => {
+    if (record.key === 'mitzo-queue-chat-a') await gate;
+    return write(record, expected);
+  });
+  disk.retryFailed();
+  await vi.waitFor(() => expect(saved(draft)).toBe('Send me'));
+  expect(disk.failed).toBe(false);
+  await Promise.resolve();
+  disk.setItem(outbox, '{"body":{"text":"Send me"}}');
+  disk.removeItem(draft);
+  release();
+  await disk.flush();
+  expect(commits).toEqual([
+    `${draft}=Send me`,
+    `mitzo-queue-chat-a=${queue('Later')}`,
+    `${outbox}={"body":{"text":"Send me"}}`,
+    `${draft}=null`,
+  ]);
+});
+
+it('sets a recovered chat aside again when its next save fails', async () => {
+  const { disk, failing, saved } = await setup();
+  failing.set('chat-a', conflict);
+  disk.setItem('mitzo-draft-chat-a', 'Draft A');
+  await Promise.resolve();
+  disk.setItem('mitzo-queue-chat-a', queue('Later'));
+  await expect(disk.flush()).rejects.toThrow();
+  failing.clear();
+  failing.set('mitzo-queue-chat-a', conflict);
+  disk.retryFailed();
+  await expect(disk.flush()).rejects.toThrow('Changed in another tab');
+  expect(saved('mitzo-draft-chat-a')).toBe('Draft A');
+  disk.setItem('mitzo-draft-chat-b', 'Draft B');
+  await disk.flush('mitzo-draft-chat-b');
+  expect(saved('mitzo-draft-chat-b')).toBe('Draft B');
+  expect(disk.getItem('mitzo-queue-chat-a')).toBe(queue('Later'));
+  failing.clear();
+  disk.retryFailed();
+  await disk.flush();
+  expect(saved('mitzo-queue-chat-a')).toBe(queue('Later'));
 });
 
 it('stops at stalled storage, then sets aside only a save that stalls again', async () => {

@@ -8,6 +8,18 @@ const PROOF = /^mitzo-draft-(?:revision|accepted):(.+)$/s;
 const RICH = /^mitzo-chat-draft(?:-text|-assignment)?:(.+)$/s;
 const LAUNCH = /^mitzo-launch-delivery:[^:]*:(.+)$/s;
 
+/** Hashes and tokens only: a proof never holds a copy of the user's text. */
+export const isChatProofKey = (key: string) => PROOF.test(key);
+
+/** Where a record keeps what the user wrote, or undefined when it holds none of
+ * its own: a proof, a pause, or a launch receipt beside its draft. */
+export function chatContentKind(key: string): 'plain' | 'rich' | 'queue' | undefined {
+  if (key.startsWith('mitzo-chat-draft:')) return 'rich';
+  if (key.startsWith('mitzo-chat-draft-text:')) return 'plain';
+  if (PROOF.test(key) || PAUSED.test(key) || !PLAIN.test(key)) return undefined;
+  return key.startsWith('mitzo-queue-') ? 'queue' : 'plain';
+}
+
 function decode(value: string): string {
   try {
     return decodeURIComponent(value);
