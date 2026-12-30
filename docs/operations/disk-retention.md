@@ -42,7 +42,9 @@ looks like a broken chat:
   If space runs out while a launch is starting, the card names the disk and keeps that
   reason when it refreshes. Where the records show the first command was retained but
   its workspace was never claimed, the launch is failed: nothing ran and it cannot be
-  resumed (that command is never dispatched again), so start it again as a new request.
+  resumed, so start it again as a new request. The retained command cannot run later:
+  a retry does not dispatch it, and Codex's explicit recovery needs a native
+  conversation, which only exists after the workspace claim.
   The empty child chat it made stays unused. Otherwise the launch stays unconfirmed
   (it may have reserved something): resume it instead of proposing a replacement. A
   refusal before allocation is logged once, as the warning `Session launch request

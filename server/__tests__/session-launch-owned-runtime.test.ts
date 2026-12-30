@@ -268,7 +268,10 @@ it.each([
           await assertSpace(configuration);
           vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
         });
-        const asOperator = <T>(action: (current: typeof authority) => Promise<T>) =>
+        type Operator = Omit<typeof authority, 'operatorConnectionId'> & {
+          operatorConnectionId: string;
+        };
+        const asOperator = <T>(action: (current: Operator) => Promise<T>) =>
           withAgentLibraryRecoveryAuthorization(f.auth, async (operatorConnectionId) =>
             action({ ...authority, operatorConnectionId: operatorConnectionId! }),
           );

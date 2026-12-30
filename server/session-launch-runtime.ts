@@ -794,8 +794,10 @@ export function createSessionLaunchPort(): SessionLaunchPort {
     async stoppedBeforeWork(record) {
       if (!record.allocationId || !record.commandId) return false;
       const { eventStore } = await import('./chat.js');
-      // An admitted command is never dispatched a second time, and no provider
-      // runs before its workspace is claimed: together they mean nothing ran.
+      // No turn runs before the workspace is claimed. The admitted command cannot
+      // run later either: an exact retry is not dispatched again, and Codex's
+      // explicit recovery needs a native conversation, which is only created
+      // after the claim. Revisit this proof if that order ever changes.
       if (eventStore.getOrdinaryCommandAdmission(record.commandId)?.state !== 'uncertain')
         return false;
       const owners = await import('./repository-workspace-runtime.js');
