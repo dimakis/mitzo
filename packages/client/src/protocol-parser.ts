@@ -427,6 +427,15 @@ export function parseServerMessage(
           ...(msg.behindTurn === true ? { behindTurn: true } : {}),
         });
       break;
+    case 'ordinary_command_edited':
+      if (typeof msg.messageId === 'string' && typeof msg.text === 'string')
+        result.messagesActions.push({
+          type: 'COMMAND_EDITED',
+          seq: typeof msg.seq === 'number' ? msg.seq : undefined,
+          messageId: msg.messageId,
+          text: msg.text,
+        });
+      break;
     case 'ordinary_command_completed':
       if (
         typeof msg.messageId === 'string' &&

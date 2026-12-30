@@ -6,13 +6,38 @@ import {
 import { Router } from 'express';
 import type { AuthSession } from './auth.js';
 import { z } from 'zod';
-import type { AccountBinding } from '@mitzo/protocol';
+import { ChatMessageTextSchema, type AccountBinding } from '@mitzo/protocol';
+import type { QueuedCommandEditResult } from './event-store.js';
 import type { CodexConversationStore } from './codex-conversation-store.js';
 import { randomUUID } from 'node:crypto';
 import { createLogger } from './logger.js';
 import { retainRuntimeFailure, runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 
 const log = createLogger('codex-queue-routes');
+
+const EditInputSchema = z.strictObject({
+  from: ChatMessageTextSchema,
+  text: ChatMessageTextSchema.refine((text) => text.trim().length > 0),
+});
+const EDIT_REFUSALS = {
+  not_queued: {
+    code: 'command_not_queued',
+    error: 'This message has already started and cannot be edited.',
+  },
+  changed: {
+    code: 'command_changed',
+    error: 'This message was edited on another device.',
+  },
+  not_editable: {
+    code: 'command_not_editable',
+    error: 'This message cannot be edited. Remove it and send a new one.',
+  },
+} as const;
+
+const CONTROL_REFUSED = {
+  code: 'queue_control_refused',
+  error: 'Use the original sign-in to manage this conversation’s queue.',
+} as const;
 
 interface Dependencies {
   recovery?(
@@ -32,13 +57,21 @@ interface Dependencies {
   overview(
     sessionId: string,
     binding: AccountBinding,
-  ): ReturnType<CodexConversationStore['queueOverview']>;
+  ): Omit<ReturnType<CodexConversationStore['queueOverview']>, 'queued'> & {
+    queued: Array<{ id: string; preview: string; editable?: boolean }>;
+  };
   cancel(
     sessionId: string,
     binding: AccountBinding,
     commandId: string,
     authorization?: AuthSession,
   ): 'cancelled' | 'not_queued' | 'not_found';
+  edit?(
+    sessionId: string,
+    binding: AccountBinding,
+    edit: { commandId: string; from: string; text: string },
+    authorization?: AuthSession,
+  ): QueuedCommandEditResult['status'] | 'not_authorized';
   retry(
     sessionId: string,
     binding: AccountBinding,
@@ -76,9 +109,7 @@ export function createCodexQueueRouter(deps: Dependencies) {
       deps.authorizeMutation?.(req.params.id, res.locals.authSession as AuthSession | undefined);
       next();
     } catch {
-      res
-        .status(403)
-        .json({ error: 'Use the original sign-in to manage this conversation’s queue.' });
+      res.status(403).json(CONTROL_REFUSED);
     }
   });
   router.get('/:id/codex-queue', (req, res) => {
@@ -310,6 +341,47 @@ export function createCodexQueueRouter(deps: Dependencies) {
       res
         .status(409)
         .json({ error: 'Cannot cancel this message. Check the conversation account.' });
+    }
+  });
+  router.post('/:id/codex-queue/:commandId/edit', (req, res) => {
+    const binding = deps.binding(req.params.id);
+    if (!binding) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    const input = EditInputSchema.safeParse(req.body);
+    if (!input.success) {
+      res.status(400).json({ error: 'The previous and new message text are required.' });
+      return;
+    }
+    const { commandId } = req.params;
+    try {
+      const status =
+        deps.edit?.(
+          req.params.id,
+          binding,
+          { commandId, ...input.data },
+          res.locals.authSession as AuthSession | undefined,
+        ) ?? 'not_editable';
+      if (status === 'edited') res.json({ ok: true, status });
+      else if (status === 'not_found') res.status(404).json({ error: 'Queued message not found' });
+      else if (status === 'not_authorized') res.status(403).json(CONTROL_REFUSED);
+      else res.status(409).json(EDIT_REFUSALS[status]);
+    } catch (cause) {
+      const diagnostic = { code: 'queued_edit_unconfirmed', diagnosticId: randomUUID() };
+      retainRuntimeFailure(diagnostic.diagnosticId, cause, () =>
+        log.warn('Queued message edit could not be confirmed', {
+          ...diagnostic,
+          stage: 'queued_edit',
+          sessionId: req.params.id,
+          commandId,
+          ...runtimeFailureDiagnostics(cause),
+        }),
+      );
+      res.status(500).json({
+        ...diagnostic,
+        error: `The edit could not be confirmed. Check the message before trying again. Reference: ${diagnostic.diagnosticId}`,
+      });
     }
   });
   return router;

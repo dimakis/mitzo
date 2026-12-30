@@ -7,8 +7,19 @@ const setup = (body: unknown, status = 200) => {
 };
 
 it('reads the prompts a conversation still holds', async () => {
-  const { api, fetch } = setup({ queued: [{ id: 'next', preview: 'Next' }], hasMore: false });
-  expect(await api.held('chat/1')).toEqual(new Set(['next']));
+  const { api, fetch } = setup({
+    queued: [
+      { id: 'next', preview: 'Next', editable: true },
+      { id: 'skill', preview: 'Skill' },
+    ],
+    hasMore: false,
+  });
+  expect(await api.held('chat/1')).toEqual(
+    new Map([
+      ['next', { editable: true }],
+      ['skill', { editable: false }],
+    ]),
+  );
   expect(fetch).toHaveBeenCalledWith('/api/sessions/chat%2F1/codex-queue', { signal: undefined });
 });
 
@@ -34,4 +45,36 @@ it('tells a prompt that left the queue from every other refusal', async () => {
     'Cancel refused (409)',
   );
   await expect(setup(null, 404).api.cancel('chat', 'next')).rejects.toThrow('Cancel refused (404)');
+});
+
+it('saves an edit against the wording it replaces', async () => {
+  const { api, fetch } = setup({ ok: true });
+  const change = { from: 'Run the checks', text: 'Run the tests' };
+  expect(await api.edit('chat', 'a/b', change)).toBe('edited');
+  expect(fetch).toHaveBeenCalledWith('/api/sessions/chat/codex-queue/a%2Fb/edit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+    signal: undefined,
+  });
+});
+
+it.each([
+  ['command_not_queued', 'not_queued'],
+  ['command_changed', 'changed'],
+  ['command_not_editable', 'not_editable'],
+  ['queue_control_refused', 'not_authorized', 403],
+])('reports a %s refusal as %s', async (code, outcome, status = 409) => {
+  const change = { from: 'a', text: 'b' };
+  expect(await setup({ code }, status as number).api.edit('chat', 'next', change)).toBe(outcome);
+});
+
+it('never reports an unknown refusal as settled', async () => {
+  const change = { from: 'a', text: 'b' };
+  await expect(
+    setup({ code: 'queued_edit_unconfirmed' }, 500).api.edit('chat', 'next', change),
+  ).rejects.toThrow('Edit refused (500)');
+  await expect(setup(null, 404).api.edit('chat', 'next', change)).rejects.toThrow(
+    'Edit refused (404)',
+  );
 });

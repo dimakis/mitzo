@@ -58,6 +58,7 @@ export interface RestoredMessage {
   commandState?: import('@mitzo/protocol').CommandState;
   commandStateSeq?: number;
   queuedBehindTurn?: boolean;
+  editedSeq?: number;
   steersMessageId?: string;
   messageId: string;
   symposiumProvenance?: SymposiumProvenance;
@@ -161,6 +162,7 @@ function attributeCommands(
   const states = new Map<string, { state: import('@mitzo/protocol').CommandState; seq: number }>();
   // Where each prompt that waited behind another turn finally started its own.
   const behindTurn = new Set<string>();
+  const edits = new Map<string, { text: string; seq: number }>();
   const waitedUntil = new Map<string, number>();
   const started = (commandId: string, seq: number) => {
     if (
@@ -174,6 +176,12 @@ function attributeCommands(
   for (const event of events) {
     if (event.seatId || event.symposiumProvenance) continue;
     const p = event.payload;
+    if (
+      event.type === 'ordinary_command_edited' &&
+      typeof p.messageId === 'string' &&
+      typeof p.text === 'string'
+    )
+      edits.set(p.messageId, { text: p.text, seq: event.seq });
     if (event.type === 'message_reply_context' && typeof p.messageId === 'string') {
       const context = MessageReplyContextSchema.safeParse(p.context);
       if (context.success) userReplies.set(p.messageId, context.data);
@@ -249,6 +257,13 @@ function attributeCommands(
     if (message.symposiumProvenance) continue;
     if (message.role === 'user' && userReplies.has(message.messageId))
       message.inReplyTo = userReplies.get(message.messageId);
+    const edit = message.role === 'user' ? edits.get(message.messageId) : undefined;
+    if (edit) {
+      message.blocks = message.blocks.map((block) =>
+        block.blockType === 'text' ? { ...block, content: edit.text } : block,
+      );
+      message.editedSeq = edit.seq;
+    }
     const status = states.get(message.messageId);
     if (message.role === 'user' && status) {
       message.commandState = status.state;

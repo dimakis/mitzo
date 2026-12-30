@@ -251,6 +251,8 @@ export interface CodexConversationOptions {
   assertQueueCommandCurrent?: (commandId: string) => void;
   /** A guarded enqueue may retain uncertainty until its outer receipt commits. */
   canClaimCommand?: (commandId: string) => boolean;
+  /** The latest wording of a waiting command, read under the claim's own lock. */
+  editedCommand?: (command: CodexCommandInput) => CodexCommandInput | undefined;
   /** Maintenance fences new FIFO claims; active tool and terminal receipts still settle. */
   canStartCommand?: () => boolean;
   assertSubagentControlAdmission?: () => void;
@@ -3246,18 +3248,23 @@ export class CodexConversation {
     )
       throw new Error('Capacity recovery thread changed');
     const claim = () =>
-      this.opts.store.claimNext(this.opts.conversationId, this.binding!, (id) => {
-        if (this.opts.canClaimCommand?.(id) === false) {
-          this.recordQueueReason('admission');
-          return false;
-        }
-        if (this.opts.canStartCommand?.() === false) {
-          this.recordQueueReason('deployment');
-          return false;
-        }
-        this.opts.assertQueueCommandCurrent?.(id);
-        return true;
-      });
+      this.opts.store.claimNext(
+        this.opts.conversationId,
+        this.binding!,
+        (id) => {
+          if (this.opts.canClaimCommand?.(id) === false) {
+            this.recordQueueReason('admission');
+            return false;
+          }
+          if (this.opts.canStartCommand?.() === false) {
+            this.recordQueueReason('deployment');
+            return false;
+          }
+          this.opts.assertQueueCommandCurrent?.(id);
+          return true;
+        },
+        this.opts.editedCommand,
+      );
     const command = this.opts.withQueueMutation ? this.opts.withQueueMutation(claim) : claim();
     if (!command) return;
     recordCommandQueueReason(this.queueTimingSpans.get(command.id), 'eligible');
