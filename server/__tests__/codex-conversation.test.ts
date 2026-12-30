@@ -5686,6 +5686,20 @@ it('queues an explicit follow-up without applying the idle deadline to a busy tu
   expect(f.rpc.close).not.toHaveBeenCalled();
 });
 
+it('records which commands were queued behind another one', async () => {
+  const f = await setup();
+  const queued: Array<[string, boolean | undefined]> = [];
+  f.conversationOptions.onCommandQueued = (id, behindTurn) => queued.push([id, behindTurn]);
+  await f.c.send({ id: 'idle', prompt: 'Starts at once' });
+  await f.c.send({ id: 'next', prompt: 'Waits' });
+  await f.c.send({ id: 'last', prompt: 'Waits too' });
+  expect(queued).toEqual([
+    ['idle', false],
+    ['next', true],
+    ['last', true],
+  ]);
+});
+
 it('reports transport loss during an active turn and preserves its unknown outcome', async () => {
   const { c, callbacks, onError } = await setup();
   await c.send({ id: 'active-loss', prompt: 'hello' });

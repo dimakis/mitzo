@@ -300,6 +300,7 @@ export function createCodexQueueRouter(deps: Dependencies) {
       }
       if (result === 'not_queued') {
         res.status(409).json({
+          code: 'command_not_queued',
           error: 'This message has already started and cannot be cancelled from the queue.',
         });
         return;

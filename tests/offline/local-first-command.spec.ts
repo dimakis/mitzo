@@ -805,6 +805,11 @@ test('Local conversation: future thinking and queued command retain independent 
   await page.getByRole('button', { name: 'Queue message', exact: true }).click();
   // Handed to the server's own queue mid-turn; it runs after this turn without the page.
   await expect.poll(() => fixture.requests.length).toBe(2);
+  // It waits in "Up next", not inside the running turn's transcript.
+  await expect(page.getByRole('region', { name: 'Up next' })).toContainText('Queued follow-up');
+  await expect(page.locator('.chat-messages')).toContainText('First follow-up');
+  await expect(page.locator('.chat-messages')).not.toContainText('Queued follow-up');
+  await page.screenshot({ path: testInfo.outputPath('waiting-prompt-up-next.png') });
   await emitLocalState(page, 'idle');
   expect(fixture.requests).toMatchObject([
     { sessionId, selection: { thinking: 'high' }, payload: { text: 'First follow-up' } },

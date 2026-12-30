@@ -250,6 +250,8 @@ const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatu
         'steered',
         'uncertain',
       ]),
+      /** With `queued`: another command was active or ahead of this one. */
+      behindTurn: z.boolean().optional(),
     }),
   },
   ordinary_command_completed: {

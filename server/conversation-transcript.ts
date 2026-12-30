@@ -4,6 +4,8 @@ import {
   sameBackgroundTask,
   agentMessageTranscriptRow,
   MessageReplyContextSchema,
+  isOperatorCommandId,
+  waitedPromptPosition,
   type MessageReplyContext,
 } from '@mitzo/protocol';
 import { isDeepStrictEqual } from 'node:util';
@@ -55,6 +57,7 @@ export interface RestoredMessage {
   replyToMessageId?: string;
   commandState?: import('@mitzo/protocol').CommandState;
   commandStateSeq?: number;
+  queuedBehindTurn?: boolean;
   steersMessageId?: string;
   messageId: string;
   symposiumProvenance?: SymposiumProvenance;
@@ -156,6 +159,17 @@ function attributeCommands(
   const replies = new Map<string, string>(),
     corrections = new Map<string, string>();
   const states = new Map<string, { state: import('@mitzo/protocol').CommandState; seq: number }>();
+  // Where each prompt that waited behind another turn finally started its own.
+  const behindTurn = new Set<string>();
+  const waitedUntil = new Map<string, number>();
+  const started = (commandId: string, seq: number) => {
+    if (
+      states.get(commandId)?.state === 'queued' &&
+      behindTurn.has(commandId) &&
+      isOperatorCommandId(commandId)
+    )
+      waitedUntil.set(commandId, seq);
+  };
   let active: string | undefined;
   for (const event of events) {
     if (event.seatId || event.symposiumProvenance) continue;
@@ -187,6 +201,8 @@ function attributeCommands(
         'cancelled',
       ].includes(String(p.commandState))
     ) {
+      if (p.commandState === 'running') started(p.messageId, event.seq);
+      if (p.commandState === 'queued' && p.behindTurn === true) behindTurn.add(p.messageId);
       states.set(p.messageId, {
         state: p.commandState as import('@mitzo/protocol').CommandState,
         seq: event.seq,
@@ -196,6 +212,7 @@ function attributeCommands(
     }
     if (event.type === 'ordinary_provider_dispatch_started' && typeof p.messageId === 'string') {
       active = p.messageId;
+      started(active, event.seq);
       states.set(active, { state: 'running', seq: event.seq });
     }
     if (
@@ -209,6 +226,7 @@ function attributeCommands(
       // "running" state (for example after an owner restart).
       if (!states.has(p.commandId) || states.get(p.commandId)?.state === 'queued') {
         active = p.commandId;
+        started(active, event.seq);
         states.set(active, { state: 'running', seq: event.seq });
       }
     }
@@ -235,6 +253,7 @@ function attributeCommands(
     if (message.role === 'user' && status) {
       message.commandState = status.state;
       message.commandStateSeq = status.seq;
+      if (behindTurn.has(message.messageId)) message.queuedBehindTurn = true;
     }
     if (corrections.has(message.messageId))
       message.steersMessageId = corrections.get(message.messageId);
@@ -244,6 +263,23 @@ function attributeCommands(
   for (const message of currents)
     if (!message.symposiumProvenance && replies.has(message.messageId))
       message.replyToMessageId = replies.get(message.messageId);
+  // The client applies the same move live, so a reload keeps the same order.
+  for (const [commandId, seq] of waitedUntil) {
+    const index = messages.findIndex(
+      (message) =>
+        message.role === 'user' && !message.symposiumProvenance && message.messageId === commandId,
+    );
+    if (index < 0) continue;
+    const position = waitedPromptPosition(messages[index].startedSeq, seq, [
+      ...messages,
+      ...currents,
+    ]);
+    if (position === undefined) continue;
+    const [message] = messages.splice(index, 1);
+    message.startedSeq = position;
+    const next = messages.findIndex((row) => (row.startedSeq ?? -1) > position);
+    messages.splice(next < 0 ? messages.length : next, 0, message);
+  }
 }
 
 /** Finished messages are append-only during replay. Results/subagents have
