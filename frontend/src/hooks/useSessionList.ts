@@ -13,7 +13,7 @@ import { markBootMilestone } from '../lib/boot-milestones';
 
 type SessionPage = { sessions: Session[]; hasMore: boolean };
 const sessionCache = new ListCache<SessionPage>();
-const sessionsUrl = '/api/sessions';
+const sessionsUrl = sessionRoutes.list();
 // Invalidate once per broadcast, before the mounted consumers revalidate.
 eventBus.on('sessions_changed', () => sessionCache.invalidate());
 

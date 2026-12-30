@@ -2,6 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { sessionAccessRoutes, webSearchConsentRoutes } from '../src/access-routes.js';
 
 describe('sessionAccessRoutes', () => {
+  it('spells what a chat may reach, encoding its id', () => {
+    expect(sessionAccessRoutes.access('s1')).toBe('/api/sessions/s1/access');
+    expect(sessionAccessRoutes.access('a/b c')).toBe('/api/sessions/a%2Fb%20c/access');
+  });
+
   it("spells a chat's reusable grants and one grant", () => {
     expect(sessionAccessRoutes.grants('s1')).toBe('/api/sessions/s1/access-grants');
     expect(sessionAccessRoutes.grant('s1', 'g1')).toBe('/api/sessions/s1/access-grants/g1');

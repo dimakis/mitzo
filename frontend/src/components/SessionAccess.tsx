@@ -5,6 +5,7 @@ import {
   SessionHelperSupportSchema,
   type SessionAccessEvidence,
 } from '@mitzo/protocol';
+import { sessionAccessRoutes } from '@mitzo/client';
 import type { AccountSelection } from '../types/account-selection';
 import type { ConnectionsAccessInventory } from '../types/connections-access';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
@@ -62,7 +63,7 @@ function AccessContent({
         setLoading(false);
       }
     }, 15000);
-    void apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/access`, {
+    void apiFetch(sessionAccessRoutes.access(sessionId), {
       signal: controller.signal,
     })
       .then(async (response) => {

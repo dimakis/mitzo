@@ -51,10 +51,7 @@ export function SessionRemovalDialog({
     const controller = new AbortController();
     setReview(null);
     setError('');
-    void readApiJson<Review>(
-      '/api/sessions/' + encodeURIComponent(sessionId) + '/deletion-preview',
-      controller.signal,
-    )
+    void readApiJson<Review>(sessionRoutes.deletionPreview(sessionId), controller.signal)
       .then((next) => {
         if (!next || !Object.prototype.hasOwnProperty.call(next, 'sandbox'))
           throw Error('Deletion review unavailable.');

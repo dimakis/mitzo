@@ -8,6 +8,8 @@ const session = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessi
 const grants = (sessionId: string) => `${session(sessionId)}/access-grants`;
 
 export const sessionAccessRoutes = {
+  /** GET reads what the chat may reach now: its runtime, grants and readiness. */
+  access: (sessionId: string) => `${session(sessionId)}/access`,
   /** GET lists the chat's reusable grants; POST creates one. */
   grants,
   /** DELETE revokes one grant. */
