@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { DISK_FLOOR_ITEM_ID, NotificationFilter, NotificationPreferences } from '@mitzo/protocol';
+import {
+  DISK_FLOOR_ITEM_ID,
+  DISK_LOW_ITEM_ID,
+  NotificationFilter,
+  NotificationPreferences,
+} from '@mitzo/protocol';
 import type { NotificationCenter } from './notification-center.js';
 import { operatorAuthMiddleware } from './auth.js';
 import {
@@ -125,8 +130,9 @@ export function notificationRouter(center: NotificationCenter): Router {
     const parsed = dismissBody.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid dismissal' });
     const { itemId, fingerprint } = parsed.data;
-    // The disk item blocks every new chat and clears by itself.
-    if (itemId === DISK_FLOOR_ITEM_ID)
+    // Disk items (low, then below the floor) show live state, carry no
+    // fingerprint and clear by themselves.
+    if (itemId === DISK_FLOOR_ITEM_ID || itemId === DISK_LOW_ITEM_ID)
       return res
         .status(400)
         .json({ error: 'This item cannot be dismissed', code: 'not_dismissable' });

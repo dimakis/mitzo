@@ -58,13 +58,15 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function fixture(personal: boolean, consumeInput = false) {
+async function fixture(personal: boolean, consumeInput = false, editFirst?: string) {
   const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
   const { OrdinaryLocalVertexOwnedRuntime } =
     await import('../ordinary-local-vertex-owned-runtime.js');
   const { OrdinaryLocalVertexSdkAuthority } =
     await import('../ordinary-local-vertex-sdk-authority.js');
   const f = await ownedVertexRuntimeFixture(cleanups, { personal, chatRoute: true });
+  // A send from the app carries no separate intent.
+  if (editFirst) delete (f.request.payload as { intent?: string }).intent;
   if (personal) {
     const { ClaudeSubscriptionCustody } = await import('../claude-subscription-custody.js');
     const capture = ClaudeSubscriptionCustody.capture;
@@ -233,10 +235,22 @@ async function fixture(personal: boolean, consumeInput = false) {
           return {
             enqueue: async () => {
               await apply(selected.expected.selection);
+              if (editFirst) {
+                // A reopened owner can put its first command behind older work.
+                const { text } = selected.payload;
+                const { sessionId, commandId } = selected;
+                f.events.append(sessionId, 'user_message', { v: 2, messageId: commandId, text });
+                expect(
+                  f.events.editQueuedCommand(
+                    { sessionId, commandId, from: text, text: editFirst },
+                    () => true,
+                  ).status,
+                ).toBe('edited');
+              }
               send(
                 selected.commandId,
                 f.events.getOrdinaryLocalVertexCommandAdmission(selected.commandId)!,
-                selected.payload,
+                editFirst ? { ...selected.payload, text: editFirst } : selected.payload,
               );
             },
             inputObserved: () => {},
@@ -343,6 +357,15 @@ it.each([false, true])(
   },
   20_000,
 );
+
+it('sends the edited wording of the command this start was called with', async () => {
+  const x = await fixture(false, true, 'Reworded while it waited');
+  await x.owner.admit(x.f.request);
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  const input = JSON.stringify(x.inputs[0]);
+  expect(input).toContain('Reworded while it waited');
+  expect(input).not.toContain(x.f.request.payload.text);
+}, 20_000);
 
 it('retains a cleanup failure without retrying it beside the first SDK input', async () => {
   const x = await fixture(true, true);

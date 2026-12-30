@@ -61,14 +61,14 @@ describe('Needs you Dismiss', () => {
         (await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(missing))
           .status,
       ).toBe(404);
-      // A row is dismissed only as a row; the disk item never.
+      // A row is dismissed only as a row; a disk item (either state) never.
       const post = (payload: object) =>
         request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(payload);
       expect((await post({ ...body, fingerprint: 'abc123' })).body.code).toBe('row_fingerprint');
-      expect(
-        (await post({ itemId: 'disk:below-floor', fingerprint: 'abc123', title: 'Disk' })).body
-          .code,
-      ).toBe('not_dismissable');
+      for (const itemId of ['disk:below-floor', 'disk:low'])
+        expect((await post({ itemId, fingerprint: 'abc123', title: 'Disk' })).body.code).toBe(
+          'not_dismissable',
+        );
       expect(needs()).toEqual([id]);
       // A long question's full text is accepted and kept as a 240-character
       // audit copy, never refused.

@@ -165,8 +165,8 @@ export function useTurnSteering(
     try {
       // Commit before any provider-bound request, including IndexedDB payloads.
       chatStorage.setItem(key(scope.sessionId), JSON.stringify(input));
-      await chatStorage.flush();
-      if (chatStorage.failed) throw Error('storage');
+      await chatStorage.flush(key(scope.sessionId));
+      if (chatStorage.failedFor(key(scope.sessionId))) throw Error('storage');
     } catch {
       scope.busy = false;
       setFeedback({ owner: scope, error: 'Could not save the correction. Your draft was kept.' });
@@ -208,7 +208,7 @@ export function useTurnSteering(
         const saved = retained(scope.sessionId);
         if (saved?.requestId === input.requestId) {
           chatStorage.removeItem(key(scope.sessionId));
-          await chatStorage.flush();
+          await chatStorage.flush(key(scope.sessionId));
         }
       } catch {
         /* Native identity remains idempotent if a stale receipt survives reload. */

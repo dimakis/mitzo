@@ -462,6 +462,86 @@ describe('resume resolves SDK session ID', () => {
   });
 });
 
+// Structural tests: image-block recovery from a saved SDK transcript requires
+// the full Agent SDK query() pipeline, so we assert the wiring against the
+// source. The repair itself is covered by model-input-history.test.ts and the
+// per-turn hook invocation by the query-factory suites.
+describe('resumed history image repair wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('repairs the cold-resume path before the first query reads the transcript', () => {
+    const gate = 'if (resolvedResume && !modelImageSupport(options.model))';
+    const gateIdx = chatSource.indexOf(gate);
+    expect(gateIdx).toBeGreaterThan(-1);
+    const repairIdx = chatSource.indexOf('await repairSdkSessionHistory({', gateIdx);
+    expect(repairIdx).toBeGreaterThan(gateIdx);
+    expect(chatSource.slice(repairIdx, repairIdx + 300)).toContain('sdkSessionId: resolvedResume');
+  });
+
+  it('repairs every later turn of the legacy turn-query path with the session SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: createSdkHistoryImageRepair({');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'sdkSessionId: () => resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
+    );
+    // The repair is not gated on a cold resume: a fresh session's own history
+    // is repaired too.
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'modelImageSupport: () => modelImageSupport(options.model)',
+    );
+  });
+
+  it('repairs every later turn of the owned-runtime path with its own SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: (selection) =>');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
+      'options.ordinarySdkAuthority!.sdkSessionId()',
+    );
+    // The owned runtime repairs the turn's own selection, falling back to the
+    // session model when the selection carries none.
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
+      'modelImageSupport: (model) => modelImageSupport(model ?? options.model)',
+    );
+  });
+});
+
+describe('model input Read denial wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('denies image-extension Reads for a text-only model with a notebook-specific hint', () => {
+    const gateIdx = chatSource.indexOf('MODEL_READ_IMAGE_EXTENSIONS.has(extension)');
+    expect(gateIdx).toBeGreaterThan(-1);
+    const block = chatSource.slice(gateIdx, gateIdx + 700);
+    // The reviewed message function (behaviorally tested in
+    // model-input-modality.test.ts) carries the notebook hint.
+    expect(block).toContain('modelImageReadDeniedMessage({');
+    expect(block).toContain('filePath: input.file_path');
+    expect(block).toContain("code: 'model_input_image_read_denied'");
+  });
+
+  it('guards against the account default model when no model was selected', () => {
+    const wrapperIdx = chatSource.indexOf('const modelImageSupport = (model?: string): boolean =>');
+    expect(wrapperIdx).toBeGreaterThan(-1);
+    // Every repair and Read-denial gate goes through this wrapper, so a send
+    // without an explicit model still resolves the bound default's modality.
+    expect(chatSource.slice(wrapperIdx, wrapperIdx + 300)).toContain(
+      'model ?? accountBinding?.model',
+    );
+  });
+});
+
 describe('isIsolationEnabled', () => {
   let originalEnv: string | undefined;
 

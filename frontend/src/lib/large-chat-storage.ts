@@ -3,13 +3,20 @@ import { readChatStorage } from './chat-storage-read';
 import { writeChatStorage } from './chat-storage-write';
 import { createIndexedChatDisk } from './indexed-chat-disk';
 import { APP_FOREGROUND_EVENT } from './app-lifecycle-events';
+import {
+  assertChatPageActive,
+  ChatStorageFailure,
+  leaveChatPage,
+  returnToChatPage,
+} from './chat-storage-lifecycle';
 
 const PREFIX = 'mitzo-large-chat:v1:';
 const THRESHOLD = 256 * 1024;
 export const CHAT_STORAGE_CHANGED = 'mitzo-chat-storage-changed';
 type Disk = Pick<Storage, 'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'> & {
   ready?: () => Promise<void>;
-  flush?: () => Promise<void>;
+  flush?: (...keys: string[]) => Promise<void>;
+  failedFor?: (key: string) => boolean;
   isLegacy?: (key: string) => boolean;
   setRevision?: (key: string, value: string) => void;
   readonly pending?: boolean;
@@ -48,6 +55,10 @@ export class LargeChatStorage {
   }
   get failed() {
     return this.errors.size > 0 || !!this.disk.failed;
+  }
+  /** Whether this key's conversation has a retained save that failed. */
+  failedFor(key: string) {
+    return this.errors.has(key) || (this.disk.failedFor?.(key) ?? !!this.disk.failed);
   }
   keys() {
     return [
@@ -121,6 +132,9 @@ export class LargeChatStorage {
         return;
       } catch (error) {
         if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError') throw error;
+        // IndexedDB records hold full values: a payload would compete for the same
+        // space, and its reference would be read back as the draft's own text.
+        if (this.disk.isLegacy) throw error;
         // A draft can spill to IndexedDB while its smaller outgoing copy still
         // takes this path. Quota depends on all stored data, not just this value.
         // Use the same durable barrier below; never discard other saved records.
@@ -167,7 +181,7 @@ export class LargeChatStorage {
             );
           const reference = PREFIX + id;
           this.disk.setItem(key, reference);
-          await this.disk.flush?.();
+          await this.disk.flush?.(key);
           this.cache.set(key, { reference, value });
           this.writes.delete(key);
           this.errors.delete(key);
@@ -234,12 +248,25 @@ export class LargeChatStorage {
         }
       });
   }
-  async flush(): Promise<void> {
+  async flush(...keys: string[]): Promise<void> {
+    const scoped = keys.length > 0 && !!this.disk.failedFor;
+    // Ask the disk now: it also checks the saves made in the caller's own step.
+    const committed = scoped ? this.disk.flush?.(...keys) : undefined;
+    committed?.catch(() => {}); // Awaited below, after this view's own saves.
     let current;
     do {
       current = this.tail;
       await current;
     } while (current !== this.tail);
+    if (scoped) {
+      await committed;
+      for (const key of keys) {
+        if (this.errors.has(key)) throw this.errors.get(key);
+        if (this.writes.has(key) || this.removals.has(key))
+          throw Error('Chat storage has unfinished writes');
+      }
+      return;
+    }
     await this.disk.flush?.();
     if (this.errors.size) throw this.errors.values().next().value;
     if (this.pending) throw Error('Chat storage has unfinished writes');
@@ -270,6 +297,11 @@ function retireDatabase(db: IDBDatabase) {
 }
 function openDatabase(): Promise<IDBDatabase> {
   if (database) return database;
+  try {
+    assertChatPageActive();
+  } catch (cause) {
+    return Promise.reject(cause);
+  }
   const opened = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open('mitzo-chat-payloads', 1);
     const retire = () => {
@@ -280,7 +312,11 @@ function openDatabase(): Promise<IDBDatabase> {
       retire();
       reject(cause);
     };
-    const timer = setTimeout(() => fail(Error('Chat storage open timed out')), 15_000);
+    const timer = setTimeout(
+      () =>
+        fail(new ChatStorageFailure('chat_storage_open_timeout', 'Chat storage open timed out')),
+      15_000,
+    );
     request.onupgradeneeded = () => request.result.createObjectStore('payloads');
     request.onsuccess = () => {
       clearTimeout(timer);
@@ -301,7 +337,13 @@ function openDatabase(): Promise<IDBDatabase> {
       resolve(db);
     };
     request.onerror = () => fail(request.error);
-    request.onblocked = () => fail(Error('Chat storage is blocked by another tab'));
+    request.onblocked = () =>
+      fail(
+        new ChatStorageFailure(
+          'chat_storage_open_blocked',
+          'Chat storage is blocked by another tab',
+        ),
+      );
   }).catch((cause: unknown) => {
     // A synchronous open failure also invalidates the cached attempt.
     if (database === opened) database = undefined;
@@ -316,7 +358,7 @@ async function operation<T>(
   run: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
   const db = await openDatabase();
-  if (mode === 'readonly') return readChatStorage(db, run);
+  if (mode === 'readonly') return readChatStorage(db, run, retireDatabase);
   return writeChatStorage(db, run, retireDatabase);
 }
 let disk: ReturnType<typeof createIndexedChatDisk> | undefined;
@@ -356,6 +398,10 @@ export const chatStorage = {
     window.addEventListener(CHAT_STORAGE_CHANGED, listener);
     return () => window.removeEventListener(CHAT_STORAGE_CHANGED, listener);
   },
+  /** Whether saved records have been read, so lookups can be trusted. */
+  get loaded() {
+    return typeof indexedDB === 'undefined' || (disk?.hydrated ?? false);
+  },
   get asynchronous() {
     return typeof indexedDB !== 'undefined';
   },
@@ -376,7 +422,9 @@ export const chatStorage = {
       : current().setRevision(key, value),
   removeItem: (key: string) =>
     typeof indexedDB === 'undefined' ? localStorage.removeItem(key) : current().removeItem(key),
-  flush: () => instance?.flush() ?? Promise.resolve(),
+  /** Wait for saves to commit; name keys so other conversations cannot fail it. */
+  flush: (...keys: string[]) => instance?.flush(...keys) ?? Promise.resolve(),
+  failedFor: (key: string) => instance?.failedFor(key) ?? false,
   get pending() {
     return instance?.pending ?? false;
   },
@@ -397,7 +445,67 @@ export async function initializeChatStorage(): Promise<void> {
       void refreshChatStorage();
     };
   }
-  await current().ready();
+  try {
+    await current().ready();
+  } catch (cause) {
+    reportFailure('hydrate', cause);
+    recoverLater(cause);
+    throw cause;
+  }
+  recoveryAttempt = 0;
+  lastFailure = undefined;
+  // Saves refused while storage was unavailable keep their original order and
+  // comparison baseline; commit them now rather than at the next keystroke.
+  disk?.retryFailed();
+}
+
+export type ChatStorageFailureReport = { stage: 'hydrate'; code: string; errorName: string };
+let failureListener: ((report: ChatStorageFailureReport) => void) | undefined;
+let lastFailure: string | undefined;
+/** Observe storage failures (stable codes only) for the client diagnostics. */
+export function onChatStorageFailure(listener: typeof failureListener): void {
+  failureListener = listener;
+}
+function reportFailure(stage: ChatStorageFailureReport['stage'], cause: unknown): void {
+  const report = {
+    stage,
+    code: cause instanceof ChatStorageFailure ? cause.code : 'chat_storage_unavailable',
+    errorName: cause instanceof Error || cause instanceof DOMException ? cause.name : 'NonError',
+  };
+  // Automatic retries repeat the same failure; report it once until it changes.
+  const failure = report.code + '|' + report.errorName;
+  if (failure === lastFailure) return;
+  lastFailure = failure;
+  console.warn('[mitzo] Chat storage failed', report);
+  try {
+    failureListener?.(report);
+  } catch {
+    // Reporting must not replace the storage failure being reported.
+    console.warn('[mitzo] Chat storage failure not reported', {
+      code: 'chat_storage_report_failed',
+    });
+  }
+}
+
+// A page that never read its saved chats cannot save drafts or send. Keep
+// trying: the browser may release storage at any time, and nothing else would
+// wake this page while it stays in the foreground. Storage that is only held
+// is retried for as long as the page is visible. Unreadable records are not: a
+// retry cannot fix them. Any other failure gets one pass through the delays.
+// Showing the page again always starts over.
+const RECOVERY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
+let recoveryAttempt = 0;
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+function recoverLater(cause: unknown): void {
+  if (recoveryTimer !== undefined || disk?.hydrated || typeof window === 'undefined') return;
+  const held = cause instanceof ChatStorageFailure && cause.code !== 'chat_storage_index_invalid';
+  if (cause instanceof ChatStorageFailure && !held) return;
+  if (!held && recoveryAttempt >= RECOVERY_DELAYS_MS.length) return;
+  const delay = RECOVERY_DELAYS_MS[Math.min(recoveryAttempt++, RECOVERY_DELAYS_MS.length - 1)];
+  recoveryTimer = setTimeout(() => {
+    recoveryTimer = undefined;
+    if (!disk?.hydrated && window.document?.visibilityState !== 'hidden') void refreshChatStorage();
+  }, delay);
 }
 if (typeof window !== 'undefined')
   window.addEventListener('storage', (event) => {
@@ -423,9 +531,19 @@ function refreshChatStorage(): Promise<void> {
 }
 if (typeof window !== 'undefined') {
   const refreshOnResume = () => {
+    returnToChatPage();
+    recoveryAttempt = 0;
     if (instance) void refreshChatStorage();
   };
+  window.addEventListener('pagehide', () => {
+    leaveChatPage();
+    // A frozen page must not keep its connection either.
+    void database?.then(retireDatabase, () => {});
+  });
   window.addEventListener('focus', refreshOnResume);
   window.addEventListener('pageshow', refreshOnResume);
   window.addEventListener(APP_FOREGROUND_EVENT, refreshOnResume);
+  window.document?.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !disk?.hydrated) refreshOnResume();
+  });
 }

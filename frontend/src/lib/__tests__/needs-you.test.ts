@@ -33,6 +33,12 @@ describe('not enough disk', () => {
     expect(entries).toHaveLength(2);
     expect(withDiskEntry([approval()], { ...below, belowFloor: false }, now)).toHaveLength(1);
     expect(withDiskEntry([approval()], null, now)).toHaveLength(1);
+    const low = { ...below, freeBytes: 31 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+    expect(withDiskEntry([approval()], low, now)[0]).toMatchObject({
+      id: 'disk:low',
+      asked: 'Disk space is low: 31 GB free',
+      target: '/disk',
+    });
   });
 
   it('keeps the seat view’s own disk row first and never adds a second', () => {

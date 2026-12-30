@@ -29,6 +29,9 @@ export type ProviderFailureCategory =
   | 'policy'
   | 'context'
   | 'authentication'
+  /** The selected model cannot accept part of the request's input content
+   * (e.g. images for a text-only model). */
+  | 'input_modality'
   | 'unknown';
 
 /** Reviewed provider limit windows. Unknown native values are never persisted. */
@@ -237,6 +240,12 @@ export interface FinishedMessage {
   replyToMessageId?: string;
   commandState?: CommandState;
   commandStateSeq?: number;
+  /** The server queued this command behind another one. */
+  queuedBehindTurn?: boolean;
+  /** The event that last reworded this command while it waited. */
+  editedSeq?: number;
+  /** Only on the sending client: handed to the server's queue during a turn. */
+  handedOffMidTurn?: boolean;
   steersMessageId?: string;
   messageId: string;
   /** Durable user_message or message_start cursor, when known. */

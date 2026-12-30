@@ -1,4 +1,5 @@
-import type { SessionLaunchConfig } from '@mitzo/protocol';
+import { diskFloorTitle, type SessionLaunchConfig } from '@mitzo/protocol';
+import { DiskSpaceFloorError } from './disk-guard.js';
 import {
   SessionLaunchStore,
   SessionLaunchError,
@@ -8,6 +9,16 @@ import {
   type SessionLaunchApprovalEffect,
 } from './session-launch-store.js';
 import { recordSessionLaunchFailure } from './session-launch-diagnostics.js';
+import { findReportableRuntimeFailure } from './session-runtime-error.js';
+
+/** "Not enough disk: 19 GB free, need 20 GB" when free space refused this launch. */
+function diskRefusal(cause: unknown): string | undefined {
+  const failure = findReportableRuntimeFailure(cause);
+  if (failure?.code !== 'disk_space_below_floor') return;
+  return failure.cause instanceof DiskSpaceFloorError
+    ? diskFloorTitle(failure.cause)
+    : 'Not enough disk space';
+}
 
 /** Supplied only by authenticated controller composition. */
 export interface SessionLaunchAuthority {
@@ -18,6 +29,9 @@ export interface SessionLaunchAuthority {
 }
 export interface SessionLaunchPort {
   validate(configuration: SessionLaunchConfig, authority: SessionLaunchAuthority): Promise<void>;
+  /** Throws when free space would refuse the workspace this launch allocates, so
+   * the refusal comes before anything is reserved. The allocation checks again. */
+  assertSpace(configuration: SessionLaunchConfig): Promise<void>;
   start(
     record: RetainedSessionLaunch,
     authority: SessionLaunchAuthority,
@@ -38,6 +52,9 @@ export interface SessionLaunchPort {
     childSessionId?: string;
     preparationId?: string;
   }>;
+  /** True only when retained records prove nothing ran and that this request
+   * cannot be resumed, so asking again cannot run the work twice. */
+  stoppedBeforeWork?(record: RetainedSessionLaunch): Promise<boolean>;
 }
 export interface TelosSessionAssignmentReceipt {
   state: 'assigned';
@@ -107,6 +124,12 @@ export class SessionLaunchService {
       receipt.preparationId,
     );
   }
+  /** A read that learns nothing new keeps the reason the launch already gave. */
+  private unconfirmed(id: string, owner: string, reason: string) {
+    const record = this.store.get(id, owner);
+    if (record.state === 'uncertain' && record.error) return record;
+    return this.store.fail(id, reason, true);
+  }
   async refresh(id: string, owner: string, authority: SessionLaunchAuthority) {
     authority.assertCurrent();
     authority.signal.throwIfAborted();
@@ -129,10 +152,10 @@ export class SessionLaunchService {
       }
       authority.assertCurrent();
       authority.signal.throwIfAborted();
-      return this.store.fail(
+      return this.unconfirmed(
         id,
+        owner,
         `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`,
-        true,
       );
     }
     const observed = await this.port.inspect(record, authority);
@@ -142,10 +165,10 @@ export class SessionLaunchService {
       this.store.markPrepared(id, observed.childSessionId, observed.preparationId);
     if (observed.accepted) return this.store.markRunning(id);
     if (observed.uncertain)
-      return this.store.fail(
+      return this.unconfirmed(
         id,
+        owner,
         'Startup has no confirmed ordinary command receipt. Its retained allocation must be reconciled before another launch.',
-        true,
       );
     return this.store.get(id, owner);
   }
@@ -200,6 +223,8 @@ export class SessionLaunchService {
       try {
         if (existing.telos) await this.workPort().validate(existing, edits, authority);
         else await this.port.validate(edits.configuration, authority);
+        // Adopting an existing chat allocates no workspace.
+        if (!existing.telos?.adoption) await this.port.assertSpace(edits.configuration);
       } catch (cause) {
         authority.assertCurrent();
         authority.signal.throwIfAborted();
@@ -211,6 +236,17 @@ export class SessionLaunchService {
         )
           throw new SessionLaunchError(
             'Request changed. Check the retained request before editing.',
+          );
+        // An expected refusal: the caller logs it once, naming the disk.
+        const noSpace = diskRefusal(cause);
+        if (noSpace)
+          throw new SessionLaunchPreflightError(
+            `${noSpace}. Nothing was started. Free space (see the Disk page), then approve again.`,
+            507,
+            {
+              cause,
+              reason: `${noSpace}. Nothing was started. Free space (see the Disk page) first`,
+            },
           );
         const known = cause instanceof SessionLaunchError;
         if (!known) recordSessionLaunchFailure(current, 'preflight', cause);
@@ -262,6 +298,15 @@ export class SessionLaunchService {
     const retained = this.store.claimResume(id, owner, expectedRevision);
     return this.run(id, owner, retained, authority, true);
   }
+  /** Unproven is not proof: the launch then stays unconfirmed. */
+  private async stoppedBeforeWork(record: RetainedSessionLaunch) {
+    try {
+      return (await this.port.stoppedBeforeWork?.(record)) === true;
+    } catch (cause) {
+      recordSessionLaunchFailure(record, 'prove_not_started', cause);
+      return false;
+    }
+  }
   private async run(
     id: string,
     owner: string,
@@ -292,14 +337,20 @@ export class SessionLaunchService {
         cause,
       );
       // Startup can fail after workspace/provider effects. Never infer absence
-      // from an exception or allocate a replacement on the next approval.
-      return this.store.fail(
-        id,
-        record.telos
-          ? `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`
-          : 'Launch acknowledgement is unavailable. The retained session and command must be reconciled before another launch.',
-        true,
-      );
+      // from an exception or allocate a replacement on the next approval. A disk
+      // refusal names its remedy; only retained records can prove nothing ran.
+      const noSpace = diskRefusal(cause);
+      if (noSpace && !record.telos && (await this.stoppedBeforeWork(record)))
+        return this.store.fail(
+          id,
+          `${noSpace}. Nothing ran, and this request cannot be resumed. Free space (see the Disk page), then start it again as a new request.`,
+        );
+      const outcome = record.telos
+        ? `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`
+        : noSpace
+          ? 'Startup did not finish. Free space (see the Disk page), then resume this request; do not start a replacement.'
+          : 'Launch acknowledgement is unavailable. The retained session and command must be reconciled before another launch.';
+      return this.store.fail(id, noSpace ? `${noSpace}. ${outcome}` : outcome, true);
     } finally {
       this.inFlight.delete(id);
     }

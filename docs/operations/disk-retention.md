@@ -15,6 +15,7 @@ message that names the free space and the floor.
 | Repository preparation, task claim, host task claim | `RepositoryWorkspaces.prepare`, `claim`, `claimReservedHostTask` |
 | Ordinary chat workspace                             | `OrdinaryWorkspaceCustody.claim`                                 |
 | Claude sub-agent (`Agent`/`Task` tool)              | the SDK permission callback in `chat.ts`                         |
+| Approved chat, worker or reviewer launch            | `SessionLaunchService.approve`, before it reserves anything      |
 
 The floor is `MITZO_DISK_FLOOR_GB`, or by default the smaller of 20 GiB and 5%
 of the volume. `MITZO_DISK_FLOOR_GB=0` disables it. If free space cannot be read,
@@ -35,6 +36,24 @@ looks like a broken chat:
   retained send shows "Not enough disk space" with its reference. A Claude chat
   whose first command never started reads as an empty chat with that failure,
   not "Could not load this conversation".
+- **A refused launch:** a StartSession, worker or reviewer card stays pending with
+  "Not enough disk: N GB free, need 20 GB" and can be approved again once there is
+  space. An auto-started reviewer has no card: it is cancelled and its proposer is told.
+  If space runs out while a launch is starting, the card names the disk and keeps that
+  reason when it refreshes. Where the records show the first command was retained but
+  its workspace was never claimed, the launch is failed: nothing ran and it cannot be
+  resumed, so start it again as a new request. The retained command cannot run later:
+  a retry does not dispatch it, and Codex's explicit recovery needs a native
+  conversation, which only exists after the workspace claim.
+  The empty child chat it made stays unused. Otherwise the launch stays unconfirmed
+  (it may have reserved something): resume it instead of proposing a replacement. A
+  refusal before allocation is logged once, as the warning `Session launch request
+refused`; one during startup as `Session launch failed` with `runtimeFailureCode`.
+  The check uses the volume of the task root the launch allocates in. On 23 December
+  2026 such refusals only read "Launch acknowledgement is unavailable".
+- **Needs you, early:** below `MITZO_DISK_WARN_GB` (default twice the floor, `0`
+  disables) one `disk:low` item warns before anything is refused. It clears only once
+  free space is 10% above that level, so it does not come and go around it.
 - **Needs you:** one `disk` item (`disk:below-floor`) leads the list in both
   seat scopes while below the floor. Without a seat, the Inbox fallback adds the
   same row from the live reading.
@@ -106,7 +125,14 @@ A repository with a worktree in use outside the retired directory is refused
 Regenerable caches dropped from idle workspaces: `node_modules`, `test-results`,
 `playwright-report`, `coverage`, `.vite`, `.turbo`, Python caches and
 `.mitzo-devtools/{tmp,cache,node-gyp,browsers}`. Toolchains are kept so a resumed
-chat only reinstalls dependencies (`npm run setup:dev -- --install`).
+chat only reinstalls dependencies (`npm run setup:dev -- --install`). The
+workspace build caches `.mitzo-devtools/{cargo-home,npm-cache,rust-toolchains}`
+are dropped too: they are copy-on-write clones of the dependency store that the
+next turn provisions again (see `docs/operations/dependency-store.md`).
+Retirement never puts them in a snapshot, as ignored data or in the uncommitted
+patch, even in a repository that does not ignore `.mitzo-devtools`. They carry
+no `CACHEDIR.TAG`, so they are not treated as build output and stay until the
+idle-cache period.
 
 Tagged build output is any directory with a valid `CACHEDIR.TAG` (the
 [Cache Directory Tagging Specification](https://bford.info/cachedir/)) that the
@@ -129,11 +155,39 @@ dependency clones): only the cache's own directories are made writable, and link
 are not followed. A repository Git cannot read is never retired
 (`retire-refused:git_command_failed`); its other caches still go. Every sweep logs
 it as `disk retention workspace unreadable`, even when nothing is left to drop.
+A repository (or nested clone) whose `objects/info/alternates` lists a directory
+that no longer exists is refused as `alternates_missing`: the objects it borrowed
+are gone, so it can be neither inspected nor snapshotted. Alternates are followed
+transitively (as Git does, up to five levels) and C-quoted entries are unquoted.
+Like a Git failure, it is logged as `disk retention workspace unreadable` on every
+sweep, with the missing directory in `error.message`. Nothing is repaired or
+deleted; restore the alternate or re-clone the checkout. A refused retirement
+names its cause in `refusalDetail` (and `detail` on each entry of `retained` for
+a chat's checkouts), first line, at most 200 characters. Every failed decision
+records `error.code`, `error.stage` and the first line of the error message
+(`error.message`, at most 200 characters), so an uncoded `retention_failed` is
+still diagnosable. A worktree of a repository with `extensions.worktreeConfig`
+but no `config.worktree` file has no per-worktree config; when that file exists,
+its keys are checked against the same allowlist as the local config.
 
 A stopped chat without a recorded execution phase predates the execution ledger.
 It can retire once its native owner proves there is no pending work. A refusal by
 the task owner names the check, for example `session_active`,
 `execution_not_terminal`, `workspace_referenced` or `native_work_unsettled`.
+
+A Codex chat left in recovery can retire. Every restart marks a chat with queued
+or running commands for recovery, and only an operator acknowledgement clears
+it, so abandoned chats kept it indefinitely. While recovery is set, no queued
+command dispatches until the operator acknowledges it (`claimNext` refuses). So
+recovery and its held queue no longer block retirement. Recovery that could
+resume without the operator (automatic transport recovery or a capacity recovery
+episode) is refused as `native_recovery_unacknowledged`. A running command, a cwd
+change, a repository transition hold, a pending provider dispatch or ownership,
+a queue without recovery, or an unfinished tool call other than a reviewed
+built-in read (`isIntrinsicRecoveryRead`) stays `native_work_unsettled`. The check
+reads native state only: recovery flags, queued commands and tool receipts are
+kept, so a restored task still asks for the recovery acknowledgement before any
+queued command runs, after reconciling any uncertain effects behind that recovery. Explicit chat removal uses the same check.
 
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage, including a workspace that could not be
@@ -194,11 +248,23 @@ Retirement (`server/git-workspace-retirement.ts`) never byte-copies a workspace.
   includes, credential helpers and so on), submodules, locked worktrees and
   over-large ignored data are refused and kept.
 - The workspace is deleted only if a fresh inspection still matches the snapshot.
+- A retirement that fails before anything is deleted removes its own snapshot,
+  so a workspace that is refused on every sweep (for example `patch_too_large`,
+  over 256 MiB of uncommitted changes) does not leave a partial snapshot each
+  time. Once deletion has begun the snapshot is kept, as it may be the only copy.
 
 Owned repository tasks (independent clones and linked worktrees) retire through
 `RepositoryWorkspaces.retireTask`, which journals the snapshot receipt and keeps
 the existing stopped-owner authority checks. `restoreTask` restores independent
-tasks from the snapshot. Session worktrees, unowned directories and checkouts in
+tasks from the snapshot. A task's recorded root identity is its device and
+inode numbers. macOS renumbers APFS volumes at each restart, so a device number
+recorded before a restart is re-pinned when the inode, canonical path and parent
+volume still match; a replaced directory (new inode) is still refused with
+`workspace_identity_changed`. A refusal
+before the first archive attempt puts the record back as it was, and an expired
+lease that never started an attempt is resumable rather than uncertain, and the
+sweep retires it again.
+Session worktrees, unowned directories and checkouts in
 ordinary chats are retired by the sweep into
 `<private>/repository-sources/retention-snapshots`.
 

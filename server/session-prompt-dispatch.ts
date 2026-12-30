@@ -18,6 +18,7 @@ import type { OrdinaryTurnLifecycle } from './ordinary-turn-lifecycle.js';
 import type { SessionPromptPort } from './session-prompt-service.js';
 import type { V2HandlerContext } from './ws-handler-v2.js';
 import type { CodexConversationStore } from './codex-conversation-store.js';
+import { effectiveCommandPayload } from './event-store.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { assertOrdinaryContributorControlAllowed } from './ordinary-contributor-execution.js';
 import { createLogger } from './logger.js';
@@ -406,7 +407,9 @@ export function createSessionPromptPort(
           payload: prompt.sdkRetrySourceCommandId
             ? (() => {
                 const payload = {
-                  ...ctx.eventStore.getSendCommand(prompt.sdkRetrySourceCommandId)!.payload,
+                  ...effectiveCommandPayload(
+                    ctx.eventStore.getSendCommand(prompt.sdkRetrySourceCommandId)!,
+                  ),
                 };
                 delete payload.systemPrompt;
                 return payload;

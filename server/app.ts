@@ -95,6 +95,7 @@ import {
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   retryOwnedVertexFailedTurn,
 } from './ordinary-local-vertex-queue.js';
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
@@ -216,6 +217,10 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { MessageReactionsStore } from './message-reactions-store.js';
+import { messageReactionContext } from './message-reactions-context.js';
+import { messageReactionsRouter } from './message-reactions-routes.js';
+import { setMessageTurnSink } from './message-turn-binding.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
@@ -379,12 +384,14 @@ import {
   getCodexRuntime,
   getCodexConversationStore,
   waitForCodexRuntimeBySessionId,
-  readCodexQueueOverview,
+  readEditableCodexQueueOverview,
+  editCodexQueuedCommand,
   cancelCodexQueuedCommand,
   stopCodexCapacityRecovery,
   readCodexCapacityRecovery,
 } from './codex-chat-session.js';
 import { createCodexQueueRouter } from './codex-queue-routes.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
@@ -5087,7 +5094,33 @@ mountObservedRouter(
               eventStore.getSessionRuntimeBinding(id)?.harness.implementation ?? '',
             )
           ? readOwnedResponsesQueueOverview(eventStore, getNativeResponsesStore(), id, binding)
-          : readCodexQueueOverview(id, binding),
+          : readEditableCodexQueueOverview(eventStore, id, binding),
+    edit: (id, binding, input, authorization) => {
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      const edit = { sessionId: id, ...input };
+      const result =
+        harness === 'claude-sdk'
+          ? editOwnedVertexQueuedCommand(eventStore, edit, authorization)
+          : harness === 'codex'
+            ? editCodexQueuedCommand(eventStore, binding, edit)
+            : ({ status: 'not_editable' } as const);
+      if (result.status === 'edited' && result.seq !== undefined)
+        deliverRetainedSessionEvent(
+          {
+            v: 2,
+            type: 'ordinary_command_edited',
+            sessionId: id,
+            messageId: input.commandId,
+            text: input.text,
+            seq: result.seq,
+            prevSessionSeq: eventStore.getSessionPredecessorSeq(id, result.seq),
+          },
+          registry.findBySessionId(id)?.clientId ?? '',
+          registry,
+          getConnectionRegistry() ?? undefined,
+        );
+      return result.status;
+    },
     cancel: (id, binding, commandId, authorization) => {
       const result =
         eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'claude-sdk'
@@ -6286,6 +6319,15 @@ try {
     code: 'seat_store_unavailable',
   });
 }
+// Operator reactions on agent messages: host-only evidence, never agent context.
+const messageReactions = new MessageReactionsStore(join(mitzoDir, 'message-reactions.db'));
+setMessageTurnSink((binding) => {
+  const profile = eventStore.getSession(binding.conversationId)?.agentProfile;
+  messageReactions.recordTurn({
+    ...binding,
+    agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
+  });
+});
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6613,6 +6655,18 @@ mountObservedRouter(
         request.id,
         bindingNoticeResolution(request),
       ),
+  }),
+);
+
+mountObservedRouter(
+  app,
+  '/api/message-reactions',
+  messageReactionsRouter({
+    store: messageReactions,
+    operatorAuth: operatorAuthMiddleware,
+    context: (chatId) => messageReactionContext(seatStore, chatId),
+    isAssistantMessage: (conversationId, messageId) =>
+      eventStore.hasAssistantMessage(conversationId, messageId),
   }),
 );
 

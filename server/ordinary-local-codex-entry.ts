@@ -1,4 +1,5 @@
 import { findReportableRuntimeFailure, SessionRuntimeError } from './session-runtime-error.js';
+import { findProviderFailure, providerFailureTelemetry } from './provider-failure.js';
 import { codexRuntimeErrorTelemetry } from './codex-runtime-diagnostics.js';
 import {
   annotateAuthorityFailure,
@@ -1151,6 +1152,10 @@ function createOwnedCodexEntryRouter(
       let detached = false;
       const describeFailure = (error: unknown) => {
         const preparationFailure = annotateAuthorityFailure(error, preparationCheck);
+        // A reviewed provider refusal in the chain (e.g. image input the
+        // selected model cannot read) keeps its stable code and message instead
+        // of collapsing into the generic runtime-unavailable text.
+        const providerFailure = findProviderFailure(preparationFailure);
         // A free-space floor refusal is reported by name: it is the actionable cause.
         const retainedFailure =
           findReportableRuntimeFailure(preparationFailure) ??
@@ -1176,6 +1181,7 @@ function createOwnedCodexEntryRouter(
           clientMsgId: input.clientMsgId,
           ...codexRuntimeErrorTelemetry(error instanceof Error ? error : retainedFailure),
           ...retainedFailure.telemetry(),
+          ...(providerFailure ? providerFailureTelemetry(providerFailure) : {}),
           ...runtimeFailureDiagnostics(preparationFailure),
           state: state ?? (receiptObservationUnavailable ? 'unavailable' : 'not_admitted'),
           ...(receiptObservationUnavailable ? { receiptObservationUnavailable: true } : {}),
@@ -1184,7 +1190,8 @@ function createOwnedCodexEntryRouter(
           body: {
             ok: false,
             code: state ? 'retained_command' : 'entry_unavailable',
-            error: retainedFailure.publicMessage(),
+            error: providerFailure?.message ?? retainedFailure.publicMessage(),
+            ...(providerFailure ? { providerFailure } : {}),
             runtimeFailure: retainedFailure.telemetry(),
             clientMsgId: input.clientMsgId,
             sessionId,

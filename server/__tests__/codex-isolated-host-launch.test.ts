@@ -4,6 +4,7 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { agentProcessCommand } from '../agent-process-tier.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 const processCalls = vi.hoisted(() => ({ spawn: vi.fn(), spawnSync: vi.fn() }));
 vi.mock('node:child_process', () => processCalls);
@@ -53,7 +54,8 @@ it('launches an isolated file-backed ChatGPT connection without inherited API cr
     expect.any(Object),
   );
   const [command, argv, options] = processCalls.spawn.mock.calls[0];
-  expect(command).toBe(executable.path);
+  const [launcher, prefix] = agentProcessCommand(executable.path, []);
+  expect([command, argv.slice(0, prefix.length)]).toEqual([launcher, prefix]);
   expect(argv).toContain('cli_auth_credentials_store="file"');
   expect(argv).toContain('forced_login_method="chatgpt"');
   expect(argv).toContain('model_provider="openai"');

@@ -55,6 +55,13 @@ it('allows an exact stopped local task only after its native owner proves no pen
   expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow(
     expect.objectContaining({ code: 'native_work_unsettled', message: 'unsettled native turn' }),
   );
+  // A native refusal that names its own diagnosis keeps it.
+  f.owners.assertNativeStopped.mockImplementation(() => {
+    throw Object.assign(Error('recovery can resume'), { code: 'native_recovery_unacknowledged' });
+  });
+  expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow(
+    expect.objectContaining({ code: 'native_recovery_unacknowledged' }),
+  );
 });
 it('allows a stopped task whose chat predates the execution ledger', () => {
   const f = fixture();

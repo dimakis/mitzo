@@ -13,12 +13,20 @@ import {
   type GitWorkspaceInspection,
 } from './git-workspace-retirement.js';
 import { createLogger, type Logger } from './logger.js';
+import { BUILD_CACHE_DIRECTORIES } from './workspace-build-caches.js';
 
 const log = createLogger('disk-retention');
 const DAY_MS = 86_400_000;
 /** `.mitzo-devtools` children dropped from idle workspaces. Toolchains stay so a
- * resumed chat only reinstalls dependencies (matches the manual reclaim script). */
-const IDLE_DEVTOOLS_CACHES = new Set(['tmp', 'cache', 'node-gyp', 'browsers']);
+ * resumed chat only reinstalls dependencies (matches the manual reclaim script).
+ * Build caches are store clones that the next turn provisions again. */
+const IDLE_DEVTOOLS_CACHES = new Set([
+  'tmp',
+  'cache',
+  'node-gyp',
+  'browsers',
+  ...BUILD_CACHE_DIRECTORIES,
+]);
 const ACTIVITY_SCAN_LIMIT = 50_000;
 const CACHE_SCAN_DEPTH = 8;
 /** Left in a chat's directory to say where its retired checkouts went. */
@@ -99,12 +107,15 @@ export interface RetentionDecision {
   snapshots?: string[];
   /** Checkouts in a chat's directory that were refused while others retired. */
   retained?: RetainedCheckout[];
+  /** Why retirement was refused (`retire-refused:<code>`), first line, capped. */
+  refusalDetail?: string;
   freedBytes?: number;
-  error?: { code: string; stage: string };
+  error?: { code: string; stage: string; message?: string };
 }
 interface RetainedCheckout {
   path: string;
   code: string;
+  detail?: string;
 }
 export interface RetentionReport {
   mode: RetentionPolicy['mode'];
@@ -254,14 +265,19 @@ async function findRetirableCheckouts(directory: string): Promise<{
     } catch (error) {
       if (!(error instanceof GitRetirementError)) throw error;
       unreadable ??= error;
-      retained.push({ path, code: error.code });
+      retained.push({ path, code: error.code, detail: firstLine(error.message) });
       return undefined;
     }
   };
   const waiting: string[] = [];
   const accept = (path: string, inspection: GitWorkspaceInspection | undefined) => {
     if (!inspection) return;
-    if (inspection.refusal) retained.push({ path, code: inspection.refusal.code });
+    if (inspection.refusal)
+      retained.push({
+        path,
+        code: inspection.refusal.code,
+        detail: firstLine(inspection.refusal.detail),
+      });
     else if (inspection.kind === 'linked' && path === directory)
       retained.push({ path, code: 'linked_directory_not_keepable' });
     else {
@@ -360,11 +376,21 @@ async function appendRetiredNote(directory: string, line: string): Promise<void>
   }
 }
 
+const MAX_ERROR_MESSAGE = 200;
+
+function firstLine(text: string): string {
+  return text.split('\n')[0].trim().slice(0, MAX_ERROR_MESSAGE);
+}
+
+/** A failure's code and stage, with the first line of its message (capped) so
+ * an unexpected error stays diagnosable from the decision record. */
 function failure(error: unknown, stage: string) {
   const code = (error as { code?: unknown })?.code;
+  const message = error instanceof Error ? firstLine(error.message) : '';
   return {
     code: typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'retention_failed',
     stage,
+    ...(message ? { message } : {}),
   };
 }
 
@@ -401,12 +427,16 @@ export async function runRetentionSweep(input: {
   };
 
   for (const target of input.targets) {
-    const base: Pick<RetentionDecision, 'directory' | 'bucket' | 'error' | 'retained'> = {
+    const base: Pick<
+      RetentionDecision,
+      'directory' | 'bucket' | 'error' | 'retained' | 'refusalDetail'
+    > = {
       directory: target.directory,
       bucket: target.bucket,
     };
     let facts: Parameters<typeof planWorkspaceRetention>[1];
     let checkouts: string[] = [];
+    let refused: { code: string; detail?: string } | undefined;
     try {
       const idle =
         target.owner === 'live' || target.owner === 'uncertain'
@@ -440,10 +470,11 @@ export async function runRetentionSweep(input: {
           checkouts = found.checkouts;
           if (checkouts.length && found.retained.length) base.retained = found.retained;
           if (found.error) base.error = failure(found.error, 'inspect');
+          refused = checkouts.length ? undefined : found.retained[0];
           facts = {
             ...facts,
             merged: found.merged,
-            refusal: checkouts.length ? undefined : found.retained[0]?.code,
+            refusal: refused?.code,
             checkouts: checkouts.length,
           };
         } else {
@@ -452,10 +483,16 @@ export async function runRetentionSweep(input: {
           ).catch((error: unknown) => {
             if (!(error instanceof GitRetirementError)) throw error;
             base.error = failure(error, 'inspect');
-            return { merged: false, refusal: error };
+            return { merged: false, refusal: { code: error.code, detail: error.message } };
           });
-          facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
+          refused = inspection.refusal;
+          facts = { ...facts, merged: inspection.merged, refusal: refused?.code };
         }
+        if (refused?.detail) base.refusalDetail = firstLine(refused.detail);
+        // Borrowed objects are gone: as unreadable as a Git failure, so it is
+        // warned about on every sweep, naming the missing directory.
+        if (refused?.code === 'alternates_missing' && !base.error)
+          base.error = { code: refused.code, stage: 'inspect', message: base.refusalDetail };
       }
     } catch (error) {
       record({

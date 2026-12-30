@@ -38,6 +38,8 @@ const MAX_MEMOS = 2;
  * chunks and yield between them, so a long history never holds the event loop
  * for the whole read. Derived projections are memoized against the exact
  * prefix they were computed from and dropped whenever that prefix grows.
+ * Rewording a waiting prompt is the one edit to a stored row. It also appends
+ * `ordinary_command_edited`, which projections apply over a retained old row.
  */
 export function createSessionEventCache(source: SessionEventSource, options: Options = {}) {
   const chunk = options.chunk ?? 4000;

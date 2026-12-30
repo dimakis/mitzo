@@ -421,8 +421,8 @@ export function useQueuedMessages(
       let restored: QueuedMessage[];
       let retained: boolean;
       try {
-        await chatStorage.flush();
-        if (chatStorage.failed) return false;
+        await chatStorage.flush(queueKey(owner));
+        if (chatStorage.failedFor(queueKey(owner))) return false;
         const stored = readQueue(owner);
         retained = stored.some(
           (entry) =>
@@ -493,11 +493,11 @@ export function useQueuedMessages(
     queueRef.current = saved.queue;
     setQueueRaw(saved.queue);
     try {
-      await chatStorage.flush();
+      await chatStorage.flush(queueKey(owner));
       return (
         mounted.current &&
         sessionRef.current === owner &&
-        !chatStorage.failed &&
+        !chatStorage.failedFor(queueKey(owner)) &&
         sameStoredQueue(saved.queue, intended) &&
         sameStoredQueue(readQueue(owner), intended)
       );
@@ -591,8 +591,8 @@ export function useQueuedMessages(
       const owner = sessionRef.current;
       const retained = restoreRejected({ ...msg, dispatchPending: true }, true);
       try {
-        await chatStorage.flush();
-        if (chatStorage.failed) throw Error('storage');
+        await chatStorage.flush(queueKey(owner));
+        if (chatStorage.failedFor(queueKey(owner))) throw Error('storage');
         const stored = readQueue(owner).find(
           (entry) => entry.queueEntryId === retained.queueEntryId,
         );

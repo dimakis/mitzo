@@ -4,7 +4,11 @@ import { promisify } from 'node:util';
 import { terminalOutputText } from './terminal-output-text.js';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { claudeSdkExecutable, ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
+import {
+  claudeLoginExecutable,
+  claudeSdkExecutable,
+  ClaudeSubscriptionCustody,
+} from './claude-subscription-custody.js';
 import type { ClaudeIdentity } from './claude-account-store.js';
 import { claudeLoginSdkBoundary } from './credential-sdk-boundary.js';
 import { discoverClaudeModels } from './claude-model-discovery.js';
@@ -14,6 +18,7 @@ export function claudeLoginFailureReason(cause: unknown): string {
   const reasons: Record<string, string> = {
     'Native login did not provide a sign-in link': 'native_link_timeout',
     'Native login expired': 'native_login_expired',
+    'Pinned Claude login CLI is not installed': 'native_login_cli_missing',
     'Native login custody unavailable': 'native_custody_unavailable',
     'Native login custody changed': 'native_custody_changed',
     'Native login URL unsupported': 'native_url_unsupported',
@@ -112,7 +117,7 @@ export async function createClaudeLoginProcess(
   options: { executable?: string } = {},
 ): Promise<ClaudeNativeLogin> {
   signal.throwIfAborted();
-  const executable = realpathSync(options.executable || claudeSdkExecutable());
+  const executable = realpathSync(options.executable || claudeLoginExecutable());
   const originalConfig = custody(config, true),
     originalExecutable = custody(executable, false);
   const assertCurrent = () => {

@@ -15,6 +15,7 @@ import type { AuthSession } from './auth.js';
 import { AgentCommunicationError, type AgentMessageRuntime } from './agent-message-runtime.js';
 import { createLogger } from './logger.js';
 import { SDK_STEER_PRIORITY, SdkUserSteering } from './sdk-user-steering.js';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import type { CodexSteerInput } from './codex-steering.js';
 
 const log = createLogger('sdk-agent-messages');
@@ -100,6 +101,8 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
       ordinaryCommandId: () =>
         owners.ordinaryCommandId ? owners.ordinaryCommandId() : owners.activeCommandId(),
       push: (input) => owners.push(input),
+      modelAcceptsImages: () =>
+        modelAcceptsImagesForBinding(owners.session.accountBinding, owners.session.model),
     });
     owners.session.abortController.signal.addEventListener(
       'abort',

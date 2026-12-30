@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ManagedSession } from '@mitzo/harness';
@@ -21,6 +21,23 @@ vi.mock('../account-session-name.js', () => ({ accountSessionName: vi.fn(async (
 vi.mock('../mcp-config.js', () => ({ loadMcpServers: () => ({}) }));
 const root = mkdtempSync(join(tmpdir(), 'codex-queue-retry-'));
 vi.stubEnv('REPO_PATH', root);
+// The send path refuses image attachments a model cannot read, reading the
+// account catalog. Register the synthetic work-api account with a declared
+// image-capable model so the API attachment validation below is what runs;
+// the bare 'gpt' id is not in the reviewed allowlist.
+writeFileSync(
+  join(root, 'accounts.json'),
+  JSON.stringify([
+    {
+      id: 'work-api',
+      label: 'Work API',
+      provider: 'openai',
+      credentialRef: { provider: 'keychain', service: 'synthetic-work', account: 'api-key' },
+      models: [{ id: 'gpt', label: 'GPT', inputModalities: ['text', 'image'] }],
+    },
+  ]),
+);
+vi.stubEnv('MITZO_ACCOUNT_PROFILES_FILE', join(root, 'accounts.json'));
 const chat = await import('../chat.js');
 beforeEach(() => {
   runtime.admitExplicitSend.mockReset().mockResolvedValue({

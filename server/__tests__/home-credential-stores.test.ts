@@ -26,6 +26,7 @@ import { NativeApprovalRequestSchema } from '../codex-native-permission-protocol
 import { existsSync } from 'node:fs';
 
 const mocked = vi.hoisted(() => ({ spawn: vi.fn() }));
+vi.mock('../temporary-tree-removal.js', () => import('./fixtures/in-process-tree-removal.js'));
 vi.mock('node:child_process', async (original) => ({
   ...(await original<object>()),
   spawn: mocked.spawn,

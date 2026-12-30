@@ -1,5 +1,10 @@
 import { qualifyToolResult } from './tool-failure-reporting.js';
-import { ToolFailureSchema, toolFailure, type ToolFailure } from '@mitzo/protocol';
+import {
+  MODEL_IMAGE_PLACEHOLDER,
+  ToolFailureSchema,
+  toolFailure,
+  type ToolFailure,
+} from '@mitzo/protocol';
 import {
   assertToolGuardCurrent,
   runGuardedTool,
@@ -71,6 +76,7 @@ import {
 } from './turn-usage-telemetry.js';
 import { CodexUserInput } from './codex-user-input.js';
 import type { AccountBinding, MitzoMode } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import type { ToolDefinition } from '@mitzo/harness';
 import {
   CodexHostToolRequestError,
@@ -208,6 +214,11 @@ export interface CodexStartupConfigObservation {
  * Base roots exclude retained upstream grants. Its fence expires with that call. */
 export type { NativeBaseReadScope } from './native-base-read-scope.js';
 import type { NativeBaseReadScope } from './native-base-read-scope.js';
+import {
+  buildCacheRoot,
+  provisionWorkspaceBuildCaches,
+  workspaceBuildCacheEnvironment,
+} from './workspace-build-caches.js';
 
 export interface CodexConversationOptions {
   /** Installed only by the qualified Local Mac composition. */
@@ -240,6 +251,8 @@ export interface CodexConversationOptions {
   assertQueueCommandCurrent?: (commandId: string) => void;
   /** A guarded enqueue may retain uncertainty until its outer receipt commits. */
   canClaimCommand?: (commandId: string) => boolean;
+  /** The latest wording of a waiting command, read under the claim's own lock. */
+  editedCommand?: (command: CodexCommandInput) => CodexCommandInput | undefined;
   /** Maintenance fences new FIFO claims; active tool and terminal receipts still settle. */
   canStartCommand?: () => boolean;
   assertSubagentControlAdmission?: () => void;
@@ -393,7 +406,8 @@ export interface CodexConversationOptions {
   onThreadChanged?: (threadId: string) => void | Promise<void>;
   assertSteeringCurrent?: () => void;
   prepareSteeringText?: (input: CodexSteerInput) => string;
-  onCommandQueued?: (commandId: string) => void;
+  /** `behindTurn`: another command was active or queued ahead of this one. */
+  onCommandQueued?: (commandId: string, behindTurn?: boolean) => void;
   onSteeringUpdate?: (input: CodexSteerInput, status: 'steering' | CodexSteerStatus) => void;
   onProviderDispatch?: (commandId: string) => void;
   /** Persist an exact provider turn receipt after turn/start confirms its ID. */
@@ -1240,6 +1254,7 @@ export class CodexConversation {
     const state = this.opts.store.read(this.opts.conversationId, this.binding);
     this.opts.store.assertNoPendingThreadDispatch(this.opts.conversationId, this.binding);
     this.paused = !!state.recovery;
+    await this.prepareBuildCaches();
     const configResponse = z.object({ config: z.unknown() }).parse(
       await this.client.request('config/read', {
         cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -1740,6 +1755,11 @@ export class CodexConversation {
     else if (model !== this.opts.profile.model) throw new Error('Model unavailable');
   }
   enqueue(input: CodexCommandInput) {
+    // Read before saving: a failed read then refuses the send with nothing stored.
+    const behindTurn =
+      !!this.active ||
+      (!!this.binding &&
+        this.opts.store.queueSummary(this.opts.conversationId, this.binding).queued > 0);
     const persist = () => this.persistQueuedInput(input);
     const { saved, model, reasoningEffort } = this.opts.withQueueMutation
       ? this.opts.withQueueMutation(persist)
@@ -1756,7 +1776,7 @@ export class CodexConversation {
           this.active ? 'active_turn' : this.paused ? 'recovery' : 'queued',
         );
       }
-      this.opts.onCommandQueued?.(input.id);
+      this.opts.onCommandQueued?.(input.id, behindTurn);
     }
     this.notifyQueueChange();
     return { model, reasoningEffort };
@@ -2297,6 +2317,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -2384,26 +2405,36 @@ export class CodexConversation {
           ? codexNativePermissionProfiles(this.opts.nativeExecution)
           : {}),
       };
-      const hostGithub = this.opts.nativeExecution ? this.opts.hostGithubCredential?.() : undefined;
+      const policy = this.opts.nativeExecution;
+      const hostGithub = policy ? this.opts.hostGithubCredential?.() : undefined;
+      const environment: Record<string, string> = {};
       if (hostGithub) {
         // Applied after Codex's inherited-variable filtering, which otherwise
         // drops *TOKEN* names; the sandbox profile and network fence still apply.
-        const environment = hostGithubCommandEnvironment(hostGithub);
+        Object.assign(environment, hostGithubCommandEnvironment(hostGithub));
         // The shared read front only when this profile can read but not write it.
-        const policy = this.opts.nativeExecution!;
         const reads = githubReadAgentLaunch();
         if (
           reads &&
           githubReadShimAdmissible(reads.binDirectory, {
-            readableRoots: policy.readableRoots,
-            deniedRoots: policy.deniedRoots,
-            workspaceRoots: policy.workspaceRoots,
-            temporaryRoots: policy.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
+            readableRoots: policy!.readableRoots,
+            deniedRoots: policy!.deniedRoots,
+            workspaceRoots: policy!.workspaceRoots,
+            temporaryRoots: policy!.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
           })
         )
           Object.assign(environment, reads.environment(process.env.PATH));
-        config['shell_environment_policy.set'] = environment;
       }
+      // Native commands share the workspace build caches (workspace-build-caches.ts).
+      if (policy)
+        Object.assign(
+          environment,
+          workspaceBuildCacheEnvironment(
+            buildCacheRoot(policy.cwd, policy.workspaceRoots),
+            environment.PATH ?? process.env.PATH ?? '',
+          ),
+        );
+      if (Object.keys(environment).length) config['shell_environment_policy.set'] = environment;
       return {
         ...config,
         ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
@@ -2421,6 +2452,13 @@ export class CodexConversation {
       ...this.opts.runtimeConfig,
       ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
     };
+  }
+
+  /** Provision before the thread starts, so its first native command sees the caches. */
+  private async prepareBuildCaches() {
+    const policy = this.opts.nativeExecution;
+    if (policy && !this.opts.runtimeConfig)
+      await provisionWorkspaceBuildCaches(buildCacheRoot(policy.cwd, policy.workspaceRoots));
   }
 
   private assertNativeExecutionOwner() {
@@ -2505,6 +2543,7 @@ export class CodexConversation {
       const binding = await this.verifyCurrentBinding(this.binding);
       if (binding.profileRevision !== this.binding.profileRevision)
         throw new Error('Codex execution binding changed');
+      await this.prepareBuildCaches();
       const configResponse = z.object({ config: z.unknown() }).parse(
         await client.request('config/read', {
           cwd: this.opts.runtimeCwd ?? this.opts.cwd,
@@ -3209,18 +3248,23 @@ export class CodexConversation {
     )
       throw new Error('Capacity recovery thread changed');
     const claim = () =>
-      this.opts.store.claimNext(this.opts.conversationId, this.binding!, (id) => {
-        if (this.opts.canClaimCommand?.(id) === false) {
-          this.recordQueueReason('admission');
-          return false;
-        }
-        if (this.opts.canStartCommand?.() === false) {
-          this.recordQueueReason('deployment');
-          return false;
-        }
-        this.opts.assertQueueCommandCurrent?.(id);
-        return true;
-      });
+      this.opts.store.claimNext(
+        this.opts.conversationId,
+        this.binding!,
+        (id) => {
+          if (this.opts.canClaimCommand?.(id) === false) {
+            this.recordQueueReason('admission');
+            return false;
+          }
+          if (this.opts.canStartCommand?.() === false) {
+            this.recordQueueReason('deployment');
+            return false;
+          }
+          this.opts.assertQueueCommandCurrent?.(id);
+          return true;
+        },
+        this.opts.editedCommand,
+      );
     const command = this.opts.withQueueMutation ? this.opts.withQueueMutation(claim) : claim();
     if (!command) return;
     recordCommandQueueReason(this.queueTimingSpans.get(command.id), 'eligible');
@@ -3376,6 +3420,8 @@ export class CodexConversation {
           savedSourceContext,
           prompt: preparedPrompt,
           images: command.images,
+          // Consulted only for a command that carries images.
+          modelImages: !command.images?.length || modelAcceptsImagesForBinding(this.binding, model),
           sandboxPolicy: this.opts.turnSandboxPolicy,
           nativeExecution: active.nativeExecution,
           reasoningEffort: command.reasoningEffort,
@@ -5417,12 +5463,16 @@ export class CodexConversation {
               throw Error('Reply context unavailable');
             })()
           : input.text);
+      // The catalog is consulted only when the steer actually carries images.
+      const steerOmitImages =
+        !!input.images?.length &&
+        !modelAcceptsImagesForBinding(this.binding, active.command.model ?? this.binding!.model);
       const params = {
         threadId: target.threadId,
         expectedTurnId: target.turnId,
         input: [
-          { type: 'text', text },
-          ...(input.images ?? []).map((image) => ({
+          { type: 'text', text: text + (steerOmitImages ? `\n\n${MODEL_IMAGE_PLACEHOLDER}` : '') },
+          ...((steerOmitImages ? [] : input.images) ?? []).map((image) => ({
             type: 'image',
             url: `data:${image.mediaType};base64,${image.data}`,
           })),

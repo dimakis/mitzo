@@ -201,11 +201,41 @@ export function reportReadFailure(report: {
   httpStatus?: number;
   issues?: Array<{ code: string; path: string }>;
 }): void {
-  const key = [report.read, report.stage, report.httpStatus ?? '', report.errorName].join('|');
+  const key = [
+    report.read,
+    report.code,
+    report.stage,
+    report.httpStatus ?? '',
+    report.errorName,
+  ].join('|');
   if (reportedReadFailures.has(key) || readFailureReports >= MAX_READ_FAILURE_REPORTS) return;
   reportedReadFailures.add(key);
   readFailureReports += 1;
   send({ kind: 'read_failed', ...context(), ...report });
+}
+
+/** Device storage that could not be read: every saved draft and send depends on it. */
+export function reportChatStorageFailure(report: { code: string; errorName: string }): void {
+  reportReadFailure({
+    read: 'chat_storage',
+    code: report.code,
+    stage: report.code.endsWith('_timeout') ? 'timeout' : 'unknown',
+    errorName: report.errorName,
+  });
+}
+
+/** A transcript that reached no view: the request failed, or applying it did. */
+export function reportHistoryFailure(cause: unknown): void {
+  const name = (cause as { name?: unknown } | null | undefined)?.name;
+  const status = (cause as { status?: unknown } | null | undefined)?.status;
+  const http = typeof status === 'number' && status >= 100 && status <= 599;
+  reportReadFailure({
+    read: 'chat_transcript',
+    code: 'chat_transcript_restore_failed',
+    stage: http ? 'http' : cause instanceof TypeError ? 'network' : 'unknown',
+    errorName: typeof name === 'string' && /^[\w$.]{1,64}$/.test(name) ? name : 'NonError',
+    ...(http ? { httpStatus: status as number } : {}),
+  });
 }
 
 export function reportClientError(source: ClientErrorSource, error: unknown): void {

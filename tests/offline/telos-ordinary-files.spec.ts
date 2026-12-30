@@ -1,5 +1,6 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { test, expect, type Locator } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -238,6 +239,8 @@ for (const theme of ['dark', 'light'] as const)
         });
         return route.fulfill({ json: [] });
       }
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       if (path.startsWith('/api/')) {
         if (
           method !== 'GET' &&
