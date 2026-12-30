@@ -33,7 +33,7 @@ vi.mock('../account-profiles.js', async (original) => ({
 vi.mock('../codex-chat-session.js', async (original) => ({
   ...(await original<object>()),
   readCodexQueue: () => fixture.queue,
-  readCodexQueueOverview: () => ({
+  readEditableCodexQueueOverview: () => ({
     queued: [{ id: 'saved-command', preview: 'Saved input' }],
     cancelledIds: [],
   }),

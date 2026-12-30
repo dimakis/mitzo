@@ -161,9 +161,41 @@ describe('workspace build caches', () => {
       ['unpinned', {}, 'unpinned'],
       ['seeded', { 'rust-toolchain': '1.96.0\n' }, 'hit'],
       ['unseeded', { 'rust-toolchain': 'nightly-2026-01-01\n' }, 'miss'],
+      // The seed carries clippy and rustfmt, so a pin asking only for those (as
+      // mitzo-core's does, with the minimal profile) is still served.
       [
-        'components',
-        { 'rust-toolchain.toml': '[toolchain]\nchannel = "1.96.0"\ncomponents = ["clippy"]\n' },
+        'seeded-components',
+        {
+          'rust-toolchain.toml':
+            '[toolchain]\nchannel = "1.96.0"\ncomponents = ["rustfmt", "clippy"]\nprofile = "minimal"\n',
+        },
+        'hit',
+      ],
+      [
+        'multiline-components',
+        {
+          'rust-toolchain.toml':
+            '[toolchain]\nchannel = "1.96.0"\ncomponents = [\n  "clippy",\n]\n',
+        },
+        'hit',
+      ],
+      [
+        'other-components',
+        { 'rust-toolchain.toml': '[toolchain]\nchannel = "1.96.0"\ncomponents = ["rust-src"]\n' },
+        'unsupported_pin',
+      ],
+      // rustup's default profile also carries rust-docs, which the seed lacks.
+      [
+        'default-profile',
+        { 'rust-toolchain.toml': '[toolchain]\nchannel = "1.96.0"\nprofile = "default"\n' },
+        'unsupported_pin',
+      ],
+      [
+        'targets',
+        {
+          'rust-toolchain.toml':
+            '[toolchain]\nchannel = "1.96.0"\ntargets = ["wasm32-unknown-unknown"]\n',
+        },
         'unsupported_pin',
       ],
       ['path', { 'rust-toolchain.toml': '[toolchain]\npath = "/opt/rust"\n' }, 'unsupported_pin'],

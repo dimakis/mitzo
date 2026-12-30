@@ -95,6 +95,7 @@ import {
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   retryOwnedVertexFailedTurn,
 } from './ordinary-local-vertex-queue.js';
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
@@ -383,12 +384,14 @@ import {
   getCodexRuntime,
   getCodexConversationStore,
   waitForCodexRuntimeBySessionId,
-  readCodexQueueOverview,
+  readEditableCodexQueueOverview,
+  editCodexQueuedCommand,
   cancelCodexQueuedCommand,
   stopCodexCapacityRecovery,
   readCodexCapacityRecovery,
 } from './codex-chat-session.js';
 import { createCodexQueueRouter } from './codex-queue-routes.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
@@ -5091,7 +5094,33 @@ mountObservedRouter(
               eventStore.getSessionRuntimeBinding(id)?.harness.implementation ?? '',
             )
           ? readOwnedResponsesQueueOverview(eventStore, getNativeResponsesStore(), id, binding)
-          : readCodexQueueOverview(id, binding),
+          : readEditableCodexQueueOverview(eventStore, id, binding),
+    edit: (id, binding, input, authorization) => {
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      const edit = { sessionId: id, ...input };
+      const result =
+        harness === 'claude-sdk'
+          ? editOwnedVertexQueuedCommand(eventStore, edit, authorization)
+          : harness === 'codex'
+            ? editCodexQueuedCommand(eventStore, binding, edit)
+            : ({ status: 'not_editable' } as const);
+      if (result.status === 'edited' && result.seq !== undefined)
+        deliverRetainedSessionEvent(
+          {
+            v: 2,
+            type: 'ordinary_command_edited',
+            sessionId: id,
+            messageId: input.commandId,
+            text: input.text,
+            seq: result.seq,
+            prevSessionSeq: eventStore.getSessionPredecessorSeq(id, result.seq),
+          },
+          registry.findBySessionId(id)?.clientId ?? '',
+          registry,
+          getConnectionRegistry() ?? undefined,
+        );
+      return result.status;
+    },
     cancel: (id, binding, commandId, authorization) => {
       const result =
         eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'claude-sdk'

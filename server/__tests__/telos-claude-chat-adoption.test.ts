@@ -258,7 +258,12 @@ async function adoptionFixture() {
       throw Error('Adoption never prepares new settings');
     },
   });
-  const ordinary = { validate: vi.fn(), start: vi.fn(), inspect: vi.fn() };
+  const ordinary = {
+    validate: vi.fn(),
+    assertSpace: vi.fn(),
+    start: vi.fn(),
+    inspect: vi.fn(),
+  };
   const service = new SessionLaunchService(store, ordinary, host);
   const authority = {
     operatorConnectionId: 'reviewing-operator',
@@ -393,6 +398,8 @@ it('adopts an idle Claude chat as feature lead, which then adopts another Claude
   expect(x.qualify).toHaveBeenCalledWith(first.configuration, expect.anything(), {
     adoption: true,
   });
+  // Adopting allocates no workspace, so free space is never consulted.
+  expect(x.ordinary.assertSpace).not.toHaveBeenCalled();
   if (first.result.state !== 'assigned')
     throw sessionLaunchFailureCause(first.record.proposalId) ?? Error(first.result.error);
   expect(first.result).toMatchObject({ state: 'assigned', childSessionId: lead, commandId: null });

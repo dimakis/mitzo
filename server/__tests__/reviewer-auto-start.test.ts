@@ -11,6 +11,8 @@ import {
 import { EventStore } from '../event-store.js';
 import { PR_WATCH_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
 import { SessionLaunchStore } from '../session-launch-store.js';
+import { SessionLaunchService } from '../session-launch-service.js';
+import { DiskSpaceFloorError } from '../disk-guard.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { sessionPromptText } from '../session-prompt-dispatch.js';
 import {
@@ -449,6 +451,25 @@ describe('reviewer lifecycle', () => {
       }),
     );
     expect(lifecyclePorts.fyi).not.toHaveBeenCalled();
+  });
+
+  it('a disk refusal does not tell the proposer to approve the card it just cancelled', async () => {
+    const GiB = 1024 ** 3;
+    const service = new SessionLaunchService(launches, {
+      validate: vi.fn(async () => {}),
+      assertSpace: vi.fn(async () => {
+        throw new DiskSpaceFloorError('workspace', 19 * GiB, 20 * GiB);
+      }),
+      start: vi.fn(),
+      inspect: vi.fn(),
+    });
+    const record = autoStarted(1650);
+    await new ReviewerLifecycle({ ...lifecyclePorts, launches: service }).start(record, auth);
+    expect(launches.get(record.proposalId, 'user').state).toBe('cancelled');
+    expect(notices()[0]!.text).toMatch(
+      /did not start: Not enough disk: 19 GB free, need 20 GB\. Nothing was started\. Free space \(see the Disk page\) first\. Next step: /,
+    );
+    expect(notices()[0]!.text).not.toMatch(/approve/);
   });
 
   // Codex review of b30cbeb4d, finding 1: an uncertain start may have a running child.
