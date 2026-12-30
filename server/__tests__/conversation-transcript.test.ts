@@ -294,3 +294,32 @@ it.each([
     expect(state()).toBe('completed');
   },
 );
+it('places a prompt that waited where its turn started, not inside the turn it waited for', () => {
+  const events: StoredEvent[] = [];
+  const add = (type: string, payload: Record<string, unknown>) =>
+    events.push({ type, payload, seq: events.length + 1, sessionId: 's', createdAt: 1 });
+  const answer = (messageId: string) => {
+    add('message_start', { messageId });
+    add('block_start', { messageId, blockId: messageId, blockType: 'text' });
+    add('block_delta', { messageId, blockId: messageId, blockType: 'text', delta: messageId });
+    add('block_end', { messageId, blockId: messageId, blockType: 'text' });
+    add('message_end', { messageId });
+  };
+  add('user_message', { v: 2, type: 'user_message', messageId: 'first', text: 'First' });
+  answer('first-1');
+  add('user_message', { v: 2, type: 'user_message', messageId: 'waited', text: 'Next' });
+  add('ordinary_command_state', { messageId: 'waited', commandState: 'queued' });
+  answer('first-2');
+  add('ordinary_command_state', { messageId: 'waited', commandState: 'running' });
+  const runningSeq = events.length;
+  answer('waited-1');
+  const { messages } = replayEventsToTranscript(events);
+  expect(messages.map((message) => message.messageId)).toEqual([
+    'first',
+    'first-1',
+    'first-2',
+    'waited',
+    'waited-1',
+  ]);
+  expect(messages.find((message) => message.messageId === 'waited')?.startedSeq).toBe(runningSeq);
+});

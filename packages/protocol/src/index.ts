@@ -472,3 +472,4 @@ export * from './seat.js';
 export * from './context-usage.js';
 export * from './seat-charter.js';
 export * from './transport-reset.js';
+export { isOperatorCommandId, isWaitingPrompt, waitedPromptPosition } from './waiting-prompt.js';

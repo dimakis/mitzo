@@ -48,6 +48,22 @@ describe('selectTranscriptPage', () => {
     expect(selectTranscriptPage([], { limit: 5 })).toEqual({ messages: [] });
   });
 
+  it('reaches back to an operator prompt that is still waiting, within the page cap', () => {
+    const waiting = { role: 'user', commandState: 'queued', commandStateSeq: 3 };
+    const long = (length: number) => [
+      row('first', 1),
+      row('waiting', 2, waiting),
+      ...Array.from({ length }, (_, index) => row(`m${index}`, index + 10)),
+    ];
+    const page = selectTranscriptPage(long(60), { limit: 40 });
+    expect(ids(page)[0]).toBe('waiting');
+    expect(page.messages).toHaveLength(61);
+    expect(page.olderBefore).toBe(2);
+    // Older pages keep their size, and a stale row cannot load the whole history.
+    expect(selectTranscriptPage(long(60), { limit: 5, before: 40 }).messages).toHaveLength(5);
+    expect(selectTranscriptPage(long(600), { limit: 40 }).messages).toHaveLength(40);
+  });
+
   it('returns reply originals outside the page without duplicating included ones', () => {
     const replies = [
       row('u1', 1),

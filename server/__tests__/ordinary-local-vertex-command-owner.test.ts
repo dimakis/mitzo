@@ -969,6 +969,29 @@ it('shows a prompt sent mid-turn as queued, then running when the turn ends and 
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:completed']);
   expect(replayed()).toBe('completed');
 });
+it('settles a cancel against the turn starting: once started it is refused and runs exactly once', async () => {
+  const f = setup();
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  f.store.claimOrdinaryLocalVertexCommandDispatch('second');
+  f.store.completeOrdinaryLocalVertexCommand('second');
+  const cancels: string[] = [];
+  const begin = f.store.beginOrdinaryLocalVertexCommandExecution.bind(f.store);
+  vi.spyOn(f.store, 'beginOrdinaryLocalVertexCommandExecution').mockImplementation(
+    (id, commandId) => {
+      const execution = begin(id, commandId);
+      // The operator's cancel lands in the same instant the turn starts.
+      cancels.push(f.store.cancelOrdinaryLocalVertexQueuedCommand(id, commandId));
+      return execution;
+    },
+  );
+  await f.owner.complete('first');
+  expect(cancels).toEqual(['not_queued']);
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(f.store.getSendCommand('second')?.error).toBeFalsy();
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
+});
 it('shows a waiting command restored by a new owner after a restart as running, then final', async () => {
   const f = setup();
   await f.owner.enqueue('first');
