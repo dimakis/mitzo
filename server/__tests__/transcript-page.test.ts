@@ -48,6 +48,42 @@ describe('selectTranscriptPage', () => {
     expect(selectTranscriptPage([], { limit: 5 })).toEqual({ messages: [] });
   });
 
+  it('reaches back to an operator prompt that is still waiting, within the page cap', () => {
+    const waiting = { role: 'user', commandState: 'queued', queuedBehindTurn: true };
+    const long = (length: number) => [
+      row('first', 1),
+      row('waiting', 2, waiting),
+      ...Array.from({ length }, (_, index) => row(`m${index}`, index + 10)),
+    ];
+    const page = selectTranscriptPage(long(60), { limit: 40 });
+    expect(ids(page)[0]).toBe('waiting');
+    expect(page.messages).toHaveLength(61);
+    expect(page.olderBefore).toBe(2);
+    // Older pages keep their size, and a stale row cannot load the whole history.
+    expect(selectTranscriptPage(long(60), { limit: 5, before: 40 }).messages).toHaveLength(5);
+    expect(selectTranscriptPage(long(600), { limit: 40 }).messages).toHaveLength(40);
+  });
+
+  it('reaches back only to prompts the server still holds', () => {
+    const waiting = { role: 'user', commandState: 'queued', queuedBehindTurn: true };
+    const messages = [
+      row('stale', 1, waiting),
+      row('m', 2),
+      row('held', 3, waiting),
+      ...Array.from({ length: 60 }, (_, index) => row(`m${index}`, index + 10)),
+    ];
+    const read = (held?: string[]) =>
+      selectTranscriptPage(messages, { limit: 40 }, () => held && new Set(held));
+    expect(ids(read(['held']))[0]).toBe('held');
+    expect(read([]).messages).toHaveLength(40);
+    // An unreadable queue falls back to the stored state.
+    expect(ids(read(undefined))[0]).toBe('stale');
+    // The queue is not read when no waiting prompt lies before the page.
+    const held = vi.fn(() => new Set<string>());
+    selectTranscriptPage(messages.slice(3), { limit: 40 }, held);
+    expect(held).not.toHaveBeenCalled();
+  });
+
   it('returns reply originals outside the page without duplicating included ones', () => {
     const replies = [
       row('u1', 1),

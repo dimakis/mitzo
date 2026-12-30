@@ -56,6 +56,7 @@ import type { UseVoiceReturn } from '../hooks/useVoice';
 import type { TokensState as TokenState } from '@mitzo/client';
 import { useDraft, type DraftSessionAssignment } from '../hooks/useDraft';
 import { useQueuedMessages } from '../hooks/useQueuedMessages';
+import type { WaitingPrompts } from '../hooks/useWaitingPrompts';
 import { useEnterSteers } from '../hooks/useEnterSteers';
 import {
   type ChatDraft,
@@ -167,6 +168,8 @@ interface Props {
   compactionError?: string;
   compactionTruncated?: boolean;
   messages?: FinishedMessage[];
+  /** Prompts the server holds behind the current turn, listed in "Up next". */
+  waitingPrompts?: WaitingPrompts;
   current?: StreamingMessage | null;
   bootContext?: BootContextMeta | null;
   sessionContext?: string | null;
@@ -307,6 +310,7 @@ function ChatInputContent({
   compactionError,
   compactionTruncated,
   messages = EMPTY_MESSAGES,
+  waitingPrompts,
   current,
   bootContext,
   sessionContext,
@@ -672,6 +676,7 @@ function ChatInputContent({
   const [expanded, setExpanded] = useState(false);
   const [timerScope, setTimerScope] = useState<{ sessionId: string; prompt: string } | null>(null);
   const [queueEditorOpen, setQueueEditorOpen] = useState(false);
+  const [waitingEditorOpen, setWaitingEditorOpen] = useState(false);
   const [deliveryRevision, settleDelivery] = useState(0);
   const [queueBusy, setQueueBusy] = useState(false);
   const queueOperation = useRef<object | null>(null);
@@ -1515,6 +1520,11 @@ function ChatInputContent({
     (interruptLabel === 'Steer current turn' && activeContextBlocks.length
       ? 'Queue context changes as a new message. Corrections keep the active turn’s context.'
       : undefined);
+  // While its hand-off is unconfirmed a prompt keeps its row in this device's queue.
+  const waitingRows =
+    waitingPrompts?.waiting.filter(
+      (prompt) => !queuedMessages.some((draft) => draft.queueEntryId === prompt.id),
+    ) ?? [];
   const steerOnEnter =
     interruptLabel === 'Steer current turn' &&
     !!onInterrupt &&
@@ -1674,11 +1684,19 @@ function ChatInputContent({
           <em>{voice.partialTranscript}</em>
         </div>
       )}
-      {(queuedMessages.length > 0 || queueEditorOpen) && (
+      {(queuedMessages.length > 0 ||
+        waitingRows.length > 0 ||
+        queueEditorOpen ||
+        waitingEditorOpen) && (
         <QueuedDraftTray
           key={`queued-drafts:${composerScope}`}
           storageKey={pauseKey}
           queue={queuedMessages}
+          waiting={waitingRows}
+          cancellingWaiting={waitingPrompts?.cancelling}
+          onCancelWaiting={waitingPrompts?.cancel}
+          onEditWaiting={waitingPrompts?.edit}
+          onWaitingEditorChange={setWaitingEditorOpen}
           paused={queuePaused}
           busy={queueBusy}
           running={running}
@@ -1735,6 +1753,12 @@ function ChatInputContent({
         />
       )}
       {queueError?.scope === composerScope && <ChatStatusMessage error={queueError.text} />}
+      {!!waitingPrompts?.notice && (
+        <ChatStatusMessage
+          error={waitingPrompts.notice}
+          action={{ label: 'Dismiss', onClick: waitingPrompts.dismissNotice }}
+        />
+      )}
       <ChatStatusMessage
         status={sendDisabledReason}
         action={

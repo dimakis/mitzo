@@ -1,4 +1,4 @@
-import type { EventStore } from './event-store.js';
+import { effectiveCommandPayload, type EventStore } from './event-store.js';
 import { isDeepStrictEqual } from 'node:util';
 import { checkSkillTool } from '@mitzo/harness';
 import type { OrdinarySkillContext } from '@mitzo/protocol';
@@ -121,11 +121,14 @@ export class OrdinaryLocalVertexCommandOwner {
     commandState: 'queued' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled',
   ) {
     const { sessionId } = this.owners;
+    // This owner shows "queued" only for a command waiting behind another.
+    const waiting = commandState === 'queued' ? { behindTurn: true } : {};
     let seq: number;
     try {
       seq = this.owners.store.append(sessionId, 'ordinary_command_state', {
         messageId: commandId,
         commandState,
+        ...waiting,
       });
     } catch (error) {
       log.warn('SDK command display state could not be saved', {
@@ -146,6 +149,7 @@ export class OrdinaryLocalVertexCommandOwner {
         sessionId,
         messageId: commandId,
         commandState,
+        ...waiting,
         seq,
         prevSessionSeq: this.owners.store.getSessionPredecessorSeq(sessionId, seq),
       });
@@ -744,7 +748,9 @@ export class OrdinaryLocalVertexCommandOwner {
     await this.#fence();
     assertPreparation();
     this.#turnLifecycle(commandId);
-    const payload = this.owners.store.getSendCommand(commandId)!.payload;
+    // Read and begin run without an await between them, so an edit either lands
+    // before this read or is refused by the begun execution.
+    const payload = effectiveCommandPayload(this.owners.store.getSendCommand(commandId)!);
     const skillContext = this.owners.store.getOrdinarySkillContext(
       this.owners.sessionId,
       commandId,

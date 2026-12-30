@@ -22,6 +22,7 @@ import type {
 } from '@mitzo/protocol';
 import { messageIdentity } from '../message-identity.js';
 import { agentMessageTranscriptRow, sameBackgroundTask } from '@mitzo/protocol';
+import { isWaitingPrompt, waitedPromptPosition } from '@mitzo/protocol';
 import {
   projectMessageRetractions,
   retractToolResult,
@@ -149,13 +150,15 @@ export const INITIAL_MESSAGES_STATE: MessagesState = {
 
 type MessagesCoreAction =
   | ({ type: 'MESSAGE_RETRACTED' } & MessageRetraction)
-  | { type: 'REPLY_SOURCE'; messageId: string; replyToMessageId: string }
+  | { type: 'REPLY_SOURCE'; messageId: string; replyToMessageId: string; seq?: number }
   | {
       type: 'COMMAND_STATE';
       messageId: string;
       seq?: number;
       commandState: import('@mitzo/protocol').CommandState;
+      behindTurn?: boolean;
     }
+  | { type: 'COMMAND_EDITED'; messageId: string; text: string; seq?: number }
 
   // v2 content events
   | { type: 'MESSAGE_START'; messageId: string; startedSeq?: number }
@@ -251,6 +254,8 @@ type MessagesCoreAction =
       images?: string[];
       contextBlocks?: string[];
       sourceSnapshots?: SourceSnapshot[];
+      /** Handed to the server's durable queue, so a running turn makes it wait. */
+      queueHandoff?: boolean;
     }
   | { type: 'SESSION_STATE_CHANGED'; state: ClientSessionState }
   | { type: 'CONNECTION_LOST' }
@@ -392,6 +397,28 @@ function insertByStartedSeq(
   const result = [...messages];
   result.splice(index < 0 ? result.length : index, 0, message);
   return result;
+}
+
+/** Move a prompt that waited behind another turn to where its own turn starts.
+ * The server projection applies the same rule, so a reload keeps this order. */
+function placeStartedPrompt(
+  previous: MessagesState,
+  action: { messageId: string; commandState: string; seq?: number },
+  messages: FinishedMessage[],
+): FinishedMessage[] {
+  if (action.commandState !== 'running' || action.seq === undefined) return messages;
+  const waiting = previous.messages.find((message) => message.messageId === action.messageId);
+  if (!waiting?.queuedBehindTurn || !isWaitingPrompt(waiting)) return messages;
+  const position = waitedPromptPosition(waiting.startedSeq, action.seq, [
+    ...previous.messages,
+    previous.current,
+  ]);
+  const started = messages.find((message) => message.messageId === action.messageId);
+  if (position === undefined || !started) return messages;
+  return insertByStartedSeq(
+    messages.filter((message) => message !== started),
+    { ...started, startedSeq: position },
+  );
 }
 
 export function patchToolResult(
@@ -893,12 +920,35 @@ function reduceLegacyMessagesUnchecked(
               },
             }
           : {}),
+        messages: placeStartedPrompt(
+          state,
+          action,
+          state.messages.map((message) =>
+            message.messageId === action.messageId && message.role === 'user'
+              ? {
+                  ...message,
+                  commandState: action.commandState,
+                  ...(action.seq !== undefined ? { commandStateSeq: action.seq } : {}),
+                  ...(action.behindTurn ? { queuedBehindTurn: true } : {}),
+                }
+              : message,
+          ),
+        ),
+      };
+    case 'COMMAND_EDITED':
+      return {
+        ...state,
         messages: state.messages.map((message) =>
-          message.messageId === action.messageId && message.role === 'user'
+          message.messageId === action.messageId &&
+          message.role === 'user' &&
+          !message.symposiumProvenance &&
+          (message.editedSeq ?? -1) < (action.seq ?? Infinity)
             ? {
                 ...message,
-                commandState: action.commandState,
-                ...(action.seq !== undefined ? { commandStateSeq: action.seq } : {}),
+                ...(action.seq !== undefined ? { editedSeq: action.seq } : {}),
+                blocks: message.blocks.map((block) =>
+                  block.blockType === 'text' ? { ...block, content: action.text } : block,
+                ),
               }
             : message,
         ),
@@ -907,6 +957,18 @@ function reduceLegacyMessagesUnchecked(
       const previous = state.replySources?.[action.messageId];
       if (previous && previous !== action.replyToMessageId)
         return { ...state, resyncRequired: true };
+      // A reply proves a waiting prompt started, even without its running state
+      // (for example after an owner restart). The server projection agrees.
+      const answered = state.messages.find(
+        (message) => message.messageId === action.replyToMessageId,
+      );
+      if (answered && isWaitingPrompt(answered))
+        state = messagesReducer(state, {
+          type: 'COMMAND_STATE',
+          messageId: action.replyToMessageId,
+          commandState: 'running',
+          seq: action.seq,
+        });
       return {
         ...state,
         nativeCommands: true,
@@ -1331,6 +1393,7 @@ function reduceLegacyMessagesUnchecked(
             (message.replyToMessageId !== existing.replyToMessageId ||
               message.commandState !== existing.commandState ||
               message.commandStateSeq !== existing.commandStateSeq ||
+              message.editedSeq !== existing.editedSeq ||
               message.agentMessageSeq !== existing.agentMessageSeq ||
               message.steersMessageId !== existing.steersMessageId ||
               JSON.stringify(message.inReplyTo) !== JSON.stringify(existing.inReplyTo))
@@ -1444,7 +1507,11 @@ function reduceLegacyMessagesUnchecked(
       if (existingIndex !== -1) {
         const existing = state.messages[existingIndex];
         if (existing.role !== 'user') return state;
-        const startedSeq = action.startedSeq ?? existing.startedSeq;
+        // A re-delivered original never moves a started prompt back in time.
+        const startedSeq =
+          action.startedSeq !== undefined && existing.startedSeq !== undefined
+            ? Math.max(action.startedSeq, existing.startedSeq)
+            : (action.startedSeq ?? existing.startedSeq);
         const images = action.images ?? existing.images;
         const contextBlocks = action.contextBlocks ?? existing.contextBlocks;
         const sourceSnapshots = action.sourceSnapshots ?? existing.sourceSnapshots;
@@ -1518,6 +1585,7 @@ function reduceLegacyMessagesUnchecked(
           {
             messageId: action.clientMsgId,
             role: 'user',
+            ...(action.queueHandoff && state.running ? { handedOffMidTurn: true } : {}),
             ...(state.userReplies?.[action.clientMsgId]
               ? { inReplyTo: state.userReplies[action.clientMsgId] }
               : {}),

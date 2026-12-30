@@ -41,6 +41,7 @@ import {
   selectedRuntimeRoute,
 } from '../lib/chat-runtime-route';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
+import { useWaitingPrompts } from '../hooks/useWaitingPrompts';
 import { chatComposerCapabilities } from '../lib/chat-composer-capabilities';
 import { modelAcceptsImageAttachments } from '../lib/model-image-input';
 import { isChatExecutionLocked } from '../lib/chat-runtime-selection';
@@ -114,6 +115,9 @@ import { useVoice } from '../hooks/useVoice';
 import { useProgressByToolId } from '../hooks/useProgress';
 import { onKeyboardToggle } from '../lib/keyboard';
 import type { ImageAttachment } from '../types/chat';
+import type { FinishedMessage } from '@mitzo/protocol';
+
+const NO_MESSAGES: FinishedMessage[] = [];
 
 export function ChatView() {
   return (
@@ -443,6 +447,13 @@ function ChatViewContent() {
     [activeSessionId, newChatDraft.draft.id],
   );
   const isSymposium = trustedSessionType === 'symposium';
+  const conversationMessages =
+    sessionId && sessionId !== activeSessionId ? NO_MESSAGES : messages.messages;
+  // Prompts the server holds for later turns belong in "Up next", not the transcript.
+  const waitingPrompts = useWaitingPrompts(
+    activeSessionId,
+    isSymposium ? NO_MESSAGES : conversationMessages,
+  );
   const sessionLaunch = useSessionLaunch(
     sessionId || activeSessionId,
     !isSymposium && (!sessionId || sessionId === activeSessionId),
@@ -2023,7 +2034,7 @@ function ChatViewContent() {
             ) : undefined,
             compactions: compactionHistory.records,
             sessionId: sessionId || activeSessionId || undefined,
-            messages: sessionId && sessionId !== activeSessionId ? [] : messages.messages,
+            messages: isSymposium ? conversationMessages : waitingPrompts.transcript,
             current: sessionId && sessionId !== activeSessionId ? null : messages.current,
             currentByMessage:
               sessionId && sessionId !== activeSessionId ? {} : messages.currentByMessage,
@@ -2177,6 +2188,7 @@ function ChatViewContent() {
                       blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
                     })}
                     imageInput={modelImageInput}
+                    waitingPrompts={waitingPrompts}
                     steeringTargetCommandId={steerTarget}
                     replyTarget={
                       replySelection?.session === activeSessionId

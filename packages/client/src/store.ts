@@ -468,7 +468,7 @@ function removeTaskFromTree(tasks: Task[], id: string): Task[] {
 }
 
 /** Merge an older HTTP snapshot with events received while it was in flight. */
-function mergeLiveWithDurable(
+export function mergeLiveWithDurable(
   live: FinishedMessage | undefined,
   durable: FinishedMessage,
 ): FinishedMessage {
@@ -484,12 +484,21 @@ function mergeLiveWithDurable(
     ...(durable.inReplyTo ? { inReplyTo: durable.inReplyTo } : {}),
     ...(durable.replyToMessageId ? { replyToMessageId: durable.replyToMessageId } : {}),
     ...(durable.steersMessageId ? { steersMessageId: durable.steersMessageId } : {}),
+    ...(durable.queuedBehindTurn ? { queuedBehindTurn: true } : {}),
     ...(durable.commandState &&
     (live.commandStateSeq === undefined ||
       (durable.commandStateSeq !== undefined && durable.commandStateSeq >= live.commandStateSeq))
       ? { commandState: durable.commandState, commandStateSeq: durable.commandStateSeq }
       : {}),
-    ...(durable.startedSeq !== undefined ? { startedSeq: durable.startedSeq } : {}),
+    // Live content normally wins. A newer edit of a waiting prompt replaces it.
+    ...(durable.editedSeq !== undefined && durable.editedSeq > (live.editedSeq ?? -1)
+      ? { blocks: durable.blocks, editedSeq: durable.editedSeq }
+      : {}),
+    // A prompt that waited moves to where its turn started; a snapshot read just
+    // before that must not move it back.
+    ...(durable.startedSeq !== undefined
+      ? { startedSeq: Math.max(durable.startedSeq, live.startedSeq ?? durable.startedSeq) }
+      : {}),
     ...(durable.symposiumProvenance ? { symposiumProvenance: durable.symposiumProvenance } : {}),
     images: live.images ?? durable.images,
     contextBlocks: live.contextBlocks ?? durable.contextBlocks,
@@ -1633,6 +1642,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       modeChangeReady: false,
       messages: messagesReducer(s.messages, {
         type: 'USER_SEND',
+        queueHandoff: true,
         text: frozen.payload.text,
         clientMsgId: frozen.clientMsgId,
         images: frozen.payload.images?.map(
@@ -1767,7 +1777,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
             .map((item) => item.action);
           const replayedIds = new Set(
             liveActions.flatMap((action) =>
-              !['COMMAND_STATE', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(action.type) &&
+              !['COMMAND_STATE', 'COMMAND_EDITED', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(
+                action.type,
+              ) &&
               'messageId' in action &&
               typeof action.messageId === 'string'
                 ? [messageIdentity(action.messageId, action.symposiumProvenance)]

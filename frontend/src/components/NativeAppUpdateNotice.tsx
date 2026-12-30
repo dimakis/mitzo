@@ -10,20 +10,19 @@ import {
 import { UiIcon } from './UiIcon';
 import './ChatStatusMessage.css';
 
-const short = (sha: string) => sha.slice(0, 8);
-
 /**
  * The iOS app runs the web assets bundled into its TestFlight build: a server
- * release never updates it. When its build is older than the server's
- * release, say so, with both builds and the action that ships an update.
- * Browsers reload to the current release on their own and show nothing.
+ * release never updates it. When the server's release has app changes this
+ * build lacks, say so. That doesn't prove a build has been uploaded, so the
+ * notice doesn't claim one is ready. Browsers reload to the current release on
+ * their own and show nothing.
  */
 export function NativeAppUpdateNotice({
   native = Capacitor.isNativePlatform(),
   build = clientBuild,
 }: {
   native?: boolean;
-  build?: { sha: string; builtAt: string };
+  build?: { sha: string };
 }) {
   const [status, setStatus] = useState<ClientBuildStatus | null>(null);
   const [dismissed, setDismissed] = useState(false);
@@ -40,7 +39,6 @@ export function NativeAppUpdateNotice({
   if (!status || status.status !== 'behind' || !status.server) return null;
   const server = status.server;
   if (dismissed || nativeUpdateDismissed(server)) return null;
-  const built = Date.parse(build.builtAt);
   return (
     <div
       className="chat-status-message chat-status-message--action"
@@ -49,12 +47,8 @@ export function NativeAppUpdateNotice({
     >
       <UiIcon name="info" size={16} />
       <span>
-        <strong>App update available.</strong> This app runs build {short(build.sha)}
-        {Number.isNaN(built)
-          ? ''
-          : ` from ${new Date(built).toLocaleDateString([], { day: 'numeric', month: 'short' })}`}
-        ; Mitzo is on {short(server)}. Ask an agent to run the iOS TestFlight operator action for{' '}
-        {short(server)}, then install the update from TestFlight.
+        <strong>App update available.</strong> There’s a newer version of this app. Install it from
+        TestFlight once it’s uploaded there.
       </span>
       <button
         type="button"
