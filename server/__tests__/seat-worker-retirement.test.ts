@@ -406,6 +406,59 @@ describe('orphaned PRs of an offline worker', () => {
     expect(items().map((item) => item.id)).toEqual(['orphaned-prs:cos:w1']);
   });
 
+  it('drops a PR from the item once a live worker claims it, without handing the row over', () => {
+    // mitzo-core#102, 22 Dec: reassigned to a new worker that had no Watch yet.
+    queueRow(102, 'w1');
+    queueRow(103, 'w1');
+    quiet('w1');
+    clock.value += 2 * HOUR;
+    expect(items()[0]?.detail).toContain('#102');
+    seats.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w2',
+      expectedRevision: seats.ledger('cos', 'workers').revision,
+      requestId: randomUUID(),
+      source: 'worker report',
+      entries: [
+        {
+          key: 'w2',
+          data: { chatId: 'w2', role: 'Owner', state: 'busy', prs: ['DIMAKIS/mitzo#102'] },
+        },
+      ],
+    });
+    // A claimant offline and quiet past the idle period is no owner...
+    expect(items()[0]?.detail).toContain('#102');
+    // ...but offline only means no runtime is loaded: a recent one still owns it.
+    runtime.set('w2', { state: 'offline', lastActivityAt: clock.value - MIN });
+    expect(items()[0]?.detail).not.toContain('#102');
+    expect(items()[0]?.detail).toContain('#103');
+    service.sweep();
+    expect(owner(102)?.ownerChatId).toBe('w1');
+    runtime.set('w2', { state: 'busy', lastActivityAt: clock.value });
+    seats.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w2',
+      expectedRevision: seats.ledger('cos', 'workers').revision,
+      requestId: randomUUID(),
+      source: 'worker report',
+      entries: [
+        {
+          key: 'w2',
+          data: {
+            chatId: 'w2',
+            role: 'Owner',
+            state: 'busy',
+            owns: ['dimakis/mitzo#103'],
+            prs: ['dimakis/mitzo#102'],
+          },
+        },
+      ],
+    });
+    expect(items()).toEqual([]);
+  });
+
   it('names an offline worker and its PRs in one Needs you item after the idle period', () => {
     // 6905cd36 on 10 Dec: offline, seven open PRs, nobody else watching them.
     for (const number of [1601, 1602, 1603, 1604, 1605, 1606, 1607]) queueRow(number, 'w1');

@@ -199,6 +199,9 @@ export function createApplicationPrMonitor(options: {
   centaurStatusLogin?: ControllerOptions['centaurStatusLogin'];
   /** Each published observation (seat merge-queue feed). */
   published?: ControllerOptions['published'];
+  /** A Watch moved to a new owner chat (seat merge-queue feed). */
+  ownerAssigned?: ControllerOptions['ownerAssigned'];
+  ownerInSeat?: ControllerOptions['ownerInSeat'];
   /** Delivery receipts from the ordinary prompt queue, when it is running. */
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */
@@ -304,6 +307,24 @@ export function createApplicationPrMonitor(options: {
   });
   const observe = controller.reconcileDue;
   const closeController = controller.close;
+  // Former-owner retirement from stored state: at the first tick (rows that
+  // predate retirement) and then every ten minutes. No GitHub read.
+  let formerOwnersReconciledAt: number | null = null;
+  const reconcileFormerOwners = () => {
+    const now = options.now?.() ?? Date.now();
+    if (formerOwnersReconciledAt !== null && now - formerOwnersReconciledAt < 600_000) return;
+    formerOwnersReconciledAt = now;
+    try {
+      controller.retireLapsedFormerOwners(); // Logs per-PR failures itself.
+    } catch (error) {
+      log.error('PR Watch former-owner pass failed', {
+        stage: 'retire',
+        code: 'pr_watch_retire_pass_failed',
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  };
   return Object.assign(controller, {
     discovery,
     coverage,
@@ -312,6 +333,19 @@ export function createApplicationPrMonitor(options: {
      * then observe what is due. */
     reconcileDue: async () => {
       startupScope.tick(); // Owns and logs its own failures.
+      // Retire former owners first, so renewal never revives one of them.
+      reconcileFormerOwners();
+      // Seat reassignments that waited for their new owner chat (local only).
+      try {
+        controller.retryOwnerTransfers(options.now?.());
+      } catch (error) {
+        log.error('PR Watch owner transfer retry pass failed', {
+          stage: 'transfer',
+          code: 'pr_watch_owner_transfer_pass_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
       // Renew lapsed Watches and resume parked ones before observing what is
       // due. Local only (no GitHub read); per-Watch failures are logged inside.
       try {

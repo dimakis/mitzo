@@ -104,19 +104,20 @@ function readDraft(key: string, initialText?: string, scoped = false): string {
   }
 }
 
+const joinDraftText = (existing: string, text: string) =>
+  existing.trimEnd() ? `${existing.trimEnd()}\n\n${text}` : text;
+
 /**
  * Appends text after an existing conversation's unsent draft, in whichever store
  * its composer reads (a bound rich draft or the conversation's plain draft).
  * Keeps the text out of URLs and history. Returns false when storage refuses it.
  */
 export function appendConversationDraftText(sessionId: string, text: string): boolean {
-  const join = (existing: string) =>
-    existing.trimEnd() ? `${existing.trimEnd()}\n\n${text}` : text;
   try {
     const rich = getSessionChatDraft(sessionId);
-    if (rich) return saveChatDraft({ ...rich, text: join(rich.text) });
+    if (rich) return saveChatDraft({ ...rich, text: joinDraftText(rich.text, text) });
     const key = draftKey(sessionId);
-    return saveDraft(key, join(readDraft(key)));
+    return saveDraft(key, joinDraftText(readDraft(key), text));
   } catch {
     return false;
   }
@@ -173,6 +174,11 @@ export function useDraft(
   const textRef = useRef(text);
   textRef.current = text;
   const dirty = useRef(false);
+  // This composer opened before saved chats could be read, so an empty or typed
+  // value says nothing about the draft that may already be saved under its key.
+  const unread = useRef(!chatStorage.loaded);
+  const initialTextRef = useRef(initialText);
+  initialTextRef.current = initialText;
   const [initialRevision] = useState(() => {
     const token = readRevision(key, text);
     return { key, token, submittedToken: token };
@@ -203,6 +209,7 @@ export function useDraft(
     clearTimeout(timerRef.current);
     if (dirty.current) saveDraft(previous.key, textRef.current, previous.scoped);
     dirty.current = false;
+    unread.current = !chatStorage.loaded;
     // Preparation drafts belong to their own receipt. Never move ordinary or
     // another preparation's text across this ownership boundary.
     const assigningOrdinaryDraft =
@@ -363,6 +370,29 @@ export function useDraft(
       setTextRaw(next);
     },
     [rotateRevision],
+  );
+
+  useEffect(
+    () =>
+      chatStorage.subscribe(() => {
+        if (!unread.current || !chatStorage.loaded) return;
+        unread.current = false;
+        const owner = storageRef.current;
+        const typed = textRef.current;
+        if (dirty.current && typed.trim()) {
+          // Keep both: the saved draft first, then what was typed without it.
+          const saved = readDraft(owner.key, undefined, true);
+          setText(saved === typed ? typed : joinDraftText(saved, typed));
+          return;
+        }
+        const restored = readDraft(owner.key, initialTextRef.current, owner.scoped);
+        dirty.current = false;
+        localRevision.current++;
+        textRef.current = restored;
+        revisionRef.current = { key: owner.key, token: readRevision(owner.key, restored) };
+        setTextRaw(restored);
+      }),
+    [setText],
   );
 
   const clearDraft = useCallback(() => {

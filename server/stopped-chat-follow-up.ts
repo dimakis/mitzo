@@ -125,7 +125,7 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
           {
             requestId: stoppedTurnRequestId(sessionId, commandId),
             sessionId: requester,
-            text: `The chat you started, "${title}" (${sessionId}), stopped mid-turn because ${why}. Nothing was re-run.${uncertain} The operator has been asked in Needs you to check it and continue it.`,
+            text: `The chat you started, "${title}" (${sessionId}), stopped mid-turn because ${why}. Nothing was re-run.${uncertain} The operator has been asked in Needs you to check it and continue it. If you continue it yourself, check those calls first: any later message to it clears that Needs you notice.`,
           },
           login,
           sessionId,
@@ -146,9 +146,11 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
         });
       }
     },
-    /** The chat started a turn. Only the operator's own next message clears its
-     * stop: a requester or peer agent, a timer or this follow-up's own notice
-     * starting a turn has not checked the uncertain tool calls. */
+    /** The chat started a turn. The operator's own next message clears its stop
+     * at once. Any other later prompt (requester, peer agent, timer) clears it
+     * at the next Needs-you hygiene pass (NotificationStore.retireStale), even
+     * though nobody may have checked the uncertain tool calls: the operator
+     * chose that a resumed chat no longer needs them (22 Dec 2026). */
     resumed(sessionId: string, commandId: string): void {
       if (!isOperatorCommandId(commandId)) return;
       try {

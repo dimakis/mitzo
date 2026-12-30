@@ -13,6 +13,10 @@ const profile = () => ({
 });
 const catalog = (...ids: string[]) =>
   new Response(JSON.stringify({ data: ids.map((id) => ({ id })) }));
+// The catalog publishes the resolved image-input capability beside the id
+// (gpt-* resolves image-capable through the reviewed allowlist), so retained
+// configured models carry the derived flag when discovery cannot refresh them.
+const retainedModels = [{ id: 'gpt-5.6-sol', label: 'Configured Sol', inputImages: true }];
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -64,7 +68,7 @@ it('does not require Luna availability for ordinary metadata refresh and keeps c
   const profiles = new AccountProfiles([configured]);
   await profiles.refresh(true);
   expect(profiles.catalog()[0].modelDiscovery.stale).toBe(false);
-  expect(profiles.catalog()[0].models).toEqual(configured.models);
+  expect(profiles.catalog()[0].models).toEqual(retainedModels);
 });
 
 it('keeps account caches separate and retains the last successful catalog on discovery failure', async () => {
@@ -83,7 +87,7 @@ it('keeps account caches separate and retains the last successful catalog on dis
   const profiles = new AccountProfiles([first, second]);
   await profiles.refresh();
   expect(profiles.catalog()[0].models.map((m) => m.id)).toEqual(['gpt-6-luna']);
-  expect(profiles.catalog()[1].models).toEqual(second.models);
+  expect(profiles.catalog()[1].models).toEqual(retainedModels);
   expect(profiles.catalog()[1].modelDiscovery.stale).toBe(true);
   vi.stubGlobal(
     'fetch',
@@ -103,7 +107,7 @@ it('bounds credential discovery and never tries inherited credentials or another
   const profiles = new AccountProfiles([configured], { modelDiscoveryTimeoutMs: 5 });
   await profiles.refresh(true);
   expect(profiles.catalog()[0].modelDiscovery.stale).toBe(true);
-  expect(profiles.catalog()[0].models).toEqual(configured.models);
+  expect(profiles.catalog()[0].models).toEqual(retainedModels);
   expect(resolve).toHaveBeenCalledOnce();
   expect(request).not.toHaveBeenCalled();
 });
@@ -120,7 +124,7 @@ it('does not replace a useful catalog with an empty, malformed, truncated, or un
     const configured = profile();
     const profiles = new AccountProfiles([configured]);
     await profiles.refresh(true);
-    expect(profiles.catalog()[0].models).toEqual(configured.models);
+    expect(profiles.catalog()[0].models).toEqual(retainedModels);
     expect(profiles.catalog()[0].modelDiscovery.stale).toBe(true);
   }
 });
@@ -182,7 +186,7 @@ it('never falls back to an interpreter credential read when the signed helper fa
   await profiles.refresh();
   expect(raw).not.toHaveBeenCalled();
   expect(request).not.toHaveBeenCalled();
-  expect(profiles.catalog()[0].models).toEqual(configured.models);
+  expect(profiles.catalog()[0].models).toEqual(retainedModels);
   expect(profiles.catalog()[0].modelDiscovery.stale).toBe(true);
 });
 
@@ -210,7 +214,7 @@ it('can serve passive conversation metadata without resolving API credentials or
   await profiles.refresh(false, { discoverApi: false });
   expect(resolve).not.toHaveBeenCalled();
   expect(request).not.toHaveBeenCalled();
-  expect(profiles.catalog()[0].models).toEqual(configured.models);
+  expect(profiles.catalog()[0].models).toEqual(retainedModels);
   await profiles.refresh(true, { discoverApi: true });
   expect(request).toHaveBeenCalledOnce();
   expect(profiles.catalog()[0].models.map((model) => model.id)).toEqual(['gpt-6.1-sol']);

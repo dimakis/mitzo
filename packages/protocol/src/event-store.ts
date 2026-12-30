@@ -11,6 +11,8 @@ export {
   type DrainedMaintenancePort,
 } from './deployment-maintenance-store.js';
 import { DeploymentStore } from './deployment-store.js';
+import { isOperatorCommandId } from './waiting-prompt.js';
+import { splitContextPrompt } from './context-injection.js';
 import {
   OrdinarySdkTurnAcceptedSchema,
   OrdinarySdkInterruptTargetSchema,
@@ -371,9 +373,37 @@ interface EventRow {
 export interface SendCommandReceipt {
   clientMsgId: string;
   sessionId: string | null;
+  /** The original admission. Retries and recovery compare against it, so an
+   * edit never changes it; see `effectiveCommandPayload`. */
   payload: Record<string, unknown>;
+  /** The operator reworded this command while it waited behind a turn. */
+  editedText?: string;
   error: string | null;
 }
+
+/** What the command runs with: its original payload in its latest wording. */
+export function effectiveCommandPayload(
+  receipt: Pick<SendCommandReceipt, 'payload' | 'editedText'>,
+): Record<string, unknown> {
+  return receipt.editedText === undefined
+    ? receipt.payload
+    : { ...receipt.payload, text: receipt.editedText };
+}
+
+export interface QueuedCommandEdit {
+  sessionId: string;
+  commandId: string;
+  /** The wording the operator edited, so a second device cannot overwrite it. */
+  from: string;
+  text: string;
+}
+export type QueuedCommandEditResult =
+  | { status: 'edited'; seq?: number }
+  | { status: 'not_found' | 'not_queued' | 'not_editable' | 'changed' };
+
+/** Skills are resolved once, at admission, so a command is never edited into
+ * or out of one. */
+const isSlashText = (text: string) => text.trimStart().startsWith('/');
 
 export interface InternalSdkExecutionIdentity {
   sdkSessionId: string;
@@ -747,13 +777,20 @@ export class EventStore {
     const row = this.#statement('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
       clientMsgId,
     ) as
-      | { client_msg_id: string; session_id: string; payload: string; error: string | null }
+      | {
+          client_msg_id: string;
+          session_id: string;
+          payload: string;
+          edited_text: string | null;
+          error: string | null;
+        }
       | undefined;
     return (
       row && {
         clientMsgId: row.client_msg_id,
         sessionId: row.session_id || null,
         payload: JSON.parse(row.payload),
+        ...(row.edited_text === null ? {} : { editedText: row.edited_text }),
         error: row.error,
       }
     );
@@ -1082,10 +1119,68 @@ export class EventStore {
   ) {
     return this.admitOrdinaryContinuation(meta, binding, input, 'vertex');
   }
+  /** Whether the operator may reword this command while it waits. Peer, timer
+   * and skill commands, and prompts with attached context in their text, keep
+   * the content they were admitted with. */
+  isQueuedCommandEditable(sessionId: string, commandId: string): boolean {
+    const receipt = this.getSendCommand(commandId);
+    if (!receipt || receipt.sessionId !== sessionId || receipt.error) return false;
+    const { text, intent } = effectiveCommandPayload(receipt);
+    return (
+      isOperatorCommandId(commandId) &&
+      typeof text === 'string' &&
+      intent === undefined &&
+      !isSlashText(text) &&
+      !splitContextPrompt(text) &&
+      !this.getOrdinarySkillContext(sessionId, commandId) &&
+      !this.agentCommunication.forCommand(commandId)
+    );
+  }
+  /** Reword a command that still waits behind a turn. The turn start takes the
+   * same database lock, so exactly one wins: a started command keeps the text it
+   * started with and the edit is refused. `isQueued` runs inside the lock. */
+  editQueuedCommand(edit: QueuedCommandEdit, isQueued: () => boolean): QueuedCommandEditResult {
+    const { sessionId, commandId, from, text } = edit;
+    return this.contextTransitions.withAdmissionLock((): QueuedCommandEditResult => {
+      const receipt = this.getSendCommand(commandId);
+      if (!receipt || receipt.sessionId !== sessionId) return { status: 'not_found' };
+      if (receipt.error || !isQueued()) return { status: 'not_queued' };
+      if (!text.trim() || isSlashText(text) || !this.isQueuedCommandEditable(sessionId, commandId))
+        return { status: 'not_editable' };
+      const current = effectiveCommandPayload(receipt).text;
+      // A repeated save whose first reply was lost is already done.
+      if (current === text) return { status: 'edited' };
+      if (current !== from) return { status: 'changed' };
+      // History, search and handovers read the stored message, so it carries the
+      // wording that will run. Nothing has acted on the old wording yet.
+      const stored = this.db!.prepare(
+        `UPDATE events SET payload=json_set(payload,'$.text',?)
+         WHERE session_id=? AND type='user_message' AND seat_id IS NULL
+           AND json_extract(payload,'$.messageId')=? AND json_extract(payload,'$.text')=?`,
+      ).run(text, sessionId, commandId, from);
+      if (stored.changes === 0) return { status: 'not_editable' };
+      this.db!.prepare('UPDATE send_commands SET edited_text=? WHERE client_msg_id=?').run(
+        text,
+        commandId,
+      );
+      return {
+        status: 'edited',
+        seq: this.append(sessionId, 'ordinary_command_edited', { messageId: commandId, text }),
+      };
+    });
+  }
+  editOrdinaryLocalVertexQueuedCommand(edit: QueuedCommandEdit): QueuedCommandEditResult {
+    return this.editQueuedCommand(
+      edit,
+      () =>
+        this.getOrdinaryLocalVertexCommandAdmission(edit.commandId)?.state === 'consumed' &&
+        !this.getExecutionAdmission(edit.sessionId, edit.commandId),
+    );
+  }
   /** Existing send-ledger order is the durable native SDK FIFO; never replay uncertain entries. */
   ordinaryCommandPreview(commandId: string, sessionId: string): string | undefined {
     const row = this.db!.prepare(
-      "SELECT substr(json_extract(payload,'$.text'),1,180) AS preview FROM send_commands WHERE client_msg_id=? AND session_id=?",
+      "SELECT substr(COALESCE(edited_text,json_extract(payload,'$.text')),1,180) AS preview FROM send_commands WHERE client_msg_id=? AND session_id=?",
     ).get(commandId, sessionId) as { preview?: string } | undefined;
     return row?.preview;
   }
@@ -3418,6 +3513,12 @@ export class EventStore {
         )
       )
         db.exec('ALTER TABLE send_commands ADD COLUMN preparing INTEGER NOT NULL DEFAULT 0');
+      if (
+        !(db.prepare('PRAGMA table_info(send_commands)').all() as Array<{ name: string }>).some(
+          (c) => c.name === 'edited_text',
+        )
+      )
+        db.exec('ALTER TABLE send_commands ADD COLUMN edited_text TEXT');
       this.migrateSdkTranscriptVerification(db);
       this.migrateSymposium(db);
       this.migrateConversationSource(db);
@@ -3451,25 +3552,38 @@ export class EventStore {
               status === 'accepted' ? 'steered' : status === 'unconfirmed' ? 'uncertain' : 'failed',
           });
       });
-      this.agentCommunication = new AgentCommunicationStore(db, (message) => {
-        const senderName =
-          this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
-        const recipientName =
-          this.getSession(message.recipientConversationId)?.summary ??
-          message.recipientConversationId;
-        const timestamp = message.createdAt ?? Date.now();
-        for (const [sessionId, direction] of [
-          [message.senderConversationId, 'outgoing'],
-          [message.recipientConversationId, 'incoming'],
-        ]) {
-          this.append(sessionId, 'agent_message', {
-            type: 'agent_message',
-            v: 2,
-            ts: timestamp,
-            projection: { message, direction, senderName, recipientName, timestamp },
-          });
-        }
-      });
+      this.agentCommunication = new AgentCommunicationStore(
+        db,
+        (message) => {
+          const senderName =
+            this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
+          const recipientName =
+            this.getSession(message.recipientConversationId)?.summary ??
+            message.recipientConversationId;
+          const timestamp = message.createdAt ?? Date.now();
+          for (const [sessionId, direction] of [
+            [message.senderConversationId, 'outgoing'],
+            [message.recipientConversationId, 'incoming'],
+          ]) {
+            this.append(sessionId, 'agent_message', {
+              type: 'agent_message',
+              v: 2,
+              ts: timestamp,
+              projection: { message, direction, senderName, recipientName, timestamp },
+            });
+          }
+        },
+        (code, error) =>
+          (this.log.warn ?? this.log.info).call(
+            this.log,
+            'Agent message listener failed after its receipt committed',
+            {
+              code,
+              stage: 'agent_message_listener',
+              errorName: error instanceof Error ? error.name : typeof error,
+            },
+          ),
+      );
       this.sessionCollaborations = new SessionCollaborationStore(db, (membership) =>
         this.collaborationConversation.membershipChanged(membership),
       );
@@ -4771,6 +4885,16 @@ export class EventStore {
   /** Check if a user_message with the given messageId already exists for this session. */
   hasUserMessage(sessionId: string, messageId: string): boolean {
     return this.stmts.hasUserMessage.get(sessionId, messageId) != null;
+  }
+
+  /** An agent message of this conversation (idx_events_message_identity lookup). */
+  hasAssistantMessage(sessionId: string, messageId: string): boolean {
+    return (
+      this.#statement(
+        `SELECT 1 FROM events WHERE session_id=? AND type='message_start'
+         AND json_extract(payload,'$.messageId')=? LIMIT 1`,
+      ).get(sessionId, messageId) != null
+    );
   }
 
   /** Indexed lookup avoids parsing a conversation's full stream for one artifact. */
@@ -9686,6 +9810,22 @@ export class EventStore {
 
   hideSession(sessionId: string): void {
     this.sessionMetadata.hideSession(sessionId);
+  }
+
+  /** When the chat's latest prompt (operator, peer agent or automated) was
+   * recorded, or null. The query plan searches idx_events_user_msg_dedup
+   * (session_id, type, …), so it reads only this chat's user_message rows,
+   * never its streamed events. */
+  lastPromptAt(sessionId: string): number | null {
+    const row = this.db!.prepare(
+      "SELECT MAX(created_at) AS at FROM events WHERE session_id=? AND type='user_message'",
+    ).get(sessionId) as { at: number | null } | undefined;
+    return row?.at ?? null;
+  }
+
+  /** Whether any event of the chat remains (one indexed probe). */
+  hasSessionEvents(sessionId: string): boolean {
+    return !!this.db!.prepare('SELECT 1 FROM events WHERE session_id=? LIMIT 1').get(sessionId);
   }
 
   incrementPromptCount(sessionId: string): number {

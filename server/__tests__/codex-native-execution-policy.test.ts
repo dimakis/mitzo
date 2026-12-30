@@ -139,6 +139,7 @@ describe('native Mac execution permission profile', () => {
         model: 'offline',
         prompt: 'run',
         additionalContext: {},
+        modelImages: true,
         nativeExecution: agent,
       }),
     ).toMatchObject({
@@ -379,6 +380,7 @@ describe('native Mac execution permission profile', () => {
       model: 'offline',
       prompt: 'Run',
       additionalContext: {},
+      modelImages: true,
       sandboxPolicy: { type: 'readOnly' },
       nativeExecution: policy,
     });

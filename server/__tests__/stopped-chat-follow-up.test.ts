@@ -223,7 +223,8 @@ it('raises the stop in its requesting seat and notifies the requester as Mitzo, 
     expect(notice).toMatchObject({
       kind: 'agent',
       attribution: 'mitzo',
-      senderSessionId: 'child',
+      senderSessionId: null,
+      aboutSessionId: 'child',
       recipientSessionId: 'term-1',
       state: 'pending',
     });

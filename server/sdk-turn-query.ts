@@ -33,6 +33,10 @@ export function createSdkTurnQuery<T extends AsyncIterable<Record<string, unknow
   adapt(query: Query): T;
   assertHistory?: typeof assertOrdinaryLocalVertexHistory;
   onUnsent?(message: SDKUserMessage, error: SessionRuntimeError): void;
+  /** Runs after the previous native process closed and before a successor
+   * query resumes the saved SDK history, so content the next turn's model
+   * cannot accept (image blocks for a text-only model) is removed first. */
+  repairHistoryBeforeResume?(): Promise<void>;
 }): T {
   const stopped = new AbortController();
   const signal = AbortSignal.any([owners.controller.signal, stopped.signal]);
@@ -193,6 +197,7 @@ export function createSdkTurnQuery<T extends AsyncIterable<Record<string, unknow
           owners.sdkSessionId,
           owners.cwd,
         );
+        await owners.repairHistoryBeforeResume?.();
         await owners.authorize(signal);
         signal.throwIfAborted();
         if (closed) break;

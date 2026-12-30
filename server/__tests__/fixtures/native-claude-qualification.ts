@@ -20,7 +20,7 @@ const platform = `${process.platform}-${process.arch}`;
 export const lockedClaudeExecutable = join(sdkRoot, '..', `claude-agent-sdk-${platform}`, 'claude');
 const pkg = JSON.parse(await readFile(join(sdkRoot, 'package.json'), 'utf8'));
 const manifest = JSON.parse(await readFile(join(sdkRoot, 'manifest.json'), 'utf8'));
-if (pkg.version !== '0.3.322' || manifest.version !== '2.1.322')
+if (pkg.version !== '0.3.354' || manifest.version !== '2.1.354')
   throw Error('Requalify the locked Claude child-env mechanism');
 const checksum = createHash('sha256');
 for await (const chunk of createReadStream(lockedClaudeExecutable)) checksum.update(chunk);

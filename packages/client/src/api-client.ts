@@ -566,6 +566,23 @@ export class MitzoApiClient {
     );
   }
 
+  // ── Chat runtime ─────────────────────────────────────────────────────────
+
+  /**
+   * The Local configuration inventory (accounts, targets and routes) with
+   * workspace defaults applied. Returned unparsed; callers validate it
+   * against their own inventory schema.
+   */
+  async readLocalInventory(signal?: AbortSignal): Promise<unknown> {
+    const res = await this.assertOk(
+      await this.fetch('/api/chat/runtime/capabilities?workspaceDefaults=1', {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    return res.json();
+  }
+
   // ── Config ───────────────────────────────────────────────────────────────
 
   async getConfig(): Promise<AppConfig> {

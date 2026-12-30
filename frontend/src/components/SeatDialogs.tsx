@@ -624,7 +624,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         {detail.seat.symposiumProfileId && (
           <div>
             <dt>Profile</dt>
-            <dd>Symposium profile {detail.seat.symposiumProfileId}</dd>
+            <dd>Symposium profile {detail.seat.symposiumProfileId} · stored only, not used yet</dd>
           </div>
         )}
         <div>
@@ -659,6 +659,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
               ? `Automatic at ${rotation.contextPercent}% context or after a compaction, at an idle check-in once the term has run 2 hours, or 5 minutes after a stuck turn. No approval; check-ins and PR Watch move with the seat.`
               : `You start each new term (Start it now in the seat chat); Mitzo shows it as due at ${rotation.contextPercent}% context, after a compaction or a stuck turn.`}{' '}
             To choose the next chat yourself, use the chooser below.
+          </dd>
+        </div>
+        <div>
+          <dt>Reviewer auto-start</dt>
+          <dd>
+            {detail.seat.reviewerAutoStart
+              ? `On: ${detail.seat.reviewerAutoStart.account.accountId} · ${detail.seat.reviewerAutoStart.account.model} (${detail.seat.reviewerAutoStart.account.provider}) starts a read-only reviewer without a card for a seat worker's pull request when the PR author is a different model family (Claude reviewers aren't qualified yet). At most ${detail.seat.reviewerAutoStart.maxConcurrent} live, idle stop after ${detail.seat.reviewerAutoStart.idleMinutes} minutes.${
+                  detail.seat.reviewerAutoStart.account.provider === 'openai-codex'
+                    ? ''
+                    : ' This provider is not qualified (Local Mac Codex only), so nothing starts until it is changed in Edit seat.'
+                }`
+              : 'Off. Every reviewer proposal is an approval card.'}{' '}
+            Change it in Edit seat.
           </dd>
         </div>
         <div>

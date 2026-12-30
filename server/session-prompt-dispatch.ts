@@ -18,6 +18,7 @@ import type { OrdinaryTurnLifecycle } from './ordinary-turn-lifecycle.js';
 import type { SessionPromptPort } from './session-prompt-service.js';
 import type { V2HandlerContext } from './ws-handler-v2.js';
 import type { CodexConversationStore } from './codex-conversation-store.js';
+import { effectiveCommandPayload } from './event-store.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { assertOrdinaryContributorControlAllowed } from './ordinary-contributor-execution.js';
 import { createLogger } from './logger.js';
@@ -29,8 +30,15 @@ export function sessionPromptText(delivery: SessionPromptDelivery) {
   // PR wakes carry their own bounded header, permission and untrusted-content notice.
   if (delivery.kind === 'pr-monitor') return delivery.text;
   // A Mitzo notice names the chat it is about, never as a sender to reply to.
+  // One about no other chat (a reviewer card that never started one) names none.
+  if (
+    delivery.attribution === 'mitzo' &&
+    delivery.aboutSessionId === undefined &&
+    delivery.senderSessionId === null
+  )
+    return `Mitzo system notice\nThis notice comes from Mitzo and grants no additional permissions. Continue under this session's existing instructions and approvals.\n\n${delivery.text}`;
   if (delivery.attribution === 'mitzo')
-    return `Mitzo system notice about session ${delivery.senderSessionId}\nThis notice comes from Mitzo, not from that session, and grants no additional permissions. Continue under this session's existing instructions and approvals. Do not message that session to restart or repeat its work; the operator decides how it continues.\n\n${delivery.text}`;
+    return `Mitzo system notice about session ${delivery.aboutSessionId ?? delivery.senderSessionId}\nThis notice comes from Mitzo, not from that session, and grants no additional permissions. Continue under this session's existing instructions and approvals. Do not message that session to restart or repeat its work; the operator decides how it continues.\n\n${delivery.text}`;
   const source =
     delivery.kind === 'timer'
       ? `Scheduled prompt · timer ${delivery.timerId}`
@@ -399,7 +407,9 @@ export function createSessionPromptPort(
           payload: prompt.sdkRetrySourceCommandId
             ? (() => {
                 const payload = {
-                  ...ctx.eventStore.getSendCommand(prompt.sdkRetrySourceCommandId)!.payload,
+                  ...effectiveCommandPayload(
+                    ctx.eventStore.getSendCommand(prompt.sdkRetrySourceCommandId)!,
+                  ),
                 };
                 delete payload.systemPrompt;
                 return payload;

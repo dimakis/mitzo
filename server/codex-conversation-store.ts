@@ -831,6 +831,8 @@ export class CodexConversationStore {
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN retryable INTEGER');
       if (!columns.some((column) => column.name === 'ambiguous'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN ambiguous INTEGER');
+      if (!columns.some((column) => column.name === 'original_input'))
+        this.db.exec('ALTER TABLE codex_commands ADD COLUMN original_input TEXT');
       if (!columns.some((column) => column.name === 'attempt'))
         this.db.exec('ALTER TABLE codex_commands ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1');
       if (!columns.some((column) => column.name === 'native_turns'))
@@ -2209,7 +2211,9 @@ export class CodexConversationStore {
         throw Error('Message ID is reserved for a correction');
       const json = JSON.stringify(data);
       const old = this.db
-        .prepare('SELECT input FROM codex_commands WHERE conversation_id=? AND id=?')
+        .prepare(
+          'SELECT COALESCE(original_input,input) AS input FROM codex_commands WHERE conversation_id=? AND id=?',
+        )
         .get(id, data.id) as { input: string } | undefined;
       if (old) {
         const stored = JSON.parse(old.input) as Record<string, unknown>;
@@ -4228,6 +4232,20 @@ export class CodexConversationStore {
       hasMore: queued.length > limit,
     };
   }
+  /** Queued commands no start has ever claimed. A row that a failed start or a
+   * retry put back in line is excluded: it may already have run, or be recorded,
+   * in the wording it was claimed with. */
+  unstartedCommandIds(id: string, b: AccountBinding): Set<string> {
+    this.read(id, b);
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM codex_commands WHERE conversation_id=? AND status='queued'
+          AND attempt=1 AND pre_dispatch_failure=0 AND original_input IS NULL
+          AND native_turns IS NULL AND native_execution_history IS NULL`,
+      )
+      .all(id) as Array<{ id: string }>;
+    return new Set(rows.map((row) => row.id));
+  }
   /** Lightweight status for the frequent session metadata poll. It deliberately
    * leaves command JSON in SQLite: full command deserialization can include
    * historical prompts and image payloads. */
@@ -5486,6 +5504,9 @@ export class CodexConversationStore {
     id: string,
     b: AccountBinding,
     canClaim?: (commandId: string) => boolean,
+    /** The operator's latest wording. It becomes the stored input as the command
+     * starts, so every later reader sees what ran. */
+    edited?: (command: CodexCommandInput) => CodexCommandInput | undefined,
   ): CodexCommand | undefined {
     return this.db.transaction(() => {
       const state = this.read(id, b);
@@ -5544,6 +5565,18 @@ export class CodexConversationStore {
         )
         .run(id, next.id).changes;
       if (changed !== 1) throw Error('Native command changed before claim');
+      const input = CommandInput.strip().parse(next);
+      const reworded = edited?.(input);
+      if (reworded) {
+        const { prompt, intent } = CommandInput.parse(reworded);
+        Object.assign(next, { prompt, ...(next.intent === undefined ? {} : { intent }) });
+        // The original stays beside it: a late retry of the send must still match.
+        this.db
+          .prepare(
+            'UPDATE codex_commands SET original_input=COALESCE(original_input,input),input=? WHERE conversation_id=? AND id=?',
+          )
+          .run(JSON.stringify(CommandInput.strip().parse(next)), id, next.id);
+      }
       if (recovery?.status === 'queued') {
         recovery.status = 'running';
         this.writeCapacityRecovery(id, recovery);
@@ -5771,31 +5804,59 @@ export class CodexConversationStore {
     })();
   }
   /** Read-only native retirement fence. The repository lifecycle owner supplies
-   * its current task identity and separately proves operator/session disposal. */
+   * its current task identity and separately proves operator/session disposal.
+   * Any operator-only recovery qualifies, with or without held queued commands:
+   * claimNext refuses every command until acknowledgeRecovery, which only an
+   * operator action reaches when automatic and capacity recovery are absent.
+   * Uncertain effects behind that recovery still need reconciliation before
+   * acknowledgement after restore. Native history, recovery flags and tool
+   * receipts are never changed here. */
   assertRepositoryTaskStopped(
-    record: import('./repository-workspaces.js').RepositoryWorkspace,
+    record: Readonly<
+      Pick<
+        import('./repository-workspaces.js').RepositoryWorkspace,
+        'conversationId' | 'directory' | 'binding'
+      >
+    >,
   ): void {
     if (!record.conversationId || !record.directory)
       throw Error('Stopped repository task identity unavailable');
     this.db.transaction(() => {
       const id = record.conversationId!;
       const state = this.read(id, record.binding);
+      const work = this.db
+        .prepare(
+          "SELECT COALESCE(MAX(status='running'),0) AS running,COALESCE(MAX(status='queued'),0) AS queued FROM codex_commands WHERE conversation_id=? AND status IN ('queued','running')",
+        )
+        .get(id) as { running: number; queued: number };
+      const pendingTools = this.db
+        .prepare(
+          'SELECT tool_name FROM codex_tools WHERE conversation_id=? AND result_content IS NULL',
+        )
+        .all(id) as Array<{ tool_name: string | null }>;
       if (
         state.cwd !== record.directory ||
-        state.recovery ||
-        this.commands(id, record.binding).some(
-          (command) => command.status === 'queued' || command.status === 'running',
-        ) ||
+        work.running ||
+        (work.queued && !state.recovery) ||
         this.hasPreparedRepositoryTransitionHold(id, record.binding) ||
-        this.db
-          .prepare(
-            'SELECT 1 FROM codex_tools WHERE conversation_id=? AND result_content IS NULL LIMIT 1',
-          )
-          .get(id)
+        // Reviewed built-in reads have no effect to settle; others stay fenced.
+        pendingTools.some((tool) => !isIntrinsicRecoveryRead(tool.tool_name ?? ''))
       )
         throw Error('Repository task native work remains active or uncertain');
       this.assertNoPendingThreadDispatch(id, record.binding);
       this.assertNoPendingThreadOwnership(id, record.binding);
+      if (
+        state.recovery &&
+        this.db
+          .prepare(
+            'SELECT 1 FROM codex_conversations WHERE id=? AND automatic_recovery<>0 UNION ALL SELECT 1 FROM codex_capacity_recoveries WHERE conversation_id=? LIMIT 1',
+          )
+          .get(id, id)
+      )
+        throw Object.assign(
+          Error('Repository task native recovery can resume without operator acknowledgement'),
+          { code: 'native_recovery_unacknowledged' },
+        );
     })();
   }
   /** Native observation only; repository custody and current disposal authority

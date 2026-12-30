@@ -5,6 +5,9 @@ import {
   DEFAULT_MITZO_PROFILE_ID,
   DEFAULT_MITZO_PROFILE_REVISION,
   defaultMitzoProfileDefinition,
+  READONLY_REVIEWER_PROFILE_ID,
+  READONLY_REVIEWER_PROFILE_REVISION,
+  readonlyReviewerProfileDefinition,
   type AgentProfileSelection,
   SymposiumProfileDefinitionSchema,
 } from '@mitzo/protocol';
@@ -37,9 +40,12 @@ export function readBuiltinAgentLibraryProfile(selection: AgentProfileSelection)
       : selection.profileId === DEFAULT_MITZO_PROFILE_ID &&
           selection.revision === DEFAULT_MITZO_PROFILE_REVISION
         ? structuredClone(defaultMitzoProfileDefinition)
-        : selection.profileId === PROFILE_BUILDER_ID
-          ? profileBuilderDefinitionForRevision(selection.revision)
-          : undefined;
+        : selection.profileId === READONLY_REVIEWER_PROFILE_ID &&
+            selection.revision === READONLY_REVIEWER_PROFILE_REVISION
+          ? structuredClone(readonlyReviewerProfileDefinition)
+          : selection.profileId === PROFILE_BUILDER_ID
+            ? profileBuilderDefinitionForRevision(selection.revision)
+            : undefined;
   if (!definition) return null;
   return {
     kind: 'builtin' as const,

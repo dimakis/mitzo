@@ -41,6 +41,7 @@ import type { SymposiumProvenance } from '@mitzo/protocol';
 import { progressToolLookupKey } from '@mitzo/client';
 import type { UseVoiceReturn } from '../hooks/useVoice';
 import { EarlierMessages, type EarlierMessagesState } from './EarlierMessages';
+import { useMessageReactions, useMessageViews } from '../lib/message-reactions';
 
 export type ChatAreaVoice = Pick<
   UseVoiceReturn,
@@ -246,6 +247,10 @@ export function ChatArea({
   progressByToolId,
   voice,
 }: ChatAreaProps) {
+  // Reactions are per ordinary conversation; multi-source views have none.
+  const reactionSession = messageSessionId ? undefined : sessionId;
+  const messageReactions = useMessageReactions(reactionSession);
+  const observeMessageView = useMessageViews(reactionSession);
   const internalScrollRef = useRef<HTMLDivElement>(null);
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const prevMessageCount = useRef(0);
@@ -355,9 +360,22 @@ export function ChatArea({
     // Keep the message DOM stable while session metadata enables reply controls.
     // Replacing the text subtree here loses retained source and scroll anchors.
     if (message.symposiumProvenance || !text.trim()) return children;
+    const reactable = complete && !!reactionSession && message.role === 'assistant';
     return (
       <MessageActions
         authorName={messageSpeaker?.(message.messageId)?.name}
+        reaction={
+          reactable
+            ? {
+                current: messageReactions.reactions[message.messageId],
+                failed: messageReactions.failed === message.messageId,
+                unavailable: messageReactions.loadState === 'failed',
+                onRetry: messageReactions.reload,
+                onReact: (change) => void messageReactions.react(message.messageId, change),
+              }
+            : undefined
+        }
+        observeView={reactable ? observeMessageView : undefined}
         message={{
           messageId: message.messageId,
           role: message.role,

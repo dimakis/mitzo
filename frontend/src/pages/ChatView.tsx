@@ -41,7 +41,9 @@ import {
   selectedRuntimeRoute,
 } from '../lib/chat-runtime-route';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
+import { useWaitingPrompts } from '../hooks/useWaitingPrompts';
 import { chatComposerCapabilities } from '../lib/chat-composer-capabilities';
+import { modelAcceptsImageAttachments } from '../lib/model-image-input';
 import { isChatExecutionLocked } from '../lib/chat-runtime-selection';
 import { AgentSettingsFields } from '../components/AgentSettingsPicker';
 import { ChatExecutionPicker } from '../components/ChatExecutionPicker';
@@ -113,6 +115,9 @@ import { useVoice } from '../hooks/useVoice';
 import { useProgressByToolId } from '../hooks/useProgress';
 import { onKeyboardToggle } from '../lib/keyboard';
 import type { ImageAttachment } from '../types/chat';
+import type { FinishedMessage } from '@mitzo/protocol';
+
+const NO_MESSAGES: FinishedMessage[] = [];
 
 export function ChatView() {
   return (
@@ -442,6 +447,13 @@ function ChatViewContent() {
     [activeSessionId, newChatDraft.draft.id],
   );
   const isSymposium = trustedSessionType === 'symposium';
+  const conversationMessages =
+    sessionId && sessionId !== activeSessionId ? NO_MESSAGES : messages.messages;
+  // Prompts the server holds for later turns belong in "Up next", not the transcript.
+  const waitingPrompts = useWaitingPrompts(
+    activeSessionId,
+    isSymposium ? NO_MESSAGES : conversationMessages,
+  );
   const sessionLaunch = useSessionLaunch(
     sessionId || activeSessionId,
     !isSymposium && (!sessionId || sessionId === activeSessionId),
@@ -1227,6 +1239,7 @@ function ChatViewContent() {
     localBound,
     metadataPending: localRuntime.metadataPending,
     metadataUnavailable: localRuntime.metadataUnavailable,
+    metadataMismatch: localRuntime.metadataMismatch,
     commandAvailable: localRuntime.commandAvailable,
     preparedFirst: localRuntime.preparedFirst,
     runtimeReason: localRuntime.reason,
@@ -1241,7 +1254,9 @@ function ChatViewContent() {
     starting: messages.running && !activeSessionId,
   });
   const retryModelSettings = localRuntime.metadataUnavailable
-    ? localRuntime.refresh
+    ? localRuntime.metadataMismatch
+      ? undefined
+      : localRuntime.refresh
     : briefingChat.error && !briefingOwnedDraft
       ? briefingChat.retry
       : undefined;
@@ -1451,6 +1466,16 @@ function ChatViewContent() {
       .find((account) => account.id === localRuntime.intent.account?.accountId)
       ?.models.find((model) => model.id === localRuntime.intent.account?.model)?.label ??
     localRuntime.intent.account?.model;
+  const runtimeModelAccount = runtimeModelAccounts(
+    localRuntime.intent,
+    localRuntime.inventory,
+  ).find((account) => account.id === localRuntime.intent.account?.accountId);
+  const modelImageInput = modelAcceptsImageAttachments({
+    provider:
+      localRuntime.intent.accountReference?.provider ?? runtimeModelAccount?.account.provider,
+    modelId: localRuntime.intent.account?.model,
+    models: runtimeModelAccount?.models,
+  });
   const agentHarness = localRuntime.bound
     ? localRuntime.binding?.harness.implementation
     : selectedRuntimeRoute(localRuntime.intent, localRuntime.inventory)?.harness;
@@ -2009,7 +2034,7 @@ function ChatViewContent() {
             ) : undefined,
             compactions: compactionHistory.records,
             sessionId: sessionId || activeSessionId || undefined,
-            messages: sessionId && sessionId !== activeSessionId ? [] : messages.messages,
+            messages: isSymposium ? conversationMessages : waitingPrompts.transcript,
             current: sessionId && sessionId !== activeSessionId ? null : messages.current,
             currentByMessage:
               sessionId && sessionId !== activeSessionId ? {} : messages.currentByMessage,
@@ -2162,6 +2187,8 @@ function ChatViewContent() {
                       draftId: newChatDraft.draft.id,
                       blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
                     })}
+                    imageInput={modelImageInput}
+                    waitingPrompts={waitingPrompts}
                     steeringTargetCommandId={steerTarget}
                     replyTarget={
                       replySelection?.session === activeSessionId

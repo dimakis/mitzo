@@ -102,6 +102,55 @@ describe('describePrMonitor', () => {
     expect(describePrMonitor(blocked, now).watch.state).toBe('on');
   });
 
+  it('never asks to renew a Watch whose PR another chat now watches live', () => {
+    // mitzo-core#60: the retired owner's lapsed Watch said "Expired · Renew"
+    // and needs-you while the new owner's Watch was On the whole time.
+    const lapsed = prProjectionFixture({ now });
+    lapsed.watchOwnerCurrent = false;
+    lapsed.coveredBy = {
+      conversationId: 'new-owner',
+      subscriptionId: '1f0e6c0a-6b1e-4c4f-9a57-0f6b8f0a2c11',
+    };
+    const covered = describePrMonitor(lapsed, now);
+    expect(covered.watch).toMatchObject({ state: 'superseded', label: 'Watched in another chat' });
+    expect(covered.watchAction).toEqual({ kind: 'none', label: 'Watched in another chat' });
+    expect(covered.needsYou).toBe(false);
+    expect(covered.attention).toBe('stopped');
+    expect(summarizePrMonitors([covered])).toMatchObject({ watched: 0, needsYou: 0 });
+    // A connection-lost Watch covered by another chat is not offered Renew either.
+    const lost = prProjectionFixture({ now });
+    lost.subscription.lifecycle = 'unavailable';
+    lost.diagnostic = { code: 'connection_unavailable', stage: 'read', nextRefreshAt: null };
+    lost.coveredBy = lapsed.coveredBy;
+    expect(describePrMonitor(lost, now)).toMatchObject({
+      watch: { state: 'superseded' },
+      needsYou: false,
+    });
+    // Retired when another chat took the PR over: says so, never "Stopped".
+    const retired = prProjectionFixture({ now });
+    retired.subscription.lifecycle = 'paused';
+    retired.watchRevokedAt = now - 1000;
+    retired.supersededBy = { conversationId: 'new-owner', at: now - 1000 };
+    expect(describePrMonitor(retired, now)).toMatchObject({
+      watch: { state: 'superseded' },
+      watchAction: { kind: 'none' },
+      needsYou: false,
+      attention: 'stopped',
+    });
+    // Not covered: still Expired with Renew.
+    lapsed.coveredBy = null;
+    expect(describePrMonitor(lapsed, now).watchAction.kind).toBe('renew');
+  });
+
+  it('names how long a refresh waits for GitHub quota', () => {
+    const delayed = prProjectionFixture({ now });
+    delayed.refreshState = 'quota_delayed';
+    delayed.diagnostic = { code: 'quota_delayed', stage: 'read', nextRefreshAt: now + 4 * 60_000 };
+    expect(describePrMonitor(delayed, now).freshness.detail).toBe(
+      'Refresh is waiting for its GitHub quota (next try in 4 min).',
+    );
+  });
+
   it('treats a revoked but unexpired owner login as Expired, and keeps the evidence fresh', () => {
     // Logout or passphrase rotation revokes the login before its expiry; the
     // server reports it with delivery's own check.

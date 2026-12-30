@@ -52,10 +52,14 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
-  /** 'mitzo': Mitzo wrote this agent delivery about `senderSessionId` (for
+  /** 'mitzo': Mitzo wrote this agent delivery about `aboutSessionId` (for
    * example a chat it started that stopped). That chat did not send it, and
    * the recipient is not invited to reply to it. */
   attribution?: 'mitzo';
+  /** The chat a Mitzo notice is about: attribution only, never a lifecycle
+   * participant. Notices recorded before this field named it in
+   * `senderSessionId`. */
+  aboutSessionId?: string;
   /** 'blocked' is only recorded for PR wakes refused before admission. */
   state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
@@ -177,6 +181,16 @@ export class SessionPromptStore {
         .prepare('SELECT 1 FROM session_prompt_closed_sessions WHERE session_id=?')
         .get(sessionId)
     );
+  }
+  /** Read-only: the chat is being removed and accepts no new prompts. */
+  isSessionClosed(sessionId: string): boolean {
+    return this.sessionClosed(sessionId);
+  }
+  /** Read-only: a request with this exact ID was already recorded. */
+  hasRequest(requestId: string): boolean {
+    return !!this.db
+      .prepare('SELECT 1 FROM session_prompt_requests WHERE request_id=?')
+      .get(requestId);
   }
   private assertSessionOpen(sessionId: string | null) {
     if (this.sessionClosed(sessionId)) throw new SessionPromptError('This chat is being removed.');
@@ -482,6 +496,20 @@ export class SessionPromptStore {
     if (!row) throw new SessionPromptError('Message not found', 404);
     return JSON.parse(row.data) as SessionPromptDelivery;
   }
+  /** The delivery kind behind a `session-prompt:` command id, or undefined.
+   * Never throws: trigger classification degrades to unknown, not failure. */
+  deliveryKindForCommand(commandId: string): SessionPromptDelivery['kind'] | undefined {
+    if (!commandId.startsWith('session-prompt:')) return undefined;
+    const id = commandId.slice('session-prompt:'.length);
+    const row = this.db.prepare('SELECT data FROM session_prompt_deliveries WHERE id=?').get(id) as
+      JsonRow | undefined;
+    if (!row) return undefined;
+    try {
+      return (JSON.parse(row.data) as SessionPromptDelivery).kind;
+    } catch {
+      return undefined;
+    }
+  }
   message(
     raw: unknown,
     auth: AuthSession,
@@ -490,12 +518,14 @@ export class SessionPromptStore {
   ): SessionPromptDelivery {
     return this.queueMessage(raw, auth, senderSessionId, undefined, now);
   }
-  /** A Mitzo notice to another chat about `aboutSessionId`, queued and
-   * delivered like an agent message but attributed to Mitzo, not that chat. */
+  /** A Mitzo notice to another chat, queued and delivered like an agent
+   * message but attributed to Mitzo, not a chat. `aboutSessionId` names the
+   * chat it concerns; null when it concerns no other chat (for example a
+   * reviewer card that never started a chat). */
   notice(
     raw: unknown,
     auth: AuthSession,
-    aboutSessionId: string,
+    aboutSessionId: string | null,
     now = Date.now(),
   ): SessionPromptDelivery {
     return this.queueMessage(raw, auth, aboutSessionId, 'mitzo', now);
@@ -503,17 +533,21 @@ export class SessionPromptStore {
   private queueMessage(
     raw: unknown,
     auth: AuthSession,
-    senderSessionId: string,
+    senderSessionId: string | null,
     attribution: SessionPromptDelivery['attribution'],
     now: number,
   ): SessionPromptDelivery {
     const input = SessionMessageSendSchema.parse(raw);
+    if (senderSessionId === null && attribution !== 'mitzo')
+      throw new SessionPromptError('A sending session is required.', 422);
     if (input.sessionId === senderSessionId)
       throw new SessionPromptError('Select another session.', 422);
     const operation = attribution ? 'notice' : 'message';
     return this.request(input.requestId, [operation, input, senderSessionId], () => {
       this.assertSessionOpen(input.sessionId);
-      this.assertSessionOpen(senderSessionId);
+      // A Mitzo notice has no sending chat. The chat it is about is attribution
+      // only: removing that chat must not refuse or cancel the notice.
+      if (!attribution) this.assertSessionOpen(senderSessionId);
       const id = randomUUID();
       const delivery: SessionPromptDelivery = {
         id,
@@ -522,7 +556,12 @@ export class SessionPromptStore {
         timerId: null,
         timerRevision: null,
         manual: false,
-        senderSessionId,
+        ...(attribution
+          ? {
+              senderSessionId: null,
+              ...(senderSessionId !== null ? { aboutSessionId: senderSessionId } : {}),
+            }
+          : { senderSessionId }),
         recipientSessionId: input.sessionId,
         text: input.text,
         workId: input.workId ?? null,

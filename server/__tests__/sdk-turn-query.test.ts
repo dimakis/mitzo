@@ -31,6 +31,7 @@ function fixture() {
   });
   const controller = new AbortController();
   const history = vi.fn(async () => {});
+  const repair = vi.fn(async () => {});
   const unsent = vi.fn();
   let work!: <T>(f: () => Promise<T>) => Promise<T>;
   const create = vi.fn((request: { options: Options; prompt: AsyncIterable<SDKUserMessage> }) => {
@@ -63,6 +64,7 @@ function fixture() {
     cwd: '/offline',
     authorize: async () => {},
     assertHistory: history,
+    repairHistoryBeforeResume: repair,
     onUnsent: unsent,
     options: (state) => {
       work = state.runCallback;
@@ -86,11 +88,38 @@ function fixture() {
     controller,
     create,
     history,
+    repair,
     unsent,
     permission,
     finish: () => finish(),
   };
 }
+it('repairs the resumed history between turns before the next query replays it', async () => {
+  const f = fixture();
+  f.message('first');
+  const output = f.q[Symbol.asyncIterator]();
+  try {
+    f.runs[0].events.push({ type: 'result', session_id: 'retained' });
+    expect((await output.next()).value).toMatchObject({ type: 'result' });
+    expect(isSdkQueryRetiredEvent((await output.next()).value!)).toBe(true);
+    // The first turn reads fresh input; the history is not repaired yet.
+    expect(f.repair).not.toHaveBeenCalled();
+    f.message('second');
+    const next = output.next();
+    f.runs[0].child.emit('close');
+    await vi.waitFor(() => expect(f.create).toHaveBeenCalledTimes(2));
+    f.runs[1].events.push({ type: 'result', session_id: 'retained' });
+    await next;
+    // Exactly one repair per resumed turn, after the history assertion and
+    // before the successor query is created.
+    expect(f.repair).toHaveBeenCalledTimes(1);
+    expect(f.history).toHaveBeenCalledBefore(f.repair);
+    expect(f.repair.mock.invocationCallOrder[0]).toBeLessThan(f.create.mock.invocationCallOrder[1]);
+  } finally {
+    (f.q as unknown as { close(): void }).close();
+    await output.return?.();
+  }
+});
 it('qualifies context control lookup across query replacement; a captured method still targets the retired query', async () => {
   // Existing wrapper behavior, not permission to call a retired native control.
   // The inspection port must receive the actual current owner/generation.

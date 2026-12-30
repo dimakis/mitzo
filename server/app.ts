@@ -64,7 +64,11 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
+import {
+  getSessionPrompts,
+  getSessionPromptStore,
+  peekSessionPrompts,
+} from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -91,6 +95,7 @@ import {
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   retryOwnedVertexFailedTurn,
 } from './ordinary-local-vertex-queue.js';
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
@@ -198,8 +203,10 @@ import { createHostBackupService } from './backup/host.js';
 import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
+import { createNeedsYouChatProgress } from './needs-you-chat-progress.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
 import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
@@ -210,6 +217,10 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { MessageReactionsStore } from './message-reactions-store.js';
+import { messageReactionContext } from './message-reactions-context.js';
+import { messageReactionsRouter } from './message-reactions-routes.js';
+import { setMessageTurnSink } from './message-turn-binding.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
@@ -352,23 +363,36 @@ import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-sel
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
 import {
+  isLocalCodexLaunchProvider,
   qualifySessionLaunchConfig,
   qualifyTelosSessionLaunchConfig,
   prepareTelosSessionSettings,
 } from './session-launch-runtime.js';
-import { createSessionLaunchRouter } from './session-launch-routes.js';
+import { createSessionLaunchRouter, withOperatorLaunchAuthority } from './session-launch-routes.js';
+import { SESSION_LAUNCH_OWNER } from './session-launch-defaults.js';
+import {
+  ReviewerLifecycle,
+  installReviewerAutoStart,
+  reviewerNoticeWake,
+} from './reviewer-auto-start.js';
+import {
+  recordReviewerAutoStartNotification,
+  resolveReviewerAutoStartNotification,
+} from './notification-center.js';
 import { createSymposiumProfileProposalRouter } from './symposium-profile-proposal-routes.js';
 import {
   readCodexQueue,
   getCodexRuntime,
   getCodexConversationStore,
   waitForCodexRuntimeBySessionId,
-  readCodexQueueOverview,
+  readEditableCodexQueueOverview,
+  editCodexQueuedCommand,
   cancelCodexQueuedCommand,
   stopCodexCapacityRecovery,
   readCodexCapacityRecovery,
 } from './codex-chat-session.js';
 import { createCodexQueueRouter } from './codex-queue-routes.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
@@ -458,6 +482,7 @@ import {
   renameSessionById,
   startChat,
   stopChat,
+  stopOrdinaryChat,
   sendToChat,
   continueOwnedLocalCodexQueue,
   AVAILABLE_MODELS,
@@ -1028,6 +1053,7 @@ export const notificationCenter = new NotificationCenter(
     configured: apnsConfigured,
     devices: () => pushTokens().length,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    chatProgress: createNeedsYouChatProgress(eventStore),
   },
 );
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
@@ -1500,8 +1526,101 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   launches: () => sessionLaunchController.launches.store,
   sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
   currentLogin: (id) => authenticatedOperatorSession(id),
-  prompts: () => getSessionPrompts().store,
+  // The store, not the service: shutdown stops dispatch before it interrupts
+  // live turns, and a wake queued then is delivered after the restart.
+  prompts: () => getSessionPromptStore(),
 });
+// Read-only cross-family reviewers that seat workers start without a card, and
+// the proposer notice for reviewer cards that never start (17 Dec 2026).
+// Sources resolve lazily; the sweep starts with the seat runtime.
+const reviewerLifecycle = new ReviewerLifecycle({
+  launches: sessionLaunchController.launches,
+  owner: SESSION_LAUNCH_OWNER,
+  withAuthority: withOperatorLaunchAuthority,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  // The store, as for stoppedChatFollowUp: a notice queued during shutdown is
+  // delivered after the restart.
+  wake: (raw, auth) => reviewerNoticeWake(getSessionPromptStore())(raw, auth),
+  fyi: recordReviewerAutoStartNotification,
+  resolveFyi: resolveReviewerAutoStartNotification,
+  state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
+  verdict: (reviewer, proposer) =>
+    eventStore.agentCommunication.verdictDelivery(reviewer, proposer),
+  seatPolicy: (seatId) => seatStore.seat(seatId).reviewerAutoStart,
+  proposerLogin: (chatId) => {
+    const id = registry.findBySessionId(chatId)?.session.ordinaryRuntimeOwner?.authSessionId;
+    return id ? authenticatedOperatorSession(id) : undefined;
+  },
+  stop: (chatId) => {
+    const found = registry.findBySessionId(chatId);
+    if (!found) return;
+    if (found.session.ordinaryRuntimeOwner?.sdkTurns) stopOrdinaryChat(found.clientId);
+    else stopChat(found.clientId);
+  },
+  changed: (sessionId) => sessionLaunchController.changed(sessionId),
+});
+installReviewerAutoStart({
+  eligibility: {
+    // The seat store is created later in this module; read it at decision time.
+    get seats() {
+      return seatStore;
+    },
+    launches: sessionLaunchController.launches.store,
+    provider: (chatId) => {
+      const binding = eventStore.getSession(chatId)?.accountBinding;
+      return binding && typeof binding.provider === 'string' ? binding.provider : undefined;
+    },
+    codexProvider: isLocalCodexLaunchProvider,
+  },
+  lifecycle: reviewerLifecycle,
+  reviewerOf: (chatId) => sessionLaunchController.launches.store.reviewerByChild(chatId),
+});
+// A peer message reported queued that then fails (or becomes unknown) owes its
+// sender a wake (17 Dec 2026, 22:24 incident), recorded with the receipt. The
+// same Mitzo notice queue as above delivers it once a login is current.
+const agentMessageOutcomeNotices = createAgentMessageOutcomeNotices({
+  owed: (after) => eventStore.agentCommunication.owedSenderNotices(after),
+  settle: (messageId, outcome) =>
+    eventStore.agentCommunication.settleSenderNotice(messageId, outcome),
+  alreadyQueued: (requestId) => getSessionPrompts().store.hasRequest(requestId),
+  senderClosed: (id) => getSessionPrompts().store.isSessionClosed(id),
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (message) => {
+    const { operatorAuthSessionId } = eventStore.agentCommunication.forHost(message.messageId);
+    const retained = authenticatedOperatorSession(operatorAuthSessionId);
+    if (retained) return retained;
+    // The same operator may have signed in again since the send; use the
+    // sender chat's current owner login only when it is that operator.
+    const owner = registry.findBySessionId(message.senderConversationId)?.session
+      .ordinaryRuntimeOwner?.authSessionId;
+    return owner && ordinaryOperatorOwnsConversation(operatorAuthSessionId, owner)
+      ? authenticatedOperatorSession(owner)
+      : undefined;
+  },
+  wake: (raw, auth, aboutSessionId) => {
+    getSessionPrompts().store.notice(raw, auth, aboutSessionId);
+  },
+});
+/** Installed once by the server entry (like stoppedChatFollowUp), so importing
+ * this module starts no timer or store subscription. */
+export function installAgentMessageOutcomeNotices(): () => void {
+  const reconcile = () => {
+    // The notice queue starts with the server; owed notices simply wait for it.
+    if (peekSessionPrompts()) agentMessageOutcomeNotices.reconcile();
+  };
+  const unsubscribe = eventStore.agentCommunication.onSenderNoticeOwed(reconcile);
+  // Startup recovery owes notices before this owner exists, and a login can
+  // return later: one indexed read per minute retries whatever is still owed.
+  const first = setTimeout(reconcile, 30_000);
+  const every = setInterval(reconcile, 60_000);
+  first.unref?.();
+  every.unref?.();
+  return () => {
+    unsubscribe();
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,
@@ -1522,6 +1641,8 @@ mountObservedRouter(
         ? { title: session.summary || 'Originating chat' }
         : undefined;
     },
+    reviewerCardEnded: (record, outcome, auth) =>
+      reviewerLifecycle.cardEnded(record, outcome, auth),
   }),
 );
 mountObservedRouter(
@@ -4173,6 +4294,9 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  ownerAssigned: (view, from) => seatPrFeedRef.current?.ownerAssigned(view, from),
+  // Ever a term or worker of the seat (a removed or retired worker too).
+  ownerInSeat: (seatId, chatId) => seatStore.joinedSeats(chatId).includes(seatId),
   // One approval card per pushed repository the read-only connection omits;
   // approval uses the audited additive Connections scope operation.
   extendConnection: async (input) => {
@@ -4971,7 +5095,33 @@ mountObservedRouter(
               eventStore.getSessionRuntimeBinding(id)?.harness.implementation ?? '',
             )
           ? readOwnedResponsesQueueOverview(eventStore, getNativeResponsesStore(), id, binding)
-          : readCodexQueueOverview(id, binding),
+          : readEditableCodexQueueOverview(eventStore, id, binding),
+    edit: (id, binding, input, authorization) => {
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      const edit = { sessionId: id, ...input };
+      const result =
+        harness === 'claude-sdk'
+          ? editOwnedVertexQueuedCommand(eventStore, edit, authorization)
+          : harness === 'codex'
+            ? editCodexQueuedCommand(eventStore, binding, edit)
+            : ({ status: 'not_editable' } as const);
+      if (result.status === 'edited' && result.seq !== undefined)
+        deliverRetainedSessionEvent(
+          {
+            v: 2,
+            type: 'ordinary_command_edited',
+            sessionId: id,
+            messageId: input.commandId,
+            text: input.text,
+            seq: result.seq,
+            prevSessionSeq: eventStore.getSessionPredecessorSeq(id, result.seq),
+          },
+          registry.findBySessionId(id)?.clientId ?? '',
+          registry,
+          getConnectionRegistry() ?? undefined,
+        );
+      return result.status;
+    },
     cancel: (id, binding, commandId, authorization) => {
       const result =
         eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'claude-sdk'
@@ -6170,6 +6320,15 @@ try {
     code: 'seat_store_unavailable',
   });
 }
+// Operator reactions on agent messages: host-only evidence, never agent context.
+const messageReactions = new MessageReactionsStore(join(mitzoDir, 'message-reactions.db'));
+setMessageTurnSink((binding) => {
+  const profile = eventStore.getSession(binding.conversationId)?.agentProfile;
+  messageReactions.recordTurn({
+    ...binding,
+    agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
+  });
+});
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6246,6 +6405,33 @@ function scheduleSeatRetention(delayMs = 2000, compact = false) {
 seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
+// mitzo-core#36: the seat reassigning a PR (a Workers row's prs, owns or
+// landing) moves its owner Watch, so CI and review wakes reach the new owner
+// and stop reaching the former one. Each PR is independent; failures are
+// logged with the PR and chat.
+seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
+  for (const reference of prs) {
+    const [repository, number] = reference.split('#');
+    try {
+      prMonitorController.transferOwner({
+        repository: repository!,
+        pr: Number(number),
+        to: chatId,
+        seatId,
+      });
+    } catch (error) {
+      log.error('PR Watch could not follow the seat reassignment', {
+        stage: 'transfer',
+        code: 'pr_watch_transfer_failed',
+        seatId,
+        conversationId: chatId,
+        pr: reference,
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  }
 });
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.
@@ -6458,6 +6644,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
   // Retirement reads timers from the same prompt queue, so it starts with it.
   seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
   seatRetirement.start();
+  // Reviewer lapses wake proposers through the same prompt queue.
+  reviewerLifecycle.startSweep();
   return seatRotation;
 }
 export function stopSeatRotation() {
@@ -6465,6 +6653,7 @@ export function stopSeatRotation() {
   seatRotation = undefined;
   seatRetirement?.close();
   seatRetirement = undefined;
+  reviewerLifecycle.close();
 }
 mountObservedRouter(
   app,
@@ -6488,6 +6677,18 @@ mountObservedRouter(
         request.id,
         bindingNoticeResolution(request),
       ),
+  }),
+);
+
+mountObservedRouter(
+  app,
+  '/api/message-reactions',
+  messageReactionsRouter({
+    store: messageReactions,
+    operatorAuth: operatorAuthMiddleware,
+    context: (chatId) => messageReactionContext(seatStore, chatId),
+    isAssistantMessage: (conversationId, messageId) =>
+      eventStore.hasAssistantMessage(conversationId, messageId),
   }),
 );
 

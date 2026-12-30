@@ -2137,7 +2137,9 @@ describe('account catalog routes', () => {
       expect(res.body.modelSelection).toEqual({
         model: 'sonnet',
         reasoningEffort: 'high',
-        models: [{ id: 'sonnet', label: 'Sonnet' }],
+        // The catalog publishes the resolved image-input capability beside
+        // the id; the sonnet alias is image-capable through the allowlist.
+        models: [{ id: 'sonnet', label: 'Sonnet', inputImages: true }],
       });
     } finally {
       vi.unstubAllEnvs();

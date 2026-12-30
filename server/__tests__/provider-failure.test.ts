@@ -3,10 +3,41 @@ import {
   accountLimitFailure,
   classifyProviderFailure,
   formatUsageReset,
+  modelInputModalityFailure,
   providerFailureTelemetry,
   publicProviderFailureMessage,
   usageExhaustedFailure,
 } from '../provider-failure.js';
+
+describe('input modality failure', () => {
+  it('carries the stable code and reviewed guidance, never provider text', () => {
+    expect(modelInputModalityFailure('turn-123')).toEqual({
+      category: 'input_modality',
+      code: 'model_input_modality_unsupported',
+      retryable: false,
+      ambiguous: false,
+      attempt: 1,
+      correlationId: 'turn-123',
+      message:
+        "This model can't read images. Switch to a model with image input, or send the file path as text.",
+    });
+  });
+
+  it('classifies a persisted modality code back into its category', () => {
+    expect(
+      classifyProviderFailure(
+        { code: 'model_input_modality_unsupported', type: 'invalid_request_error' },
+        { attempt: 1, correlationId: 'turn-123' },
+      ),
+    ).toMatchObject({ category: 'input_modality', code: 'model_input_modality_unsupported' });
+    expect(
+      publicProviderFailureMessage({
+        category: 'input_modality',
+        code: 'model_input_modality_unsupported',
+      }),
+    ).toMatch(/can't read images/);
+  });
+});
 
 describe('usage exhaustion', () => {
   const resetsAt = Date.UTC(2026, 11, 10, 4, 0);

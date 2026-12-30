@@ -29,6 +29,12 @@ export interface WorkspaceCheckTally {
   /** Repeats of a target that already succeeded in this scope, whose reuse a
    * workspace store write or invalidation voided. */
   voided: number;
+  /** Native sign-in verifications run (the account's CLI status check). */
+  credentialChecks: number;
+  /** Cumulative elapsed time of those verifications. */
+  credentialCheckMs: number;
+  /** Sign-in verifications satisfied by an earlier one in the same request scope. */
+  credentialChecksReused: number;
 }
 
 const storage = new AsyncLocalStorage<WorkspaceCheckTally>();
@@ -43,6 +49,9 @@ export function newWorkspaceCheckTally(): WorkspaceCheckTally {
     reused: 0,
     unscoped: 0,
     voided: 0,
+    credentialChecks: 0,
+    credentialCheckMs: 0,
+    credentialChecksReused: 0,
   };
 }
 
@@ -73,10 +82,38 @@ export function tallyWorkspaceCheckOutcome(outcome: 'reused' | 'unscoped' | 'voi
   if (tally) tally[outcome]++;
 }
 
+/** Count one native sign-in verification and its elapsed time. */
+export async function tallyCredentialCheck<T>(work: () => Promise<T>): Promise<T> {
+  const tally = storage.getStore();
+  if (!tally) return work();
+  const started = performance.now();
+  tally.credentialChecks++;
+  try {
+    return await work();
+  } finally {
+    tally.credentialCheckMs += performance.now() - started;
+  }
+}
+
+/** Count a sign-in verification satisfied by request-scoped reuse. */
+export function tallyCredentialCheckReused(): void {
+  const tally = storage.getStore();
+  if (tally) tally.credentialChecksReused++;
+}
+
 /** Log fields for a tally; empty when nothing was checked. */
 export function workspaceCheckTallyFields(tally: WorkspaceCheckTally): Record<string, number> {
-  if (!tally.physical && !tally.reused && !tally.unscoped) return {};
+  const credential: Record<string, number> =
+    tally.credentialChecks || tally.credentialChecksReused
+      ? {
+          credentialChecks: tally.credentialChecks,
+          credentialCheckMs: Math.round(tally.credentialCheckMs),
+          credentialChecksReused: tally.credentialChecksReused,
+        }
+      : {};
+  if (!tally.physical && !tally.reused && !tally.unscoped) return credential;
   return {
+    ...credential,
     workspaceChecks: tally.physical,
     workspaceCheckMs: Math.round(tally.physicalMs),
     workspaceCheckWallMs: Math.round(tally.wallMs),

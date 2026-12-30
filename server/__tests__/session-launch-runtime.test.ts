@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   commands: vi.fn(),
   workspaceOperation: vi.fn(),
   revalidate: vi.fn(),
+  assertDiskSpace: vi.fn(),
   preparation: vi.fn(),
   sendCommand: vi.fn(),
   hasNative: vi.fn(),
@@ -116,6 +117,10 @@ vi.mock('../repository-workspace-runtime.js', () => ({
     getOrdinaryWorkspaceForOperation: mocks.workspaceOperation,
     revalidateOrdinaryWorkspace: mocks.revalidate,
   }),
+}));
+vi.mock('../disk-guard.js', async (original) => ({
+  ...(await original<object>()),
+  assertDiskSpaceForAllocation: mocks.assertDiskSpace,
 }));
 vi.mock('../ordinary-workspace-runtime.js', () => ({
   ordinaryWorkspaceTaskRoot: () => '/ordinary-root',
@@ -370,6 +375,27 @@ it('rejects an account provider without a supported launch engine before workspa
   );
   expect(mocks.inventory).not.toHaveBeenCalled();
   expect(mocks.prepare).not.toHaveBeenCalled();
+});
+it('checks free space on the volume each engine allocates its workspace on', async () => {
+  const port = createSessionLaunchPort();
+  await port.assertSpace(configuration);
+  expect(mocks.assertDiskSpace).toHaveBeenLastCalledWith('workspace', '/ordinary-root');
+  const claude = structuredClone(configuration);
+  claude.runtime.accountReference = {
+    accountId: 'claude',
+    provider: 'anthropic-claude',
+    profileRevision: 'v1',
+  };
+  const { BASE_REPO } = await import('../chat.js');
+  await port.assertSpace(claude);
+  expect(mocks.assertDiskSpace).toHaveBeenLastCalledWith(
+    'workspace',
+    `${BASE_REPO}/.claude/repository-tasks`,
+  );
+  mocks.assertDiskSpace.mockImplementationOnce(() => {
+    throw new Error('full');
+  });
+  await expect(port.assertSpace(configuration)).rejects.toThrow('full');
 });
 const enMaasAccount = {
   accountId: 'openai-enmaas',

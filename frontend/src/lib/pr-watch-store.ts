@@ -361,10 +361,26 @@ async function send(op: PrWatchOperation): Promise<Outcome> {
   if (response.status === 429)
     return { state: 'failed', message: 'Too many changes. Wait a minute, then retry.' };
   if (response.status === 409) {
-    const code = await response
+    const body = await response
       .json()
-      .then((body: { code?: string }) => body.code)
-      .catch(() => undefined);
+      .then((value: unknown) => (value && typeof value === 'object' ? value : {}))
+      .catch(() => ({}));
+    const { code, error, cause } = body as { code?: unknown; error?: unknown; cause?: unknown };
+    // A named refusal says what blocked it (for example a Stop still
+    // finishing or a changed connection) instead of a generic "not applied".
+    const named =
+      ((code === 'watch_scope_changed' && typeof cause === 'string' && cause !== 'unclassified') ||
+        code === 'live_access_unavailable') &&
+      typeof error === 'string' &&
+      error.length > 0 &&
+      error.length <= 300
+        ? error
+        : null;
+    if (named)
+      return {
+        state: 'failed',
+        message: `Not applied: ${named.replace(/^\w/, (c) => c.toLowerCase())}`,
+      };
     // Only these codes mean "retry the same request"; every other 409 (for
     // example a stale revision) can never succeed by resending the same body.
     return code === 'pr_registration_unavailable' || code === 'watch_revoke_unconfirmed'

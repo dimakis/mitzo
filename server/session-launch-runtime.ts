@@ -12,9 +12,11 @@ import { SessionLaunchError, type RetainedSessionLaunch } from './session-launch
 import type { EventStore } from './event-store.js';
 import { assertSessionLaunchTools } from './session-launch-tools-selection.js';
 import { nativeStartupSessionId } from './ordinary-repository-startup.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('session-launch-runtime');
+const REPOSITORY_TASKS = join('.claude', 'repository-tasks');
 
 function assertLaunchChildAdmissible(events: EventStore, id: string) {
   if (events.getSession(id)?.isHidden)
@@ -82,12 +84,23 @@ export const SESSION_LAUNCH_TARGET_MISMATCH =
  * editable with a named startupBlocker; approval still requalifies everything. */
 export async function resolveSessionLaunchProposalRoute(
   config: SessionLaunchConfig,
-  options: { scope: SessionLaunchScope; targetSupplied: boolean },
+  options: {
+    scope: SessionLaunchScope;
+    targetSupplied: boolean;
+    /** The agent chose the account (or its reference): its engine's host must
+     * be checked even with a reference, or a Codex account keeps a saved Claude
+     * host (17 Dec 2026, reviewer cards 913039d9 and 97b4e926). */
+    accountSupplied?: boolean;
+  },
 ): Promise<{ configuration: SessionLaunchConfig; blocker: string | null }> {
   const account = config.runtime.account;
   const saved = config.runtime.accountReference ?? null;
   const unchanged = { configuration: config, blocker: null };
-  if (sessionLaunchConfigurationReason(config) || !account || (saved && !options.targetSupplied))
+  if (
+    sessionLaunchConfigurationReason(config) ||
+    !account ||
+    (saved && !options.targetSupplied && !options.accountSupplied)
+  )
     return unchanged;
   let reference: NonNullable<SessionLaunchConfig['runtime']['accountReference']>;
   if (saved) reference = saved;
@@ -466,7 +479,7 @@ async function prepareClaudeLaunchChild(
     );
     authority.assertCurrent();
     authority.signal.throwIfAborted();
-    const taskRoot = join(BASE_REPO, '.claude', 'repository-tasks');
+    const taskRoot = join(BASE_REPO, REPOSITORY_TASKS);
     mkdirSync(taskRoot, { recursive: true, mode: 0o700 });
     receipt = (
       await workspaces.prepareOrdinarySession(
@@ -762,11 +775,42 @@ export function createSessionLaunchPort(): SessionLaunchPort {
     async validate(config, authority) {
       await qualify(config, authority);
     },
+    async assertSpace(config) {
+      // The task root each engine allocates in (see prepare*LaunchChild).
+      if (launchHarnessFor(config) === 'claude-sdk') {
+        const { BASE_REPO } = await import('./chat.js');
+        if (BASE_REPO) assertDiskSpaceForAllocation('workspace', join(BASE_REPO, REPOSITORY_TASKS));
+        return;
+      }
+      const { ordinaryWorkspaceTaskRoot } = await import('./ordinary-workspace-runtime.js');
+      assertDiskSpaceForAllocation('workspace', ordinaryWorkspaceTaskRoot());
+    },
     start: launch,
     canResume: assertResumeAbsent,
     async resume(record, authority, onPrepared) {
       await assertResumeAbsent(record, authority);
       return launch(record, authority, onPrepared, true);
+    },
+    async stoppedBeforeWork(record) {
+      if (!record.allocationId || !record.commandId) return false;
+      const { eventStore } = await import('./chat.js');
+      // No turn runs before the workspace is claimed. The admitted command cannot
+      // run later either: an exact retry is not dispatched again, and Codex's
+      // explicit recovery needs a native conversation, which is only created
+      // after the claim. Revisit this proof if that order ever changes.
+      if (eventStore.getOrdinaryCommandAdmission(record.commandId)?.state !== 'uncertain')
+        return false;
+      const owners = await import('./repository-workspace-runtime.js');
+      // The owner each engine allocates through (see prepare*LaunchChild).
+      const workspace =
+        launchHarnessFor(record.configuration) === 'claude-sdk'
+          ? owners
+              .getLocalRepositoryWorkspaces()
+              .get(sessionLaunchRepositoryWorkspaceId(record.allocationId))
+          : owners
+              .getOrdinaryWorkspaces(true)
+              .getOrdinaryWorkspaceForOperation(record.allocationId);
+      return workspace?.state === 'reserved';
     },
     async inspect(record, authority) {
       authority.assertCurrent();

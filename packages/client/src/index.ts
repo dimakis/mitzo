@@ -133,5 +133,14 @@ export {
   type PrWatchCoverageOutcome,
 } from './pr-watch-coverage-api.js';
 
+export {
+  MessageReactionsApiClient,
+  type MessageReaction,
+  type MessageReactionChange,
+  type MessageReactionLevel,
+  type MessageReactionTag,
+} from './message-reactions-api.js';
+export { ServerQueueApiClient, type QueuedPromptEditOutcome } from './server-queue-api.js';
+
 // Shared validation for browser persistence of the existing local command outbox.
 export { parseLocalCommandDelivery, localCommandSessionId } from './local-command-delivery.js';

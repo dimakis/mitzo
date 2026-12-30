@@ -106,7 +106,11 @@ import {
   type RetentionOwnerFacts,
   type RetentionRoot,
 } from './disk-retention-targets.js';
-import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
+import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
+import {
+  assertOrdinaryTaskRetirement,
+  assertRepositoryTaskRetirement,
+} from './repository-task-retirement.js';
 import { getCodexConversationStore } from './codex-chat-session.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import { getWorktreeGuardStats, resetWorktreeGuardStats } from '@mitzo/harness';
@@ -151,6 +155,7 @@ import {
   taskStore,
   workloadStore,
   stoppedChatFollowUp,
+  installAgentMessageOutcomeNotices,
 } from './app.js';
 import { createConnectionsRuntime } from './connections-runtime.js';
 import { readCodexLifecycleQueue } from './codex-chat-session.js';
@@ -203,7 +208,11 @@ import {
 } from './repository-maintenance.js';
 import { contextFromTraceparent } from './trace-context.js';
 import { mountApplicationChatTransport } from './chat-rest-handler.js';
-import { initializeSessionPrompts, closeSessionPrompts } from './session-prompt-runtime.js';
+import {
+  initializeSessionPrompts,
+  closeSessionPrompts,
+  stopSessionPromptDispatch,
+} from './session-prompt-runtime.js';
 import { initializeTaskExecution, closeTaskExecution } from './task-execution-runtime.js';
 import { persistPermissionAudit } from './permission-audit.js';
 import { createSessionPromptRouter } from './session-prompt-router.js';
@@ -652,6 +661,8 @@ setSessionChangeCallback((clientId, event, sessionId) => {
 });
 
 setTurnInterruptionObserver(stoppedChatFollowUp);
+// Undelivered peer messages owe their sender a wake (incident 2026-12-17).
+installAgentMessageOutcomeNotices();
 
 setSessionsChangedCallback(() => {
   sseRegistry.broadcast('sessions_changed', {});
@@ -1442,7 +1453,10 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
   stopSeatRotation();
-  await closeSessionPrompts();
+  // Stop timers and dispatch now; the prompt store stays open until live
+  // turns are interrupted and settled, so their stopped-chat follow-up can
+  // still queue the requester wake (#1617) for the next process to deliver.
+  await stopSessionPromptDispatch();
   deploymentRuntime.close();
   closeTaskExecution();
   releasePermissionAudit();
@@ -1490,6 +1504,8 @@ async function shutdown(signal: string) {
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
+        // After the live turns' settlement (and its requester wakes) above.
+        await closeSessionPrompts();
         registry.dispose();
         await eventStore.closeSearchIndex();
         for (const client of wss.clients) {
@@ -1655,7 +1671,7 @@ checkPort(PORT).then(async (inUse) => {
 
     // --- Disk gauge, free-space floor and retention ---
     const retentionRoots: RetentionRoot[] = [
-      ...repoEntries.flatMap(([label, path]): RetentionRoot[] => [
+      ...scanEntries.flatMap(([label, path]): RetentionRoot[] => [
         {
           path: join(path, '.claude', 'worktrees'),
           bucket: `${label}-worktrees`,
@@ -1701,6 +1717,21 @@ checkPort(PORT).then(async (inUse) => {
         return paths;
       },
     };
+    const taskRetirementOwners: Parameters<typeof assertRepositoryTaskRetirement>[1] = {
+      events: eventStore,
+      registry,
+      assertNativeStopped: (task) => getCodexConversationStore().assertRepositoryTaskStopped(task),
+      protectedDirectories: [process.cwd()],
+    };
+    /** Ordinary chats keep their directory; only checkouts inside it retire. */
+    const ordinaryContentsRetirement = (claim: WorkspaceLifecycleClaim) => {
+      const [conversationId, ...others] = claim.resumeReferences;
+      const meta = conversationId ? eventStore.getSession(conversationId) : null;
+      if (others.length || !meta?.accountBinding || meta.ordinaryWorkspaceId !== claim.id)
+        return undefined;
+      const task = { conversationId, directory: claim.directory, binding: meta.accountBinding };
+      return () => assertOrdinaryTaskRetirement(claim.id, task, taskRetirementOwners);
+    };
     /** Owned tasks retire through their store with the same stopped-owner
      * authority as explicit chat removal. */
     const ownedTaskRetirement = (id: string) => {
@@ -1716,13 +1747,7 @@ checkPort(PORT).then(async (inUse) => {
               throw Error('Workspace account binding changed');
           },
           assertTaskStopped: (current) =>
-            assertRepositoryTaskRetirement(current, {
-              events: eventStore,
-              registry,
-              assertNativeStopped: (workspace) =>
-                getCodexConversationStore().assertRepositoryTaskStopped(workspace),
-              protectedDirectories: [process.cwd()],
-            }),
+            assertRepositoryTaskRetirement(current, taskRetirementOwners),
         });
     };
     const isWithin = (path: string, directory: string) => {
@@ -1761,6 +1786,7 @@ checkPort(PORT).then(async (inUse) => {
           },
           facts: retentionFacts,
           ownedRetirement: (claim) => ownedTaskRetirement(claim.id),
+          contentsRetirement: ordinaryContentsRetirement,
         });
         // Never sweep a tree that contains the running server.
         return targets.filter((target) => !isWithin(process.cwd(), target.directory));

@@ -20,13 +20,9 @@ export async function bootApp(options: {
   root.render(<BootStatus />);
   try {
     await options.hydrate();
-  } catch (cause: unknown) {
+  } catch {
+    // Chat storage reported this failure with its own code and keeps retrying.
     // Missing payloads retain the existing fail-closed draft/outbox recovery behavior.
-    console.warn('[mitzo] Chat storage startup unavailable', {
-      stage: 'hydrate',
-      code: 'chat_storage_unavailable',
-      exceptionType: cause instanceof DOMException ? cause.name : 'Error',
-    });
   }
   try {
     const { renderApp } = await options.loadApp();

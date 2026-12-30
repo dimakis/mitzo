@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rm } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
   GitRetirementError,
@@ -98,6 +98,36 @@ function helper(input: object): Promise<z.infer<typeof proofSchema>> {
 }
 const isSameIdentity = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) =>
   a.dev === b.dev && a.ino === b.ino;
+/** A recorded root identity, re-pinned to the volume's current device number.
+ * macOS numbers APFS volumes at mount time, so a restart changes `st_dev` while
+ * the inode and canonical path still name the same directory. Re-pinned only for
+ * that exact directory, on the same volume as its parent (never a mount point
+ * of another volume); anything else returns the record for the usual refusal. */
+export async function currentRootIdentity(
+  path: string,
+  recorded: Readonly<{ dev: number; ino: number }>,
+): Promise<{ dev: number; ino: number }> {
+  const kept = { dev: recorded.dev, ino: recorded.ino };
+  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (
+    !info ||
+    info.dev === recorded.dev ||
+    info.ino !== recorded.ino ||
+    !info.isDirectory() ||
+    info.isSymbolicLink() ||
+    (await realpath(path)) !== path ||
+    (await lstat(dirname(path))).dev !== info.dev
+  )
+    return kept;
+  return { dev: info.dev, ino: info.ino };
+}
+/** The same root across a device renumbering: see {@link currentRootIdentity}. */
+export const isSameRootAcrossRestart = (
+  a: Readonly<{ dev: number; ino: number }>,
+  b: Readonly<{ dev: number; ino: number }>,
+) => a.ino === b.ino;
 const inside = (path: string, root: string) => {
   const suffix = relative(root, path);
   return (
@@ -125,7 +155,9 @@ async function sourceIdentity(path: string, expected: WorkspaceRetirementOwner['
     info.dev !== expected.dev ||
     info.ino !== expected.ino
   )
-    throw Error('Workspace identity changed');
+    throw Object.assign(Error('Workspace identity changed'), {
+      code: 'workspace_identity_changed',
+    });
 }
 /** Open editor handles may still write into the retained original tree. Keep
  * those bytes and refuse automatic restoration of an older archive snapshot. */

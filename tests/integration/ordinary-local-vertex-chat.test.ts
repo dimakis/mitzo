@@ -2672,7 +2672,12 @@ it.each([
     vi.resetModules();
     const { ownedVertexRuntimeFixture } =
       await import('../../server/__tests__/fixtures/owned-local-vertex-runtime.js');
-    const f = await ownedVertexRuntimeFixture(cleanups, { chatRoute: true, personal });
+    // The retried source carries an image, so its synthetic model must accept images.
+    const f = await ownedVertexRuntimeFixture(cleanups, {
+      chatRoute: true,
+      personal,
+      imageInput: true,
+    });
     services.workspace = f.workspace;
     services.library = f.library;
     services.authId = f.auth.id;
