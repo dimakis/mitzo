@@ -19,6 +19,7 @@ function setup(
     | 'not_retryable'
     | 'confirmation_required' = 'queued',
   reattachResult: 'ready' | 'reattaching' | 'unavailable' = 'reattaching',
+  edit?: Parameters<typeof createCodexQueueRouter>[0]['edit'],
 ) {
   const cancel = vi.fn(() => result);
   const retry = vi.fn(async () => retryResult);
@@ -42,6 +43,7 @@ function setup(
       cancel,
       retry,
       reattach,
+      edit,
     }),
   );
   return { app, cancel, retry, reattach, auth };
@@ -193,4 +195,52 @@ it('requires exact recovery identity for authenticated capacity controls and hid
     .send({ recoveryId, sourceCommandId: 'source' })
     .expect(409);
   expect(JSON.stringify(response.body)).not.toMatch(/credential|sk-secret/);
+});
+
+it.each([
+  ['edited', 200, { ok: true, status: 'edited' }],
+  ['not_found', 404, { error: expect.any(String) }],
+  ['not_queued', 409, { code: 'command_not_queued', error: expect.any(String) }],
+  ['changed', 409, { code: 'command_changed', error: expect.any(String) }],
+  ['not_editable', 409, { code: 'command_not_editable', error: expect.any(String) }],
+] as const)('returns %s edit outcome', async (result, status, body) => {
+  const edit = vi.fn(() => result);
+  const { app, auth } = setup('cancelled', 'queued', 'reattaching', edit);
+  const change = { from: 'Old wording', text: 'New wording' };
+  const res = await request(app)
+    .post('/api/sessions/known/codex-queue/waiting/edit')
+    .set('X-Test-Verified', '1')
+    .send(change)
+    .expect(status);
+  expect(res.body).toEqual(body);
+  expect(edit).toHaveBeenCalledWith('known', binding, { commandId: 'waiting', ...change }, auth);
+});
+it('refuses an incomplete edit, and one for a queue without editing, before changing anything', async () => {
+  const edit = vi.fn(() => 'edited' as const);
+  const { app } = setup('cancelled', 'queued', 'reattaching', edit);
+  const url = '/api/sessions/known/codex-queue/waiting/edit';
+  for (const body of [{ text: 'New' }, { from: 'Old', text: '  ' }, { from: 'a', text: 'b', x: 1 }])
+    await request(app).post(url).send(body).expect(400);
+  await request(app)
+    .post('/api/sessions/unknown/codex-queue/waiting/edit')
+    .send({ from: 'a', text: 'b' })
+    .expect(404);
+  expect(edit).not.toHaveBeenCalled();
+  const unsupported = await request(setup().app)
+    .post(url)
+    .send({ from: 'a', text: 'b' })
+    .expect(409);
+  expect(unsupported.body.code).toBe('command_not_editable');
+});
+it('reports a failed edit as unconfirmed, never as refused', async () => {
+  const edit = vi.fn(() => {
+    throw Error('PRIVATE_STORE_FAILURE');
+  });
+  const { app } = setup('cancelled', 'queued', 'reattaching', edit);
+  const res = await request(app)
+    .post('/api/sessions/known/codex-queue/waiting/edit')
+    .send({ from: 'a', text: 'b' })
+    .expect(500);
+  expect(res.body).toMatchObject({ code: 'queued_edit_unconfirmed' });
+  expect(JSON.stringify(res.body)).not.toContain('PRIVATE_STORE_FAILURE');
 });

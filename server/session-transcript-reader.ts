@@ -107,7 +107,11 @@ export function createSessionTranscriptReader(read: Dependencies) {
       events,
       session?.initialPrompt ?? undefined,
       custody && command?.sessionId === sessionId && typeof command.payload.text === 'string'
-        ? { sessionId, commandId: custody.initialCommandId, text: command.payload.text }
+        ? {
+            sessionId,
+            commandId: custody.initialCommandId,
+            text: command.editedText ?? command.payload.text,
+          }
         : undefined,
     );
     return { events: restored.events, initialPrompt: identified ?? restored.initialPrompt };

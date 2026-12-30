@@ -1,5 +1,5 @@
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
-import type { EventStore } from './event-store.js';
+import { effectiveCommandPayload, type EventStore, type QueuedCommandEdit } from './event-store.js';
 import type { AuthSession } from './auth.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -63,7 +63,8 @@ export function readOwnedVertexRetrySource(
     sourceCommandId,
     childId,
     admission,
-    command,
+    // Try again repeats what ran, including an edit made while it waited.
+    command: { ...command, payload: effectiveCommandPayload(command) },
     settledFailure,
     requiresConfirmation: settledFailure && !refusedBeforeEffects,
     ...(refusal ? { refusal } : {}),
@@ -179,9 +180,11 @@ export function readOwnedVertexQueue(events: EventStore, sessionId: string, conn
 }
 export function readOwnedVertexQueueOverview(events: EventStore, sessionId: string) {
   return {
-    queued: events
-      .getPendingOrdinaryLocalVertexCommandIds(sessionId)
-      .map((id) => ({ id, preview: events.ordinaryCommandPreview(id, sessionId) ?? '' })),
+    queued: events.getPendingOrdinaryLocalVertexCommandIds(sessionId).map((id) => ({
+      id,
+      preview: events.ordinaryCommandPreview(id, sessionId) ?? '',
+      editable: events.isQueuedCommandEditable(sessionId, id),
+    })),
     cancelledIds: events.getCancelledOrdinaryLocalVertexCommandIds(sessionId),
     hasMore: false,
   };
@@ -231,6 +234,14 @@ export function cancelOwnedVertexQueuedCommand(
 ) {
   assertOwnedVertexQueueControl(events, sessionId, authorization);
   return events.cancelOrdinaryLocalVertexQueuedCommand(sessionId, commandId);
+}
+export function editOwnedVertexQueuedCommand(
+  events: EventStore,
+  edit: QueuedCommandEdit,
+  authorization?: AuthSession,
+) {
+  assertOwnedVertexQueueControl(events, edit.sessionId, authorization);
+  return events.editOrdinaryLocalVertexQueuedCommand(edit);
 }
 export function assertOwnedVertexQueueControl(
   events: EventStore,

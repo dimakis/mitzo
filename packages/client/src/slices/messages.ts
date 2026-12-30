@@ -158,6 +158,7 @@ type MessagesCoreAction =
       commandState: import('@mitzo/protocol').CommandState;
       behindTurn?: boolean;
     }
+  | { type: 'COMMAND_EDITED'; messageId: string; text: string; seq?: number }
 
   // v2 content events
   | { type: 'MESSAGE_START'; messageId: string; startedSeq?: number }
@@ -934,6 +935,24 @@ function reduceLegacyMessagesUnchecked(
           ),
         ),
       };
+    case 'COMMAND_EDITED':
+      return {
+        ...state,
+        messages: state.messages.map((message) =>
+          message.messageId === action.messageId &&
+          message.role === 'user' &&
+          !message.symposiumProvenance &&
+          (message.editedSeq ?? -1) < (action.seq ?? Infinity)
+            ? {
+                ...message,
+                ...(action.seq !== undefined ? { editedSeq: action.seq } : {}),
+                blocks: message.blocks.map((block) =>
+                  block.blockType === 'text' ? { ...block, content: action.text } : block,
+                ),
+              }
+            : message,
+        ),
+      };
     case 'REPLY_SOURCE': {
       const previous = state.replySources?.[action.messageId];
       if (previous && previous !== action.replyToMessageId)
@@ -1374,6 +1393,7 @@ function reduceLegacyMessagesUnchecked(
             (message.replyToMessageId !== existing.replyToMessageId ||
               message.commandState !== existing.commandState ||
               message.commandStateSeq !== existing.commandStateSeq ||
+              message.editedSeq !== existing.editedSeq ||
               message.agentMessageSeq !== existing.agentMessageSeq ||
               message.steersMessageId !== existing.steersMessageId ||
               JSON.stringify(message.inReplyTo) !== JSON.stringify(existing.inReplyTo))

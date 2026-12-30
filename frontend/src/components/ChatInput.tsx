@@ -676,6 +676,7 @@ function ChatInputContent({
   const [expanded, setExpanded] = useState(false);
   const [timerScope, setTimerScope] = useState<{ sessionId: string; prompt: string } | null>(null);
   const [queueEditorOpen, setQueueEditorOpen] = useState(false);
+  const [waitingEditorOpen, setWaitingEditorOpen] = useState(false);
   const [deliveryRevision, settleDelivery] = useState(0);
   const [queueBusy, setQueueBusy] = useState(false);
   const queueOperation = useRef<object | null>(null);
@@ -1681,13 +1682,18 @@ function ChatInputContent({
           <em>{voice.partialTranscript}</em>
         </div>
       )}
-      {(queuedMessages.length > 0 || waitingRows.length > 0 || queueEditorOpen) && (
+      {(queuedMessages.length > 0 ||
+        waitingRows.length > 0 ||
+        queueEditorOpen ||
+        waitingEditorOpen) && (
         <QueuedDraftTray
           key={`queued-drafts:${composerScope}`}
           queue={queuedMessages}
           waiting={waitingRows}
           cancellingWaiting={waitingPrompts?.cancelling}
           onCancelWaiting={waitingPrompts?.cancel}
+          onEditWaiting={waitingPrompts?.edit}
+          onWaitingEditorChange={setWaitingEditorOpen}
           paused={queuePaused}
           busy={queueBusy}
           running={running}

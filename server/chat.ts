@@ -3977,20 +3977,23 @@ async function _startChatInner(
               id,
               restagedPayload,
             );
-            const message =
-              id === initialMessageId
-                ? omitRestagedImages
-                  ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
-                  : fullPrompt
-                : omitRestagedImages
-                  ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
-                  : assemblePrompt(
-                      assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
-                      cwd,
-                      frozenPayload.images,
-                      undefined,
-                      undefined,
-                    );
+            // The text this start was called with may have waited behind older
+            // work and been reworded since; `frozenPayload` is what must run.
+            const asStarted =
+              id === initialMessageId && eventStore.getSendCommand(id)?.editedText === undefined;
+            const message = asStarted
+              ? omitRestagedImages
+                ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                : fullPrompt
+              : omitRestagedImages
+                ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                : assemblePrompt(
+                    assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
+                    cwd,
+                    frozenPayload.images,
+                    undefined,
+                    undefined,
+                  );
             session.model = _admission.selection.model;
             sdkTurnAttribution!.select(
               id,

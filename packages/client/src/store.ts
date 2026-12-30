@@ -490,6 +490,10 @@ export function mergeLiveWithDurable(
       (durable.commandStateSeq !== undefined && durable.commandStateSeq >= live.commandStateSeq))
       ? { commandState: durable.commandState, commandStateSeq: durable.commandStateSeq }
       : {}),
+    // Live content normally wins. A newer edit of a waiting prompt replaces it.
+    ...(durable.editedSeq !== undefined && durable.editedSeq > (live.editedSeq ?? -1)
+      ? { blocks: durable.blocks, editedSeq: durable.editedSeq }
+      : {}),
     // A prompt that waited moves to where its turn started; a snapshot read just
     // before that must not move it back.
     ...(durable.startedSeq !== undefined
@@ -1773,7 +1777,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
             .map((item) => item.action);
           const replayedIds = new Set(
             liveActions.flatMap((action) =>
-              !['COMMAND_STATE', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(action.type) &&
+              !['COMMAND_STATE', 'COMMAND_EDITED', 'REPLY_SOURCE', 'MESSAGE_REPLY'].includes(
+                action.type,
+              ) &&
               'messageId' in action &&
               typeof action.messageId === 'string'
                 ? [messageIdentity(action.messageId, action.symposiumProvenance)]

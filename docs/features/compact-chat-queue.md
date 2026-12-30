@@ -66,8 +66,28 @@ Dimitri approved this layout on 30 December 2026; the design ledger records it a
   holds a prompt that is stored as queued, it returns to the transcript.
 - Timer, PR-wake and peer prompts keep their existing transcript rows.
 
-Editing a prompt the server already holds is a follow-up. It needs an atomic
-replace against the turn starting, so a prompt can never run in its old wording.
+## Editing a waiting prompt (30 December 2026)
+
+Dimitri's approval of the layout above names this as its follow-up. Tapping a
+waiting prompt opens the same inline editor as a draft held on the device.
+
+- An edit changes only the text. The prompt keeps its ID, place in line,
+  attachments and reply.
+- The edit and the turn start take the same database lock, so exactly one wins.
+  An accepted edit is what runs. Once the turn starts, the edit is refused, the
+  screen says so, and the typed text stays in the editor.
+- The original admission is never rewritten, because resends and recovery compare
+  against it. `send_commands.edited_text` holds the latest wording, and
+  `effectiveCommandPayload` gives what runs. A queued Codex row takes the edit as
+  it is claimed and keeps `original_input` for a late resend.
+- The stored message carries the new wording for history and search. The
+  `ordinary_command_edited` event updates open devices and cached transcripts.
+- Each save names the wording it replaces. If another device changed the prompt
+  first, the save is refused once and a second save replaces that version.
+- A lost reply is shown as unconfirmed. Saving the same text again is safe.
+- Skill commands, prompts with attached context files, and timer, PR-wake and
+  peer prompts cannot be edited. OpenShell Codex, Responses and Gemini chats do
+  not offer it yet. Those rows still open in full and can be cancelled.
 
 The implementation reuses UiIcon, MotionPresence, semantic theme roles, shared
 spacing/type/control tokens and the existing IndexedDB-backed queue. Storage flush

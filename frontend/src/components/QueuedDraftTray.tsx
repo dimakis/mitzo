@@ -3,8 +3,8 @@ import type { QueuedMessage } from '../hooks/useQueuedMessages';
 import { chatStorage } from '../lib/large-chat-storage';
 import { MotionPresence } from './MotionPresence';
 import { UiIcon } from './UiIcon';
-import { WaitingPromptRows } from './WaitingPromptRows';
-import type { WaitingPrompt } from '../hooks/useWaitingPrompts';
+import { WaitingPromptRows, type WaitingEdit } from './WaitingPromptRows';
+import type { WaitingPrompt, WaitingPrompts } from '../hooks/useWaitingPrompts';
 import './QueuedDraftTray.css';
 
 type Props = {
@@ -13,6 +13,10 @@ type Props = {
   waiting?: WaitingPrompt[];
   cancellingWaiting?: string | null;
   onCancelWaiting?(id: string): void;
+  onEditWaiting?: WaitingPrompts['edit'];
+  /** Keeps the tray mounted while a waiting prompt is edited. Unlike
+   * `onEditingChange` it does not hold this device's queue. */
+  onWaitingEditorChange?(open: boolean): void;
   paused: boolean;
   busy: boolean;
   running: boolean;
@@ -42,6 +46,8 @@ export function QueuedDraftTray({
   waiting = NO_WAITING,
   cancellingWaiting,
   onCancelWaiting,
+  onEditWaiting,
+  onWaitingEditorChange,
   paused,
   busy,
   running,
@@ -59,6 +65,7 @@ export function QueuedDraftTray({
   const [expanded, setExpanded] = useState(true);
   const [reordering, setReordering] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [waitingEdit, setWaitingEdit] = useState<WaitingEdit | null>(null);
   const [error, setError] = useState('');
   const [moving, setMoving] = useState(false);
   const [orderError, setOrderError] = useState(false);
@@ -81,6 +88,11 @@ export function QueuedDraftTray({
     onEditingChange(editing);
     return () => onEditingChange(false);
   }, [editing, onEditingChange]);
+  const editingWaiting = !!waitingEdit;
+  useEffect(() => {
+    onWaitingEditorChange?.(editingWaiting);
+    return () => onWaitingEditorChange?.(false);
+  }, [editingWaiting, onWaitingEditorChange]);
   const editIndex = editor
     ? queue.findIndex((item, index) =>
         editor.id ? item.queueEntryId === editor.id : index === editor.index,
@@ -213,7 +225,7 @@ export function QueuedDraftTray({
         setError('Could not save this queued prompt. Your edits are kept.');
     }
   };
-  if (!queue.length && !waiting.length && !editor && !orderError) return null;
+  if (!queue.length && !waiting.length && !editor && !waitingEdit && !orderError) return null;
   const ahead = waiting.length;
   return (
     <section role="region" className="queued-draft-tray" aria-label="Up next">
@@ -269,13 +281,18 @@ export function QueuedDraftTray({
       <MotionPresence open={expanded} kind="disclosure" appear={false}>
         <div id={id}>
           <ol
-            className={'queued-draft-list' + (editor ? ' queued-draft-list--editing' : '')}
+            className={
+              'queued-draft-list' + (editor || waitingEdit ? ' queued-draft-list--editing' : '')
+            }
             aria-label="Messages in dispatch order"
           >
             <WaitingPromptRows
               prompts={waiting}
               cancelling={cancellingWaiting}
               onCancel={onCancelWaiting}
+              onEdit={onEditWaiting}
+              edit={waitingEdit}
+              onEditChange={setWaitingEdit}
             />
             {queue.map((message, index) => {
               const number = ahead + index + 1;

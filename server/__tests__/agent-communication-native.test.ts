@@ -42,6 +42,8 @@ import {
 } from '../native-host-tool-context.js';
 import { bindAgentToolSelection } from '../agent-tool-selection.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
+import type { Database } from 'better-sqlite3';
+import { editCodexQueuedCommand, editedCodexCommand } from '../codex-chat-session.js';
 import { EventStore } from '../event-store.js';
 import { retainTelosWorkRoleContext } from '../telos-work-role-context.js';
 import { observeWorkConversation } from '../telos-work-observation.js';
@@ -1056,6 +1058,8 @@ async function fixture(
           beforeThreadInitialization: (store) => dispatch.admission.persistCustody(store),
           beforeEnqueue: (input) => dispatch.admission.assertBeforeEnqueue(input),
           canClaimCommand: (id) => dispatch.admission.canClaimCommand(id),
+          editedCommand: (command) => editedCodexCommand(f.events, sessionId, command),
+          withQueueMutation: (operation) => dispatch.admission.withQueueMutation(operation),
           onProviderDispatch: (id) => dispatch.admission.assertBeforeDispatch(id),
           assertSteeringCurrent: () => {
             dispatch.admission.assertCurrentSync();
@@ -1233,6 +1237,7 @@ async function fixture(
       requests,
       rpc: selected.rpc,
       initial,
+      request: selected.request,
       async call(
         input: Record<string, unknown>,
         override?: Record<string, unknown>,
@@ -1810,16 +1815,8 @@ it('rechecks a queued message grant at provider dispatch after the sending tool 
   expect(f.b.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
 }, 20000);
 
-it('refuses a retained peer queue after captureResume loses its live permission fence', async () => {
-  const f = await fixture();
-  const sent = await f.a.call({
-    operation: 'send',
-    requestId: randomUUID(),
-    recipientConversationId: f.b.sessionId,
-    text: 'A retained queue is not fresh peer consent.',
-  });
-  expect(sent.value.status).toBe('queued');
-  f.b.conversation.close();
+/** Reopen chat b from its saved custody, as a new send does after its owner closed. */
+async function captureResumed(f: Awaited<ReturnType<typeof fixture>>, authSessionId: string) {
   const { OwnedLocalCodexChatAdmission } = await import('../owned-local-codex-chat-admission.js');
   const { OwnedCodexLifecycleBridge } = await import('../owned-codex-lifecycle-bridge.js');
   const first = f.b.initial;
@@ -1852,10 +1849,24 @@ it('refuses a retained peer queue after captureResume loses its live permission 
     expected: first.expected,
     lease: first.lease,
     bridge: new OwnedCodexLifecycleBridge(() => first.lease),
-    authSessionId: f.auth.id,
+    authSessionId,
     nativeStore: f.native,
     custody: f.native.readHostCustody(f.b.sessionId, first.lease.binding)!,
   });
+  return { resumed, resumeId, first };
+}
+
+it('refuses a retained peer queue after captureResume loses its live permission fence', async () => {
+  const f = await fixture();
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'A retained queue is not fresh peer consent.',
+  });
+  expect(sent.value.status).toBe('queued');
+  f.b.conversation.close();
+  const { resumed, resumeId, first } = await captureResumed(f, f.auth.id);
   resumed.assertOptions({
     conversationId: f.b.sessionId,
     messageId: resumeId,
@@ -2621,6 +2632,101 @@ it.each(['async-resolve', 'async-reject', 'value', 'cloned-labels'] as const)(
     expect(observe).not.toHaveBeenCalled();
     expect(f.permissions).toHaveLength(0);
     expect(f.a.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+  },
+  20000,
+);
+
+/** Chat b runs its first turn; one more operator prompt waits behind it. */
+async function waitingPrompt() {
+  const f = await fixture();
+  const { sessionId, initial, driver } = f.b;
+  const account = initial.lease.binding;
+  const send = {
+    ...f.b.request,
+    clientMsgId: randomUUID(),
+    payload: { text: 'Original wording' },
+  };
+  await driver.admitContinuation(send);
+  f.f.events.append(sessionId, 'user_message', {
+    v: 2,
+    messageId: send.clientMsgId,
+    text: send.payload.text,
+  });
+  const edit = (text: string, from: string = send.payload.text) =>
+    editCodexQueuedCommand(
+      f.f.events,
+      account,
+      { sessionId, commandId: send.clientMsgId, from, text },
+      f.native,
+    );
+  const status = () => f.native.commandStatus(sessionId, account, send.clientMsgId);
+  const turns = () =>
+    f.b.requests
+      .filter(({ method }) => method === 'turn/start')
+      .map(({ params }) => JSON.stringify(params));
+  expect(status()).toBe('queued');
+  return { ...f, send, account, sessionId, driver, edit, status, turns };
+}
+
+it('runs an edited waiting Codex prompt once in its new wording, also when the original send is repeated', async () => {
+  const f = await waitingPrompt();
+  expect(f.edit('Edited wording')).toEqual({ status: 'edited', seq: expect.any(Number) });
+  expect(f.edit('Another device', 'Original wording')).toEqual({ status: 'changed' });
+  // The phone lost the first receipt and sends the same command again.
+  await f.driver.admitContinuation(f.send);
+  await f.b.complete();
+  await vi.waitFor(() => expect(f.turns()).toHaveLength(2));
+  expect(f.turns()[1]).toContain('Edited wording');
+  expect(f.turns()[1]).not.toContain('Original wording');
+  // Started: the edit is refused and cannot change the record of what ran.
+  expect(f.edit('Too late', 'Edited wording')).toEqual({ status: 'not_queued' });
+  await f.driver.admitContinuation(f.send);
+  await f.b.complete();
+  expect(f.status()).toBe('completed');
+  expect(f.turns()).toHaveLength(2);
+}, 20000);
+
+it('refuses a Codex edit that lands as the turn starts', async () => {
+  const f = await waitingPrompt();
+  const claim = f.native.claimNext.bind(f.native);
+  const edits: unknown[] = [];
+  vi.spyOn(f.native, 'claimNext').mockImplementation((...args) => {
+    const command = claim(...args);
+    if (command?.id === f.send.clientMsgId) edits.push(f.edit('Too late'));
+    return command;
+  });
+  await f.b.complete();
+  await vi.waitFor(() => expect(f.turns()).toHaveLength(2));
+  expect(edits).toEqual([{ status: 'not_queued' }]);
+  expect(f.turns()[1]).toContain('Original wording');
+}, 20000);
+
+it.each([
+  ['still waiting', false],
+  // A start that failed before the provider was reached waits again.
+  ['returned to the queue after a failed start', true],
+])(
+  'reopens a Codex chat with an edited prompt %s',
+  async (_case, claimed) => {
+    const f = await waitingPrompt();
+    f.edit('Edited wording');
+    f.b.conversation.close();
+    if (claimed)
+      // The claim stored the edit as the input, then the row went back in line.
+      (f.native as unknown as { db: Database }).db
+        .prepare(
+          "UPDATE codex_commands SET original_input=input,input=json_set(input,'$.prompt','Edited wording') WHERE id=?",
+        )
+        .run(f.send.clientMsgId);
+    const { resumed } = await captureResumed(f, f.auth.id);
+    expect(resumed.canClaimCommand(f.send.clientMsgId)).toBe(true);
+    // Either way the reopened chat runs the edited wording.
+    const queued = f.native
+      .commands(f.sessionId, f.account)
+      .find(({ id }) => id === f.send.clientMsgId)!;
+    const next = editedCodexCommand(f.f.events, f.sessionId, queued) ?? queued;
+    expect(next.prompt).toBe('Edited wording');
+    expect(queued.status).toBe('queued');
   },
   20000,
 );

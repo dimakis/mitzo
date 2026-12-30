@@ -10,9 +10,11 @@ import {
 import { randomUUID } from 'node:crypto';
 import { replayEventsToMessages } from '../conversation-transcript.js';
 import type { OrdinarySdkCommandToolAuthority } from '../ordinary-local-vertex-sdk-query.js';
+import { createSessionEventCache } from '../session-event-cache.js';
 import {
   ordinarySdkRetryCommandId,
   readOwnedVertexQueue,
+  readOwnedVertexQueueOverview,
   readOwnedVertexRetrySource,
 } from '../ordinary-local-vertex-queue.js';
 const stores: EventStore[] = [];
@@ -1090,4 +1092,144 @@ it('keeps admission and dispatch when the queued display state cannot be saved',
   append.mockRestore();
   expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
   expect(commandStates(f.store)).toEqual([]);
+});
+
+/** "first" runs; "second" waits behind it with its message stored, as a send does. */
+async function waitingSecond(recordEvidence = false, text = 'second') {
+  const f = setup(undefined, recordEvidence);
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, {
+    ...command('second'),
+    payload: { text, images: ['kept'] },
+  });
+  f.store.append('session', 'user_message', { v: 2, messageId: 'second', text });
+  await f.owner.enqueue('second');
+  f.store.claimOrdinaryLocalVertexCommandDispatch('second');
+  f.store.completeOrdinaryLocalVertexCommand('second');
+  const edit = (text: string, from = 'second') =>
+    f.store.editOrdinaryLocalVertexQueuedCommand({
+      sessionId: 'session',
+      commandId: 'second',
+      from,
+      text,
+    });
+  const shown = () =>
+    replayEventsToMessages(f.store.getSessionEvents('session'))
+      .find((row) => row.messageId === 'second')
+      ?.blocks.map(({ content }) => content);
+  const ran = () =>
+    f.query.push.mock.calls.map(([id, , payload]) => [id, (payload as { text: string }).text]);
+  return { ...f, edit, shown, ran };
+}
+it('runs an edited waiting prompt once, in its new wording, with everything else it was sent with', async () => {
+  const f = await waitingSecond();
+  expect(f.edit('second, reworded')).toEqual({ status: 'edited', seq: expect.any(Number) });
+  // Saving again after a lost reply is already done and changes nothing.
+  expect(f.edit('second, reworded')).toEqual({ status: 'edited' });
+  expect(readOwnedVertexQueueOverview(f.store, 'session').queued).toEqual([
+    { id: 'second', preview: 'second, reworded', editable: true },
+  ]);
+  expect(f.shown()).toEqual(['second, reworded']);
+  await f.owner.complete('first');
+  expect(f.ran()).toEqual([
+    ['first', 'first'],
+    ['second', 'second, reworded'],
+  ]);
+  expect(f.query.push.mock.calls[1]![2]).toMatchObject({ images: ['kept'] });
+  // The admission a late resend is compared with is untouched.
+  expect(f.store.getSendCommand('second')?.payload.text).toBe('second');
+});
+it('settles an edit against the turn starting: once started it is refused and the old wording runs once', async () => {
+  const f = await waitingSecond();
+  const edits: unknown[] = [];
+  const begin = f.store.beginOrdinaryLocalVertexCommandExecution.bind(f.store);
+  vi.spyOn(f.store, 'beginOrdinaryLocalVertexCommandExecution').mockImplementation(
+    (id, commandId) => {
+      const execution = begin(id, commandId);
+      // The operator's save lands in the same instant the turn starts.
+      edits.push(f.edit('too late'));
+      return execution;
+    },
+  );
+  await f.owner.complete('first');
+  expect(edits).toEqual([{ status: 'not_queued' }]);
+  expect(f.ran().slice(1)).toEqual([['second', 'second']]);
+  expect(f.shown()).toEqual(['second']);
+});
+it('runs the new wording when the edit lands during the last authority check before the start', async () => {
+  const f = await waitingSecond();
+  const edits: unknown[] = [];
+  let checks = 0;
+  // Every await before the start gives an edit a chance to land. Whichever one
+  // it uses, the prompt runs exactly once in the wording the edit reported.
+  f.assertCurrent.mockImplementation(async () => {
+    checks += 1;
+    if (!f.store.getExecutionAdmission('session', 'second'))
+      edits.push(f.edit(`attempt ${checks}`, checks === 1 ? 'second' : `attempt ${checks - 1}`));
+  });
+  await f.owner.complete('first');
+  expect(edits.length).toBeGreaterThan(0);
+  expect(edits).toEqual(edits.map(() => ({ status: 'edited', seq: expect.any(Number) })));
+  expect(f.ran().slice(1)).toEqual([['second', `attempt ${edits.length}`]]);
+  expect(f.shown()).toEqual([`attempt ${edits.length}`]);
+});
+it('keeps an edit through a server restart, and never overwrites another device', async () => {
+  const f = await waitingSecond();
+  f.edit('second, from the phone');
+  expect(f.edit('second, from the laptop')).toEqual({ status: 'changed' });
+  await f.owner.complete('first', false, undefined, { dispatchSuccessor: false });
+  await f.restart().enqueue('second');
+  expect(f.ran().slice(1)).toEqual([['second', 'second, from the phone']]);
+});
+it('repeats the edited wording when the failed turn is tried again', async () => {
+  const f = await waitingSecond(true);
+  f.edit('second, reworded');
+  f.owner.inputObserved('first-input');
+  await f.owner.resultObserved('first-input');
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input', true);
+  expect(readOwnedVertexRetrySource(f.store, 'session')?.command.payload.text).toBe(
+    'second, reworded',
+  );
+});
+it('shows the new wording from a transcript read that began before the edit', async () => {
+  const f = await waitingSecond();
+  const cache = createSessionEventCache(f.store);
+  const read = async () =>
+    replayEventsToMessages(await cache.read('session')).find((row) => row.messageId === 'second');
+  expect((await read())?.blocks[0]?.content).toBe('second');
+  const { seq } = f.edit('second, reworded') as { seq: number };
+  expect(await read()).toMatchObject({
+    editedSeq: seq,
+    blocks: [{ content: 'second, reworded' }],
+  });
+});
+it.each([
+  ['a command', '/review', 'second'],
+  ['nothing', '   ', 'second'],
+])('never turns a waiting prompt into %s', async (_case, text) => {
+  const f = await waitingSecond();
+  expect(f.edit(text)).toEqual({ status: 'not_editable' });
+  await f.owner.complete('first');
+  expect(f.ran().slice(1)).toEqual([['second', 'second']]);
+});
+it('leaves skill commands, peer messages, timers and attached context as they were sent', async () => {
+  const skill = await waitingSecond(false, '/review');
+  expect(skill.edit('something else', '/review')).toEqual({ status: 'not_editable' });
+  const envelope =
+    'The user has attached the following reference files for this message.\n' +
+    'Use them to inform your response.\n\n' +
+    '<context name="a" source="a">\nA\n</context>\n\n---CONTEXT_END---\nsecond';
+  const attached = await waitingSecond(false, envelope);
+  const automated = setup();
+  await automated.owner.enqueue('first');
+  automated.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('session-prompt:1'));
+  for (const [store, id, editable] of [
+    [skill.store, 'second', false],
+    [automated.store, 'session-prompt:1', false],
+    [attached.store, 'second', false],
+  ] as const)
+    expect(store.isQueuedCommandEditable('session', id)).toBe(editable);
+  expect(skill.store.isQueuedCommandEditable('another-session', 'second')).toBe(false);
+  expect(skill.edit('x', 'y')).toEqual({ status: 'not_editable' });
 });

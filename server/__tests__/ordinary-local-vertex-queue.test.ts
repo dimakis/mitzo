@@ -8,6 +8,7 @@ import type { AuthSession } from '../auth.js';
 import {
   assertOwnedVertexQueueControl,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
 } from '../ordinary-local-vertex-queue.js';
@@ -76,14 +77,19 @@ it('guards cold Claude queue cancellation with original signed custody and retai
   owner.close();
   const id = f.reservation.conversationId;
   expect(() => assertOwnedVertexQueueControl(f.events, id, f.auth)).not.toThrow();
-  for (const auth of [undefined, { ...f.auth, id: 'foreign' }, { ...f.auth, expiresAt: 0 }])
+  const edit = { sessionId: id, commandId: 'queued', from: 'Original saved work', text: 'Changed' };
+  for (const auth of [undefined, { ...f.auth, id: 'foreign' }, { ...f.auth, expiresAt: 0 }]) {
     expect(() => cancelOwnedVertexQueuedCommand(f.events, id, 'queued', auth)).toThrow();
+    expect(() => editOwnedVertexQueuedCommand(f.events, edit, auth)).toThrow();
+  }
   state.revoked = true;
   expect(() => cancelOwnedVertexQueuedCommand(f.events, id, 'queued', f.auth)).toThrow();
+  expect(() => editOwnedVertexQueuedCommand(f.events, edit, f.auth)).toThrow();
   state.revoked = false;
   expect(readOwnedVertexQueueOverview(f.events, id).queued).toContainEqual({
     id: 'queued',
     preview: 'Original saved work',
+    editable: true,
   });
   expect(f.events.getSendCommand('queued')?.error).toBeNull();
   expect(cancelOwnedVertexQueuedCommand(f.events, id, 'queued', f.auth)).toBe('cancelled');
