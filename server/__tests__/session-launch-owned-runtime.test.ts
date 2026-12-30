@@ -121,6 +121,7 @@ it.each([
   'after-reservation',
   'before-dispatch',
   'remove-prepared',
+  'disk-runs-out',
 ] as const)(
   'starts or resumes real ordinary ownership exactly once after %s',
   async (stage) => {
@@ -181,6 +182,8 @@ it.each([
       .spyOn(native.CodexAppServerClient, 'launchIsolated')
       .mockImplementation((_home, _env, callbacks) => {
         lifecycle = callbacks;
+        // Each launch gets a transport of its own to close.
+        closed = false;
         return f.first.rpc as unknown as ReturnType<
           typeof native.CodexAppServerClient.launchIsolated
         >;
@@ -258,6 +261,63 @@ it.each([
     try {
       expect(launch).not.toHaveBeenCalled();
       let created: Awaited<ReturnType<typeof service.approve>>;
+      if (stage === 'disk-runs-out') {
+        const assertSpace = port.assertSpace.bind(port);
+        // Space is there at the preflight and gone at the workspace claim.
+        vi.spyOn(port, 'assertSpace').mockImplementationOnce(async (configuration) => {
+          await assertSpace(configuration);
+          vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+        });
+        const asOperator = <T>(action: (current: typeof authority) => Promise<T>) =>
+          withAgentLibraryRecoveryAuthorization(f.auth, async (operatorConnectionId) =>
+            action({ ...authority, operatorConnectionId: operatorConnectionId! }),
+          );
+        const stopped = await asOperator((current) =>
+          service.approve(proposal.proposalId, 'user', edits, proposal.revision, current),
+        );
+        const advice =
+          /^Not enough disk: .* GB free, need 99999999 GB\. Nothing ran, and this request cannot be resumed\..*start it again as a new request\.$/;
+        expect(stopped.state).toBe('failed');
+        expect(stopped.error).toMatch(advice);
+        expect(
+          f.first.rpc.request.mock.calls.filter(([method]) => method === 'turn/start'),
+        ).toHaveLength(0);
+        // The card reads the same on its next refresh, and is not resumable.
+        const refreshed = await asOperator((current) =>
+          service.refresh(proposal.proposalId, 'user', current),
+        );
+        expect(refreshed).toEqual(stopped);
+        await expect(
+          asOperator((current) =>
+            service.resume(proposal.proposalId, 'user', refreshed.revision, current),
+          ),
+        ).rejects.toThrow(/Startup changed/);
+        // The advised next step, once there is space again.
+        vi.stubEnv('MITZO_DISK_FLOOR_GB', undefined);
+        const again = store.propose({
+          operatorId: 'user',
+          sourceSessionId: f.first.receipt.sessionId,
+          requestId: randomUUID(),
+          ...edits,
+        });
+        const restarted = await asOperator((current) =>
+          service.approve(again.proposalId, 'user', edits, again.revision, current),
+        );
+        childId = restarted.childSessionId;
+        expect(childId).not.toBe(stopped.childSessionId);
+        expect(restarted.state, restarted.error).toMatch(/created|running/);
+        await vi.waitFor(() =>
+          expect(
+            f.first.rpc.request.mock.calls.filter(([method]) => method === 'turn/start'),
+          ).toHaveLength(1),
+        );
+        expect((await service.refresh(again.proposalId, 'user', authority)).state).toBe('running');
+        // The refused command stays retained and was never dispatched.
+        expect(chat.eventStore.getOrdinaryCommandAdmission(stopped.commandId!)?.state).toBe(
+          'uncertain',
+        );
+        return;
+      }
       if (stage === 'before-reservation') {
         store.approve(proposal.proposalId, 'user', edits, proposal.revision);
         store.claimStart(proposal.proposalId);

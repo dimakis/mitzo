@@ -37,15 +37,21 @@ looks like a broken chat:
   whose first command never started reads as an empty chat with that failure,
   not "Could not load this conversation".
 - **A refused launch:** a StartSession, worker or reviewer card stays pending with
-  "Not enough disk: N GB free, need 20 GB" and can be approved again once there is space. If space
-  runs out while a launch is starting, it stays unconfirmed (it may have reserved
-  something) but names the disk; resume it instead of proposing a replacement. The
-  first case is logged once, as the warning `Session launch request refused`; the
-  second as `Session launch failed` with `runtimeFailureCode`. The check uses the
-  volume of the task root the launch allocates in. On 23 December 2026
-  such refusals only read "Launch acknowledgement is unavailable".
+  "Not enough disk: N GB free, need 20 GB" and can be approved again once there is
+  space. An auto-started reviewer has no card: it is cancelled and its proposer is told.
+  If space runs out while a launch is starting, the card names the disk and keeps that
+  reason when it refreshes. Where the records show the first command was retained but
+  its workspace was never claimed, the launch is failed: nothing ran and it cannot be
+  resumed (that command is never dispatched again), so start it again as a new request.
+  The empty child chat it made stays unused. Otherwise the launch stays unconfirmed
+  (it may have reserved something): resume it instead of proposing a replacement. A
+  refusal before allocation is logged once, as the warning `Session launch request
+refused`; one during startup as `Session launch failed` with `runtimeFailureCode`.
+  The check uses the volume of the task root the launch allocates in. On 23 December
+  2026 such refusals only read "Launch acknowledgement is unavailable".
 - **Needs you, early:** below `MITZO_DISK_WARN_GB` (default twice the floor, `0`
-  disables) one `disk:low` item warns before anything is refused.
+  disables) one `disk:low` item warns before anything is refused. It clears only once
+  free space is 10% above that level, so it does not come and go around it.
 - **Needs you:** one `disk` item (`disk:below-floor`) leads the list in both
   seat scopes while below the floor. Without a seat, the Inbox fallback adds the
   same row from the live reading.

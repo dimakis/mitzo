@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { diskNotice } from '@mitzo/protocol';
 import {
   DiskSpaceFloorError,
   readRetentionJournal,
@@ -47,11 +48,37 @@ describe('free-space floor', () => {
     expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '60' })).toBe(60 * GiB);
     expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '0' })).toBe(0);
     expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: 'x' })).toBe(40 * GiB);
-    const space = () => ({ freeBytes: 31 * GiB, totalBytes: 926 * GiB });
-    expect(currentDiskFloor({ path: '/volume', space, env: {} })).toMatchObject({
+    expect(
+      currentDiskFloor({
+        path: '/unwarned',
+        space: () => ({ freeBytes: 41 * GiB, totalBytes: 926 * GiB }),
+        env: {},
+      }),
+    ).toMatchObject({
       belowFloor: false,
       warnBytes: 40 * GiB,
     });
+  });
+
+  it('keeps a raised warning until space is clearly back, so it does not come and go', () => {
+    const read = (gib: number) =>
+      diskNotice(
+        currentDiskFloor({
+          path: '/hovering',
+          space: () => ({ freeBytes: gib * GiB, totalBytes: 926 * GiB }),
+          env: {},
+        })!,
+      )?.id ?? null;
+    // Warns under 40 GiB and, once warned, clears only from 44 GiB.
+    expect([41, 39, 40, 43, 39, 44, 41].map(read)).toEqual([
+      null,
+      'disk:low',
+      'disk:low',
+      'disk:low',
+      'disk:low',
+      null,
+      null,
+    ]);
   });
 
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {

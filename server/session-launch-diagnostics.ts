@@ -11,7 +11,13 @@ export function sessionLaunchFailureCause(proposalId: string): Error | undefined
 }
 export function recordSessionLaunchFailure(
   record: RetainedSessionLaunch,
-  stage: 'preflight' | 'start' | 'resume' | 'create_assignment' | 'release_reservation',
+  stage:
+    | 'preflight'
+    | 'start'
+    | 'resume'
+    | 'prove_not_started'
+    | 'create_assignment'
+    | 'release_reservation',
   cause: unknown,
 ) {
   const code = `session_launch_${stage}_failed`;

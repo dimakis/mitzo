@@ -137,13 +137,37 @@ it('refuses a launch below the disk floor before allocation and keeps it approva
   expect(sessionLaunchFailureCause(f.record.proposalId)).toBeUndefined();
   expect((await approve()).state).toBe('running');
 });
-it('names the disk when space runs out during startup, without calling it not started', async () => {
+it.each([
+  ['the port cannot prove it', undefined],
+  ['the records do not prove it', async () => false],
+  [
+    'the proof cannot be read',
+    async () => {
+      throw Error('unreadable');
+    },
+  ],
+])('keeps the disk reason and a working resume after a refresh when %s', async (_name, proof) => {
   const f = fixture();
-  vi.mocked(f.port.start).mockRejectedValue(new Error('wrapped', { cause: noSpace() }));
+  f.port.stoppedBeforeWork = proof;
+  f.port.canResume = vi.fn(async () => {});
+  f.port.resume = vi.fn(async (_record, _authority, prepared) => {
+    prepared('child', 'preparation');
+  });
+  vi.mocked(f.port.start).mockImplementation(async (_record, _authority, prepared) => {
+    prepared('child', 'preparation');
+    throw new Error('wrapped', { cause: noSpace() });
+  });
+  vi.mocked(f.port.inspect).mockResolvedValue({ accepted: false, uncertain: true });
   const record = await f.service.approve(f.record.proposalId, 'user', edits, 1, f.authority);
   expect(record.state).toBe('uncertain');
   expect(record.error).toMatch(/^Not enough disk: 19 GB free, need 20 GB\..*resume this request/);
   expect(record.error).not.toMatch(/acknowledgement|Nothing was started/);
+  const refreshed = await f.service.refresh(f.record.proposalId, 'user', f.authority);
+  expect(refreshed).toEqual(record);
+  vi.mocked(f.port.inspect).mockResolvedValue({ accepted: true });
+  await f.service.resume(f.record.proposalId, 'user', refreshed.revision, f.authority);
+  expect(f.port.resume).toHaveBeenCalledOnce();
+  expect((await f.service.refresh(f.record.proposalId, 'user', f.authority)).state).toBe('running');
 });
 it('reconciles a lost acknowledgement from authoritative command receipts without replay', async () => {
   const f = fixture();

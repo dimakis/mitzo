@@ -791,6 +791,25 @@ export function createSessionLaunchPort(): SessionLaunchPort {
       await assertResumeAbsent(record, authority);
       return launch(record, authority, onPrepared, true);
     },
+    async stoppedBeforeWork(record) {
+      if (!record.allocationId || !record.commandId) return false;
+      const { eventStore } = await import('./chat.js');
+      // An admitted command is never dispatched a second time, and no provider
+      // runs before its workspace is claimed: together they mean nothing ran.
+      if (eventStore.getOrdinaryCommandAdmission(record.commandId)?.state !== 'uncertain')
+        return false;
+      const owners = await import('./repository-workspace-runtime.js');
+      // The owner each engine allocates through (see prepare*LaunchChild).
+      const workspace =
+        launchHarnessFor(record.configuration) === 'claude-sdk'
+          ? owners
+              .getLocalRepositoryWorkspaces()
+              .get(sessionLaunchRepositoryWorkspaceId(record.allocationId))
+          : owners
+              .getOrdinaryWorkspaces(true)
+              .getOrdinaryWorkspaceForOperation(record.allocationId);
+      return workspace?.state === 'reserved';
+    },
     async inspect(record, authority) {
       authority.assertCurrent();
       authority.signal.throwIfAborted();

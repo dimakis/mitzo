@@ -52,6 +52,9 @@ export interface SessionLaunchPort {
     childSessionId?: string;
     preparationId?: string;
   }>;
+  /** True only when retained records prove nothing ran and that this request
+   * cannot be resumed, so asking again cannot run the work twice. */
+  stoppedBeforeWork?(record: RetainedSessionLaunch): Promise<boolean>;
 }
 export interface TelosSessionAssignmentReceipt {
   state: 'assigned';
@@ -121,6 +124,12 @@ export class SessionLaunchService {
       receipt.preparationId,
     );
   }
+  /** A read that learns nothing new keeps the reason the launch already gave. */
+  private unconfirmed(id: string, owner: string, reason: string) {
+    const record = this.store.get(id, owner);
+    if (record.state === 'uncertain' && record.error) return record;
+    return this.store.fail(id, reason, true);
+  }
   async refresh(id: string, owner: string, authority: SessionLaunchAuthority) {
     authority.assertCurrent();
     authority.signal.throwIfAborted();
@@ -143,10 +152,10 @@ export class SessionLaunchService {
       }
       authority.assertCurrent();
       authority.signal.throwIfAborted();
-      return this.store.fail(
+      return this.unconfirmed(
         id,
+        owner,
         `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`,
-        true,
       );
     }
     const observed = await this.port.inspect(record, authority);
@@ -156,10 +165,10 @@ export class SessionLaunchService {
       this.store.markPrepared(id, observed.childSessionId, observed.preparationId);
     if (observed.accepted) return this.store.markRunning(id);
     if (observed.uncertain)
-      return this.store.fail(
+      return this.unconfirmed(
         id,
+        owner,
         'Startup has no confirmed ordinary command receipt. Its retained allocation must be reconciled before another launch.',
-        true,
       );
     return this.store.get(id, owner);
   }
@@ -234,7 +243,10 @@ export class SessionLaunchService {
           throw new SessionLaunchPreflightError(
             `${noSpace}. Nothing was started. Free space (see the Disk page), then approve again.`,
             507,
-            { cause },
+            {
+              cause,
+              reason: `${noSpace}. Nothing was started. Free space (see the Disk page) first`,
+            },
           );
         const known = cause instanceof SessionLaunchError;
         if (!known) recordSessionLaunchFailure(current, 'preflight', cause);
@@ -286,6 +298,15 @@ export class SessionLaunchService {
     const retained = this.store.claimResume(id, owner, expectedRevision);
     return this.run(id, owner, retained, authority, true);
   }
+  /** Unproven is not proof: the launch then stays unconfirmed. */
+  private async stoppedBeforeWork(record: RetainedSessionLaunch) {
+    try {
+      return (await this.port.stoppedBeforeWork?.(record)) === true;
+    } catch (cause) {
+      recordSessionLaunchFailure(record, 'prove_not_started', cause);
+      return false;
+    }
+  }
   private async run(
     id: string,
     owner: string,
@@ -317,8 +338,13 @@ export class SessionLaunchService {
       );
       // Startup can fail after workspace/provider effects. Never infer absence
       // from an exception or allocate a replacement on the next approval. A disk
-      // refusal names its remedy, but the retained startup is still the one to resume.
+      // refusal names its remedy; only retained records can prove nothing ran.
       const noSpace = diskRefusal(cause);
+      if (noSpace && !record.telos && (await this.stoppedBeforeWork(record)))
+        return this.store.fail(
+          id,
+          `${noSpace}. Nothing ran, and this request cannot be resumed. Free space (see the Disk page), then start it again as a new request.`,
+        );
       const outcome = record.telos
         ? `Work assignment is unconfirmed. Recover the original request ${record.requestId} (role operation ${record.proposalId}); do not create a replacement session.`
         : noSpace

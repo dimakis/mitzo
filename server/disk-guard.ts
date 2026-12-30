@@ -56,6 +56,19 @@ export function diskWarnBytes(floorBytes: number, env: Env = process.env): numbe
   return floorBytes * 2;
 }
 
+/** A raised warning clears only this far above its level, so free space hovering
+ * there does not add and remove a Needs you item, which wakes seat check-ins. */
+const WARN_CLEAR_FACTOR = 1.1;
+const warnedVolumes = new Set<string>();
+
+/** The level to report: the clear level while the warning is raised. */
+function heldWarnBytes(path: string, freeBytes: number, warnBytes: number): number {
+  const clearBytes = Math.round(warnBytes * WARN_CLEAR_FACTOR);
+  if (freeBytes < warnBytes) warnedVolumes.add(path);
+  else if (freeBytes >= clearBytes) warnedVolumes.delete(path);
+  return warnedVolumes.has(path) ? clearBytes : warnBytes;
+}
+
 function existingAncestor(path: string): string {
   let current = resolve(path);
   for (;;) {
@@ -291,7 +304,7 @@ export function currentDiskFloor(
     ...space,
     floorBytes,
     belowFloor: space.freeBytes < floorBytes,
-    warnBytes: diskWarnBytes(floorBytes, deps.env),
+    warnBytes: heldWarnBytes(path, space.freeBytes, diskWarnBytes(floorBytes, deps.env)),
     checkedAt: new Date().toISOString(),
   };
 }

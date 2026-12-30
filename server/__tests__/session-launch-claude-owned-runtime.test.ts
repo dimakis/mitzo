@@ -255,3 +255,37 @@ it('recovers an interrupted Claude startup on its original repository preparatio
   await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
   expect(x.calls).toHaveLength(1);
 }, 30_000);
+
+it('fails a Claude launch refused for disk after its command, and a new request starts', async () => {
+  const x = await claudeLaunchFixture();
+  const { proposal, edits } = x.propose();
+  const assertSpace = x.port.assertSpace.bind(x.port);
+  // Space is there at the preflight and gone at the workspace claim.
+  vi.spyOn(x.port, 'assertSpace').mockImplementationOnce(async (configuration) => {
+    await assertSpace(configuration);
+    vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+  });
+  const stopped = await x.service.approve(
+    proposal.proposalId,
+    'user',
+    edits,
+    proposal.revision,
+    x.authority,
+  );
+  expect(stopped.state, stopped.error).toBe('failed');
+  expect(stopped.error).toMatch(/^Not enough disk: .*Nothing ran.*as a new request\.$/);
+  expect(x.calls).toHaveLength(0);
+  expect(await x.service.refresh(proposal.proposalId, 'user', x.authority)).toEqual(stopped);
+  vi.stubEnv('MITZO_DISK_FLOOR_GB', undefined);
+  const again = x.propose();
+  const restarted = await x.service.approve(
+    again.proposal.proposalId,
+    'user',
+    again.edits,
+    again.proposal.revision,
+    x.authority,
+  );
+  expect(restarted.state, restarted.error).toMatch(/created|running/);
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  expect(x.calls).toHaveLength(1);
+}, 30_000);
