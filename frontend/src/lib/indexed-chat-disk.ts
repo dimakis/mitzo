@@ -1,6 +1,7 @@
 import { createBrowserId } from './browser-crypto';
 import { ChatStorageFailure } from './chat-storage-lifecycle';
 import { readChatStorage } from './chat-storage-read';
+import { chatContentKind, chatStorageScope, isChatProofKey } from './chat-storage-scope';
 import { ChatStorageWriteTimeout, writeChatStorage } from './chat-storage-write';
 
 type LegacyDisk = Pick<Storage, 'length' | 'key' | 'getItem'>;
@@ -15,7 +16,23 @@ type PendingWrite = {
   legacy: string | null;
   checkpoint?: boolean;
   authority?: boolean;
+  /** Synchronous steps that wrote it, such as a copy and its source's retirement. */
+  steps: Set<number>;
+  /** What this save clears from a draft or queue. A save still holding the only
+   * other copy of it must commit first. */
+  clears: string[];
+  attempts: number;
 };
+/** One ordered sequence of saves. Its first failed save blocks everything after
+ * it. The main lane holds all saves; a failure moves only the saves that depend
+ * on it into a lane of their own. */
+type Lane = {
+  queue: PendingWrite[];
+  scopes: Set<string>;
+  failed?: { write: PendingWrite; error: unknown };
+  retry: boolean;
+};
+const newLane = (): Lane => ({ queue: [], scopes: new Set(), retry: false });
 interface Backend {
   read(): Promise<ChatDiskRecord[]>;
   write(
@@ -29,8 +46,22 @@ const conflict = () =>
     'chat_storage_conflict',
     'This draft changed in another tab. Keep this window open and preserve your edits.',
   );
+/** Another chat's failure is the cause, never the error: callers act on errors
+ * such as a full storage as their own. */
+const busy = (cause?: unknown) =>
+  new ChatStorageFailure(
+    'chat_storage_busy',
+    'An earlier save is still being retried. Try again.',
+    { cause },
+  );
 const notLoaded = () =>
   new ChatStorageFailure('chat_storage_not_loaded', 'Saved chat storage is loading');
+
+/** Failures about one record: storage itself still accepts other saves. */
+function concernsOneRecord(error: unknown): boolean {
+  if (error instanceof ChatStorageFailure) return error.code === 'chat_storage_conflict';
+  return error instanceof DOMException && error.name === 'QuotaExceededError';
+}
 
 /** Durable logical keys live in IndexedDB too. Legacy Web Storage is read-only:
  * tombstones hide old records without deleting the last recoverable legacy copy.
@@ -40,10 +71,10 @@ export class IndexedChatDisk {
   private writes = new Map<string, PendingWrite>();
   private queued = new Map<string, PendingWrite>();
   private coalescible = new Map<string, PendingWrite>();
-  private queue: PendingWrite[] = [];
-  private errors = new Map<string, unknown>();
-  private failedWrite: PendingWrite | undefined;
-  private draining = false;
+  private main = newLane();
+  private held = new Set<Lane>();
+  private step = { id: 0, open: false, lanes: new Set<Lane>() };
+  private draining: PendingWrite | true | undefined;
   private reading: Promise<void> | undefined;
   private initialized = false;
   private keyCache: string[] | undefined;
@@ -54,10 +85,36 @@ export class IndexedChatDisk {
     private changed = () => {},
   ) {}
   get pending() {
-    return this.queue.length > 0;
+    return this.lanes().some((lane) => lane.queue.length > 0);
   }
   get failed() {
-    return this.errors.size > 0;
+    return this.lanes().some((lane) => lane.failed);
+  }
+  /** Whether a save of this key's conversation is retained but not committed
+   * because a save failed. Other conversations' failures do not count. */
+  failedFor(key: string): boolean {
+    const scope = chatStorageScope(key);
+    const lane = this.laneOf(scope);
+    return !!lane.failed && lane.queue.some((write) => scopeOf(write) === scope);
+  }
+  private lanes(): Lane[] {
+    return [this.main, ...this.held];
+  }
+  private laneOf(scope: string): Lane {
+    for (const lane of this.held) if (lane.scopes.has(scope)) return lane;
+    return this.main;
+  }
+  /** Saves made in one synchronous step belong together: a copy precedes the
+   * retirement of its source even when they are different conversations. */
+  private currentStep() {
+    if (!this.step.open) {
+      const step = { id: this.step.id + 1, open: true, lanes: new Set<Lane>() };
+      this.step = step;
+      queueMicrotask(() => {
+        step.open = false;
+      });
+    }
+    return this.step;
   }
   get length() {
     return this.keys().length;
@@ -112,7 +169,7 @@ export class IndexedChatDisk {
   /** Retry the exact retained operations, in order, after storage recovers.
    * Each keeps its original comparison baseline, so none can overwrite a newer save. */
   retryFailed() {
-    if (this.errors.size) this.schedule();
+    if (this.failed) this.schedule(...this.lanes().filter((lane) => lane.failed));
   }
   isLegacy(key: string) {
     return !this.writes.has(key) && !this.records.has(key);
@@ -120,10 +177,8 @@ export class IndexedChatDisk {
   getItem(key: string): string | null {
     const value = this.readValue(key);
     // A failed revocation never exposes cached replacement authority.
-    return (this.failedWrite?.checkpoint || this.failedWrite?.authority) &&
-      this.failedWrite.record.key === key
-      ? null
-      : value;
+    const failed = this.laneOf(chatStorageScope(key)).failed?.write;
+    return (failed?.checkpoint || failed?.authority) && failed.record.key === key ? null : value;
   }
   private readValue(key: string): string | null {
     if (!this.initialized) throw notLoaded();
@@ -145,32 +200,49 @@ export class IndexedChatDisk {
     this.replace(key, value, true);
   }
   private replace(key: string, value: string | null, authority = false) {
+    const step = this.currentStep();
+    const scope = chatStorageScope(key);
+    const lane = this.laneOf(scope);
     const current = this.readValue(key);
-    if (this.errors.size) {
-      const failed = this.failedWrite!;
+    const cleared = clearedContent(key, current, value);
+    for (const other of this.lanes()) {
+      if (other === lane) continue;
+      // One step cannot span a held lane and another: nothing would keep a copy
+      // ahead of its source's retirement. Neither may a later step clear text
+      // whose other copy is still held. Refuse, as the ordered queue would.
+      const splitsStep = step.lanes.has(other) && (this.held.has(other) || this.held.has(lane));
+      if (!splitsStep && !(this.held.has(other) && holdsContent(other.queue, cleared))) continue;
+      step.lanes.add(lane);
+      const blocked = this.held.has(other) ? other : lane;
+      this.schedule(blocked);
+      throw blocked === lane && lane.failed ? lane.failed.error : busy(blocked.failed?.error);
+    }
+    step.lanes.add(lane);
+    if (lane.failed) {
+      const { write: failed, error } = lane.failed;
       // With no followers, a failed non-destructive snapshot is still one
       // typing segment. Revise its value without refreshing its CAS baseline.
       if (
-        !this.draining &&
-        this.queue.length === 1 &&
+        this.draining !== failed &&
+        lane.queue.length === 1 &&
         failed.record.key === key &&
         failed.record.value !== null &&
         value !== null
       ) {
         if (failed.record.value !== value) {
-          const error = this.errors.get(key);
           if (error instanceof ChatStorageWriteTimeout) {
             // Reconcile the exact possibly committed snapshot before accepting
             // another revision against its original comparison baseline.
-            this.schedule();
+            this.schedule(lane);
             throw error;
           }
           failed.record = { ...failed.record, value, revision: createBrowserId() };
         }
         if (authority) failed.authority = true;
+        failed.steps.add(step.id);
         this.writes.set(key, failed);
         this.keyCache = undefined;
-        this.schedule();
+        this.schedule(lane);
         this.changed();
         return;
       }
@@ -181,8 +253,8 @@ export class IndexedChatDisk {
           this.queued.get(key) === failed);
       // Explicit saves retry the original failed operation first. Do not accept
       // new snapshots behind an unresolved barrier or grow an offline backlog.
-      this.schedule();
-      if (!retry) throw this.errors.values().next().value;
+      this.schedule(lane);
+      if (!retry) throw error;
       if (failed.record.key === key && this.queued.get(key) === failed) {
         this.writes.set(key, failed);
         this.keyCache = undefined;
@@ -201,72 +273,199 @@ export class IndexedChatDisk {
     // revision revocation. Ordinary typing within a segment still coalesces.
     if (value === null) this.coalescible.clear();
     const existing = value === null ? undefined : this.coalescible.get(key);
-    const write = existing ?? { record, legacy };
+    const write = existing ?? { record, legacy, steps: new Set<number>(), clears: [], attempts: 0 };
+    write.steps.add(step.id);
+    write.clears.push(...cleared);
     if (existing) existing.record = record;
-    else this.queue.push(write);
+    else lane.queue.push(write);
     if (authority) write.authority = true;
     if (value !== null) this.coalescible.set(key, write);
     this.queued.set(key, write);
     this.writes.set(key, write);
-    this.schedule();
+    this.schedule(lane);
     this.changed();
   }
-  private schedule() {
-    if (this.draining || !this.queue.length) return;
+  private schedule(...lanes: Lane[]) {
+    for (const lane of lanes) lane.retry = true;
+    if (this.draining || !this.lanes().some((lane) => lane.retry && lane.queue.length)) return;
     this.draining = true;
     this.tail = this.tail
       .catch(() => {})
       .then(async () => {
         try {
-          while (this.queue.length) {
-            const write = this.queue[0];
-            const key = write.record.key;
-            if (this.coalescible.get(key) === write) this.coalescible.delete(key);
-            try {
-              await this.backend.write(
-                write.record,
-                this.records.get(key)?.revision ?? null,
-                () => this.legacy.getItem(key) === write.legacy,
-              );
-              this.records.set(key, write.record);
-              this.queue.shift();
-              if (this.queued.get(key) === write) this.queued.delete(key);
-              if (this.writes.get(key) === write) this.writes.delete(key);
-              this.errors.delete(key);
-              if (this.failedWrite === write) this.failedWrite = undefined;
-            } catch (error) {
-              // Keep the failed operation at the head. Followers remain pending,
-              // with no independent errors that could deadlock its ordered retry.
-              this.failedWrite = write;
-              this.errors.set(key, error);
-              // No queued retirement committed after this failure. Restore its
-              // durable editor view, keeping the ordered operation for retry.
-              for (const pending of this.queue)
-                if (
-                  pending.record.value === null &&
-                  this.writes.get(pending.record.key) === pending
-                )
-                  this.writes.delete(pending.record.key);
-              return;
-            } finally {
-              this.keyCache = undefined;
-              this.changed();
-            }
+          for (;;) {
+            const lane = this.lanes().find((item) => item.retry && item.queue.length);
+            if (!lane) return;
+            await this.commitNext(lane);
           }
         } finally {
-          this.draining = false;
+          this.draining = undefined;
         }
       });
   }
-  async flush() {
+  private async commitNext(lane: Lane) {
+    const write = lane.queue[0];
+    const key = write.record.key;
+    this.draining = write;
+    if (this.coalescible.get(key) === write) this.coalescible.delete(key);
+    try {
+      await this.backend.write(
+        write.record,
+        this.records.get(key)?.revision ?? null,
+        () => this.legacy.getItem(key) === write.legacy,
+      );
+      this.records.set(key, write.record);
+      lane.queue.shift();
+      if (this.queued.get(key) === write) this.queued.delete(key);
+      if (this.writes.get(key) === write) this.writes.delete(key);
+      lane.failed = undefined;
+      this.rejoin();
+    } catch (error) {
+      write.attempts++;
+      // A save that keeps failing is that save's problem, whatever it reports.
+      const own = concernsOneRecord(error) || write.attempts > 1;
+      const blocked = lane === this.main && own ? this.holdDependents(write) : lane;
+      // Keep the failed operation at the head. Followers remain pending,
+      // with no independent errors that could deadlock its ordered retry.
+      blocked.failed = { write, error };
+      blocked.retry = false;
+      // No queued retirement committed after this failure. Restore its
+      // durable editor view, keeping the ordered operation for retry.
+      for (const pending of blocked.queue)
+        if (pending.record.value === null && this.writes.get(pending.record.key) === pending)
+          this.writes.delete(pending.record.key);
+    } finally {
+      this.keyCache = undefined;
+      this.changed();
+    }
+  }
+  /** Return set-aside saves to the main lane once their failed save commits, so
+   * a recovered chat is not treated as failing until its last save is written.
+   * No main save depends on them, so they keep their order in front of it. */
+  private rejoin() {
+    for (const lane of this.held) {
+      if (lane.failed || (lane.queue.length && this.main.failed)) continue;
+      this.held.delete(lane);
+      this.main.queue.unshift(...lane.queue);
+      this.main.retry ||= lane.retry;
+      if (this.step.lanes.delete(lane)) this.step.lanes.add(this.main);
+    }
+  }
+  /** Move a failed save, and every save that must follow it, out of the way of
+   * the others. Nothing is dropped and their relative order is unchanged. */
+  private holdDependents(failed: PendingWrite): Lane {
+    const lane = newLane();
+    const steps = new Set(failed.steps);
+    const moved = new Set([failed]);
+    lane.scopes.add(scopeOf(failed));
+    let found = true;
+    while (found) {
+      found = false;
+      for (const write of this.main.queue) {
+        if (moved.has(write)) continue;
+        const follows =
+          lane.scopes.has(scopeOf(write)) ||
+          [...write.steps].some((id) => steps.has(id)) ||
+          holdsContent(moved, write.clears);
+        if (!follows) continue;
+        moved.add(write);
+        lane.scopes.add(scopeOf(write));
+        for (const id of write.steps) steps.add(id);
+        found = true;
+      }
+    }
+    lane.queue = this.main.queue.filter((write) => moved.has(write));
+    this.main.queue = this.main.queue.filter((write) => !moved.has(write));
+    this.main.failed = undefined;
+    // A held snapshot is frozen: a later edit must not move ahead of it.
+    for (const write of moved)
+      if (this.coalescible.get(write.record.key) === write)
+        this.coalescible.delete(write.record.key);
+    // The step that is still running may retire what these saves copied.
+    if (this.step.open && steps.has(this.step.id)) this.step.lanes.add(lane);
+    this.held.add(lane);
+    return lane;
+  }
+  /** Wait for saves to commit. Without keys, any unfinished save fails the
+   * barrier. With keys, only those keys' conversations and the saves made in the
+   * calling step (such as an accepted send handing over its draft) decide it. */
+  async flush(...keys: string[]) {
+    const step = this.step.open ? this.step.id : undefined;
     let tail;
     do {
       tail = this.tail;
       await tail;
     } while (tail !== this.tail);
-    if (this.errors.size) throw this.errors.values().next().value;
-    if (this.pending) throw Error('Chat storage has unfinished writes');
+    const scopes = new Set(keys.map(chatStorageScope));
+    for (const lane of this.lanes()) {
+      const concerned = (write: PendingWrite) =>
+        scopes.has(scopeOf(write)) || (step !== undefined && write.steps.has(step));
+      if (keys.length && !lane.queue.some(concerned)) continue;
+      if (lane.failed) throw lane.failed.error;
+      if (lane.queue.length) throw Error('Chat storage has unfinished writes');
+    }
   }
+}
+const scopeOf = (write: PendingWrite) => chatStorageScope(write.record.key);
+
+type Written = {
+  text?: unknown;
+  images?: unknown;
+  contextBlocks?: unknown;
+  queueEntryId?: unknown;
+};
+/** What identifies one draft or queued message in another record: its text, or
+ * its attachments when it has none. */
+function contentOf(written: Written): string[] {
+  if (typeof written.text === 'string' && written.text.trim()) return [written.text.trim()];
+  const images = Array.isArray(written.images) ? (written.images as Array<{ data?: unknown }>) : [];
+  const blocks = Array.isArray(written.contextBlocks) ? (written.contextBlocks as unknown[]) : [];
+  return [...images.map((image) => image?.data), ...blocks].filter(
+    (part): part is string => typeof part === 'string' && part !== '',
+  );
+}
+function writtenIn(key: string, value: string | null): Written[] {
+  const kind = chatContentKind(key);
+  if (!kind || !value) return [];
+  if (kind === 'plain') return [{ text: value }];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    const written = kind === 'queue' ? parsed : [parsed];
+    if (Array.isArray(written) && written.every((item) => item && typeof item === 'object'))
+      return written as Written[];
+  } catch {
+    // Unreadable: only an exact copy can match it.
+  }
+  return [{ text: value }];
+}
+/** What this save removes from a draft or queue. Editing a draft or a queued
+ * message in place removes nothing. */
+function clearedContent(key: string, current: string | null, next: string | null): string[] {
+  if (current === next) return [];
+  const before = writtenIn(key, current);
+  const after = writtenIn(key, next);
+  if (chatContentKind(key) !== 'queue')
+    return after.some((item) => contentOf(item).length) ? [] : before.flatMap(contentOf);
+  const ids = new Set(after.map((item) => item.queueEntryId));
+  const kept = new Set(after.flatMap(contentOf));
+  // Two messages may share a text, so an entry with an ID is matched by ID alone.
+  return before.flatMap((item) => {
+    if (item.queueEntryId === undefined) return contentOf(item).filter((part) => !kept.has(part));
+    return ids.has(item.queueEntryId) ? [] : contentOf(item);
+  });
+}
+/** Whether one of these saves may be the copy of cleared content. */
+function holdsContent(writes: Iterable<PendingWrite>, cleared: string[]): boolean {
+  if (!cleared.length) return false;
+  const parts = cleared.flatMap((part) => [part, JSON.stringify(part).slice(1, -1)]);
+  for (const { record } of writes)
+    if (
+      record.value !== null &&
+      !isChatProofKey(record.key) &&
+      parts.some((part) => record.value!.includes(part))
+    )
+      return true;
+  return false;
 }
 
 const PREFIX = 'chat-record:v1:';
