@@ -70,7 +70,10 @@ it.each([
   ['not_found', 404],
 ] as const)('returns %s cancellation outcome', async (result, status) => {
   const { app, cancel } = setup(result);
-  await request(app).post('/api/sessions/known/codex-queue/waiting/cancel').expect(status);
+  const res = await request(app)
+    .post('/api/sessions/known/codex-queue/waiting/cancel')
+    .expect(status);
+  expect(res.body.code).toBe(result === 'not_queued' ? 'command_not_queued' : undefined);
   expect(cancel).toHaveBeenCalledWith('known', binding, 'waiting');
 });
 it('does not cancel an unknown conversation', async () => {
@@ -85,6 +88,7 @@ it('does not expose binding or storage errors to the client', async () => {
   });
   const res = await request(app).post('/api/sessions/known/codex-queue/waiting/cancel').expect(409);
   expect(JSON.stringify(res.body)).not.toContain('private binding detail');
+  expect(res.body.code).toBeUndefined();
 });
 it.each([
   ['queued', 200],

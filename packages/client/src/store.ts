@@ -484,6 +484,7 @@ export function mergeLiveWithDurable(
     ...(durable.inReplyTo ? { inReplyTo: durable.inReplyTo } : {}),
     ...(durable.replyToMessageId ? { replyToMessageId: durable.replyToMessageId } : {}),
     ...(durable.steersMessageId ? { steersMessageId: durable.steersMessageId } : {}),
+    ...(durable.queuedBehindTurn ? { queuedBehindTurn: true } : {}),
     ...(durable.commandState &&
     (live.commandStateSeq === undefined ||
       (durable.commandStateSeq !== undefined && durable.commandStateSeq >= live.commandStateSeq))
@@ -1637,6 +1638,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       modeChangeReady: false,
       messages: messagesReducer(s.messages, {
         type: 'USER_SEND',
+        queueHandoff: true,
         text: frozen.payload.text,
         clientMsgId: frozen.clientMsgId,
         images: frozen.payload.images?.map(

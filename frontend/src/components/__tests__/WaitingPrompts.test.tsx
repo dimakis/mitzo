@@ -26,15 +26,17 @@ vi.mock('../SessionResourcesDialog', () => ({ SessionResourcesDialog: () => null
 /** The server's own queue; tests change it as turns start or prompts cancel. */
 let held: string[];
 let cancelStatus: number;
+let cancelBody: object;
 beforeEach(() => {
   Element.prototype.scrollTo = vi.fn();
   held = ['next'];
   cancelStatus = 200;
+  cancelBody = {};
   vi.mocked(apiFetch).mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith('/cancel')) {
       if (cancelStatus === 200) held = held.filter((id) => !path.includes(`/${id}/`));
-      return new Response(JSON.stringify({}), { status: cancelStatus });
+      return new Response(JSON.stringify(cancelBody), { status: cancelStatus });
     }
     if (path.endsWith('/codex-queue'))
       return new Response(
@@ -65,6 +67,7 @@ const waiting = user('next', 'Then run the checks', {
   startedSeq: 4,
   commandState: 'queued',
   commandStateSeq: 5,
+  queuedBehindTurn: true,
 });
 
 function Chat({ messages, running = true }: { messages: FinishedMessage[]; running?: boolean }) {
@@ -104,20 +107,30 @@ it('lists a prompt sent during a turn in Up next, not the transcript, until its 
     { type: 'USER_MESSAGE_RECEIVED', messageId: 'first', text: 'First request', startedSeq: 1 },
     { type: 'COMMAND_STATE', messageId: 'first', commandState: 'running', seq: 2 },
     { type: 'SESSION_STATE_CHANGED', state: 'running' },
-    { type: 'USER_SEND', clientMsgId: 'next', text: 'Then run the checks' },
+    {
+      type: 'USER_SEND',
+      queueHandoff: true,
+      clientMsgId: 'next',
+      text: 'Then run the checks',
+    },
   );
   const view = render(<Chat messages={state.messages} />);
-  // From the very first render, before any server receipt.
+  // From the very first render, before any server receipt. There is nothing to
+  // cancel on the server until it accepts the prompt.
   expect(upNext()).toHaveTextContent('Then run the checks');
+  expect(upNext()).toHaveTextContent('Sending…');
+  expect(screen.getByRole('button', { name: 'Cancel queued prompt 1' })).toBeDisabled();
   expect(transcript()).not.toHaveTextContent('Then run the checks');
   state = apply(state, {
     type: 'COMMAND_STATE',
     messageId: 'next',
     commandState: 'queued',
+    behindTurn: true,
     seq: 5,
   });
   view.rerender(<Chat messages={state.messages} />);
   await settle();
+  expect(screen.getByRole('button', { name: 'Cancel queued prompt 1' })).toBeEnabled();
   expect(upNext()).toHaveTextContent('Then run the checks');
   expect(transcript()).not.toHaveTextContent('Then run the checks');
   expect(transcript()).not.toHaveTextContent('Queued');
@@ -153,6 +166,7 @@ it('cancels a waiting prompt and keeps it in the transcript as cancelled', async
 
 it('says so when the turn started before the cancel, and shows the prompt in the transcript', async () => {
   cancelStatus = 409;
+  cancelBody = { code: 'command_not_queued' };
   const view = render(<Chat messages={[first, waiting]} />);
   await settle();
   held = [];
@@ -167,6 +181,32 @@ it('says so when the turn started before the cancel, and shows the prompt in the
   expect(transcript()).not.toHaveTextContent('Cancelled');
   fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
   expect(screen.queryByText('Not cancelled. This prompt may have already started.')).toBeNull();
+});
+
+it.each([
+  [409, { error: 'Cannot cancel this message. Check the conversation account.' }],
+  [404, { error: 'Queued message not found' }],
+])('does not blame a started turn for another %s refusal', async (status, body) => {
+  cancelStatus = status;
+  cancelBody = body;
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  render(<Chat messages={[first, waiting]} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel queued prompt 1' }));
+  expect(
+    await screen.findByText('Could not confirm the cancellation. The prompt may still run.'),
+  ).toBeVisible();
+  expect(upNext()).toHaveTextContent('Then run the checks');
+  expect(warn).toHaveBeenCalledWith(
+    'Waiting prompt could not be cancelled',
+    expect.objectContaining({ cause: `Cancel refused (${status})` }),
+  );
+});
+
+it('keeps an idle Codex send in the transcript after a reload or on another device', async () => {
+  render(<Chat messages={[{ ...waiting, queuedBehindTurn: undefined }]} running={false} />);
+  await settle();
+  expect(transcript()).toHaveTextContent('Then run the checks');
+  expect(screen.queryByRole('region', { name: 'Up next' })).toBeNull();
 });
 
 it('returns a prompt the server no longer holds to the transcript, only after a second look', async () => {

@@ -57,6 +57,7 @@ export interface RestoredMessage {
   replyToMessageId?: string;
   commandState?: import('@mitzo/protocol').CommandState;
   commandStateSeq?: number;
+  queuedBehindTurn?: boolean;
   steersMessageId?: string;
   messageId: string;
   symposiumProvenance?: SymposiumProvenance;
@@ -159,9 +160,14 @@ function attributeCommands(
     corrections = new Map<string, string>();
   const states = new Map<string, { state: import('@mitzo/protocol').CommandState; seq: number }>();
   // Where each prompt that waited behind another turn finally started its own.
+  const behindTurn = new Set<string>();
   const waitedUntil = new Map<string, number>();
   const started = (commandId: string, seq: number) => {
-    if (states.get(commandId)?.state === 'queued' && isOperatorCommandId(commandId))
+    if (
+      states.get(commandId)?.state === 'queued' &&
+      behindTurn.has(commandId) &&
+      isOperatorCommandId(commandId)
+    )
       waitedUntil.set(commandId, seq);
   };
   let active: string | undefined;
@@ -196,6 +202,7 @@ function attributeCommands(
       ].includes(String(p.commandState))
     ) {
       if (p.commandState === 'running') started(p.messageId, event.seq);
+      if (p.commandState === 'queued' && p.behindTurn === true) behindTurn.add(p.messageId);
       states.set(p.messageId, {
         state: p.commandState as import('@mitzo/protocol').CommandState,
         seq: event.seq,
@@ -246,6 +253,7 @@ function attributeCommands(
     if (message.role === 'user' && status) {
       message.commandState = status.state;
       message.commandStateSeq = status.seq;
+      if (behindTurn.has(message.messageId)) message.queuedBehindTurn = true;
     }
     if (corrections.has(message.messageId))
       message.steersMessageId = corrections.get(message.messageId);

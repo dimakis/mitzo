@@ -48,6 +48,11 @@ explicit approval.
 
 - A prompt the server holds is listed first in "Up next", in dispatch order, and
   is left out of the transcript. This covers Claude SDK and Codex chats.
+- Every accepted send passes through the server's queue, also to an idle chat.
+  Claude and Codex therefore store `behindTurn` with the `queued` state when
+  another command was active or ahead. Only such a prompt is waiting, so every
+  device agrees. Until that arrives, the sending client lists a prompt it handed
+  over during a turn as "Sending…", with nothing to cancel yet.
 - It can be read in full or cancelled. The server settles a cancel against the
   turn starting in one transaction, so exactly one wins; a refused cancel says
   so. A cancelled prompt stays in the transcript, marked "Cancelled".
@@ -56,7 +61,7 @@ explicit approval.
   (`packages/protocol/src/waiting-prompt.ts`).
 - The state is durable, so a reload, another device or a server restart shows
   the same prompt in "Up next". The newest transcript page reaches back to a
-  waiting prompt, up to the page cap.
+  prompt the server still holds, up to the page cap.
 - The transcript leaves out only what "Up next" lists. If the server no longer
   holds a prompt that is stored as queued, it returns to the transcript.
 - Timer, PR-wake and peer prompts keep their existing transcript rows.

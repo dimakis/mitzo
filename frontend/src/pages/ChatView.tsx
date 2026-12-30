@@ -453,7 +453,6 @@ function ChatViewContent() {
   const waitingPrompts = useWaitingPrompts(
     activeSessionId,
     isSymposium ? NO_MESSAGES : conversationMessages,
-    messages.replySources,
   );
   const sessionLaunch = useSessionLaunch(
     sessionId || activeSessionId,

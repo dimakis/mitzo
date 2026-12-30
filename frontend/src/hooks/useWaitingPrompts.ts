@@ -10,6 +10,8 @@ export interface WaitingPrompt {
   text: string;
   images: string[];
   replyTo?: MessageReplyContext;
+  /** Not yet accepted by the server, so there is nothing to cancel there. */
+  sending: boolean;
 }
 
 export interface WaitingPrompts {
@@ -22,7 +24,6 @@ export interface WaitingPrompts {
   dismissNotice(): void;
 }
 
-const NO_REPLIES: Record<string, string> = {};
 const NONE: ReadonlySet<string> = new Set();
 /** A just-accepted prompt may reach the server's list a moment after its state. */
 const RECHECK_MS = 1000;
@@ -30,6 +31,8 @@ const ServerQueue = z.object({
   queued: z.array(z.object({ id: z.string() })),
   hasMore: z.boolean().optional(),
 });
+
+const CancelRefusal = z.object({ code: z.string().optional() });
 
 const withId = (ids: ReadonlySet<string>, id: string) => new Set([...ids, id]);
 
@@ -54,7 +57,6 @@ async function readServerQueue(
 export function useWaitingPrompts(
   sessionId: string | null | undefined,
   messages: FinishedMessage[],
-  replySources: Record<string, string> = NO_REPLIES,
 ): WaitingPrompts {
   const queueRevision = useMitzoStore((state) => state.queueRevision);
   /** Stored as queued, but the server no longer holds it (it started or failed). */
@@ -73,15 +75,7 @@ export function useWaitingPrompts(
     setNotice('');
   }, [sessionId]);
 
-  const candidates = useMemo(() => {
-    const waiting = messages.filter(isWaitingPrompt);
-    if (!waiting.length) return waiting;
-    // A reply proves the prompt started, even if its running state is late.
-    const answered = new Set(Object.values(replySources));
-    for (const message of messages)
-      if (message.replyToMessageId) answered.add(message.replyToMessageId);
-    return waiting.filter((message) => !answered.has(message.messageId));
-  }, [messages, replySources]);
+  const candidates = useMemo(() => messages.filter(isWaitingPrompt), [messages]);
 
   // The stored state can outlive the prompt (a failed dispatch records none).
   // Ask the server before leaving a prompt in "Up next" indefinitely.
@@ -148,6 +142,7 @@ export function useWaitingPrompts(
         id: message.messageId,
         text: message.blocks.find((block) => block.blockType === 'text')?.content ?? '',
         images: message.images ?? [],
+        sending: message.commandState === 'sending',
         ...(message.inReplyTo ? { replyTo: message.inReplyTo } : {}),
       })),
     };
@@ -167,16 +162,21 @@ export function useWaitingPrompts(
         );
         if (!current()) return;
         if (response.ok) setCancelled((ids) => withId(ids, id));
-        else if (response.status === 409)
+        else {
+          // Only this code means it left the queue; other refusals settle nothing.
+          const refusal = CancelRefusal.safeParse(await response.json().catch(() => null));
+          if (!current()) return;
+          if (refusal.data?.code !== 'command_not_queued')
+            throw Error(`Cancel refused (${response.status})`);
           setNotice('Not cancelled. This prompt may have already started.');
-        else throw Error(`Cancel refused (${response.status})`);
+        }
       } catch (cause) {
         console.warn('Waiting prompt could not be cancelled', {
           code: 'waiting_prompt_cancel_unconfirmed',
           stage: 'cancel',
           sessionId,
           commandId: id,
-          cause: cause instanceof Error ? cause.name : typeof cause,
+          cause: cause instanceof Error ? cause.message : typeof cause,
         });
         if (current()) setNotice('Could not confirm the cancellation. The prompt may still run.');
       } finally {

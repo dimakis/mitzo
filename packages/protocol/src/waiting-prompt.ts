@@ -8,20 +8,20 @@ export function isOperatorCommandId(commandId: string) {
 }
 
 /**
- * An operator prompt waiting behind the current turn. It belongs in "Up next",
- * not in the transcript, until its own turn starts.
+ * An operator prompt waiting behind another turn. It belongs in "Up next", not
+ * in the transcript, until its own turn starts.
  *
- * `queued` alone is not enough: every accepted send passes through it on the
- * sending client, and Codex records it for each command. A prompt waits when
- * the server recorded `queued` (unless this client sent it to an idle chat), or
- * when this client sent it during a turn and nothing has started it yet.
+ * `queued` alone is not enough: every accepted send passes through it, also to
+ * an idle chat. The server records `behindTurn` with it when another command
+ * was active or ahead, so every device and every reload agrees. Until that
+ * arrives, the sending client knows it handed the prompt off during a turn.
  */
 export function isWaitingPrompt(
   message: Pick<FinishedMessage, 'messageId'> & {
     role?: string;
     commandState?: string;
-    commandStateSeq?: number;
-    sentWhileRunning?: boolean;
+    queuedBehindTurn?: boolean;
+    handedOffMidTurn?: boolean;
     steersMessageId?: string;
     agentMessage?: unknown;
     symposiumProvenance?: unknown;
@@ -35,12 +35,10 @@ export function isWaitingPrompt(
     !isOperatorCommandId(message.messageId)
   )
     return false;
-  if (message.sentWhileRunning)
-    return message.commandState === 'sending' || message.commandState === 'queued';
   return (
-    message.commandState === 'queued' &&
-    message.commandStateSeq !== undefined &&
-    message.sentWhileRunning !== false
+    (message.commandState === 'queued' &&
+      !!(message.queuedBehindTurn || message.handedOffMidTurn)) ||
+    (message.commandState === 'sending' && !!message.handedOffMidTurn)
   );
 }
 

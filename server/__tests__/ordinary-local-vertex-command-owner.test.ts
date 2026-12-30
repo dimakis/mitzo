@@ -946,6 +946,11 @@ it('shows a prompt sent mid-turn as queued, then running when the turn ends and 
   await f.owner.enqueue('second');
   expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first']);
   expect(commandStates(f.store)).toEqual(['second:queued']);
+  // Stored with it, so a reload or another device also knows it waits for a turn.
+  expect(
+    f.store.getSessionEvents('session').find(({ type }) => type === 'ordinary_command_state')
+      ?.payload,
+  ).toMatchObject({ messageId: 'second', behindTurn: true });
   // A repeated enqueue of the same durable command is not shown twice.
   await f.owner.enqueue('second');
   expect(commandStates(f.store)).toEqual(['second:queued']);

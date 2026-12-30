@@ -150,12 +150,13 @@ export const INITIAL_MESSAGES_STATE: MessagesState = {
 
 type MessagesCoreAction =
   | ({ type: 'MESSAGE_RETRACTED' } & MessageRetraction)
-  | { type: 'REPLY_SOURCE'; messageId: string; replyToMessageId: string }
+  | { type: 'REPLY_SOURCE'; messageId: string; replyToMessageId: string; seq?: number }
   | {
       type: 'COMMAND_STATE';
       messageId: string;
       seq?: number;
       commandState: import('@mitzo/protocol').CommandState;
+      behindTurn?: boolean;
     }
 
   // v2 content events
@@ -252,6 +253,8 @@ type MessagesCoreAction =
       images?: string[];
       contextBlocks?: string[];
       sourceSnapshots?: SourceSnapshot[];
+      /** Handed to the server's durable queue, so a running turn makes it wait. */
+      queueHandoff?: boolean;
     }
   | { type: 'SESSION_STATE_CHANGED'; state: ClientSessionState }
   | { type: 'CONNECTION_LOST' }
@@ -404,7 +407,7 @@ function placeStartedPrompt(
 ): FinishedMessage[] {
   if (action.commandState !== 'running' || action.seq === undefined) return messages;
   const waiting = previous.messages.find((message) => message.messageId === action.messageId);
-  if (!waiting || !isWaitingPrompt(waiting)) return messages;
+  if (!waiting?.queuedBehindTurn || !isWaitingPrompt(waiting)) return messages;
   const position = waitedPromptPosition(waiting.startedSeq, action.seq, [
     ...previous.messages,
     previous.current,
@@ -925,6 +928,7 @@ function reduceLegacyMessagesUnchecked(
                   ...message,
                   commandState: action.commandState,
                   ...(action.seq !== undefined ? { commandStateSeq: action.seq } : {}),
+                  ...(action.behindTurn ? { queuedBehindTurn: true } : {}),
                 }
               : message,
           ),
@@ -934,6 +938,18 @@ function reduceLegacyMessagesUnchecked(
       const previous = state.replySources?.[action.messageId];
       if (previous && previous !== action.replyToMessageId)
         return { ...state, resyncRequired: true };
+      // A reply proves a waiting prompt started, even without its running state
+      // (for example after an owner restart). The server projection agrees.
+      const answered = state.messages.find(
+        (message) => message.messageId === action.replyToMessageId,
+      );
+      if (answered && isWaitingPrompt(answered))
+        state = messagesReducer(state, {
+          type: 'COMMAND_STATE',
+          messageId: action.replyToMessageId,
+          commandState: 'running',
+          seq: action.seq,
+        });
       return {
         ...state,
         nativeCommands: true,
@@ -1549,7 +1565,7 @@ function reduceLegacyMessagesUnchecked(
           {
             messageId: action.clientMsgId,
             role: 'user',
-            sentWhileRunning: state.running,
+            ...(action.queueHandoff && state.running ? { handedOffMidTurn: true } : {}),
             ...(state.userReplies?.[action.clientMsgId]
               ? { inReplyTo: state.userReplies[action.clientMsgId] }
               : {}),

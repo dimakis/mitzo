@@ -3369,11 +3369,12 @@ async function openCodexChatBound(
       options.ownedOpenShell?.assertCurrentSync();
       options.assertAgentContextAuthorization();
     },
-    onCommandQueued: (messageId) => {
+    onCommandQueued: (messageId, behindTurn) => {
       try {
         options.eventStore.append(options.conversationId, 'ordinary_command_state', {
           messageId,
           commandState: 'queued',
+          ...(behindTurn ? { behindTurn: true } : {}),
         });
       } catch {
         log.warn('Command display state could not be saved', {

@@ -7,7 +7,7 @@ interface PagedMessage {
   messageId: string;
   role?: string;
   commandState?: string;
-  commandStateSeq?: number;
+  queuedBehindTurn?: boolean;
   steersMessageId?: string;
   startedSeq?: number;
   replyToMessageId?: string;
@@ -30,21 +30,28 @@ export interface TranscriptPageBounds {
  * outside the page are returned separately so quotes can still resolve.
  *
  * The newest page also reaches back to an operator prompt that is still
- * waiting, so a long turn cannot push it out of "Up next" after a reload. The
- * page cap bounds this when a stale row never settled.
+ * waiting, so a long turn cannot push it out of "Up next" after a reload.
+ * `held` reports the prompts the server still holds, so a stale stored state
+ * never enlarges the page; when it cannot tell, the page cap is the bound.
  */
 export function selectTranscriptPage<T extends PagedMessage>(
   messages: T[],
   { limit, before }: TranscriptPageBounds,
+  held?: () => ReadonlySet<string> | undefined,
 ): { messages: T[]; olderBefore?: number; replySources?: T[] } {
   let end = messages.length;
   if (before !== undefined) while (end > 0 && (messages[end - 1].startedSeq ?? -1) >= before) end--;
   let start = Math.max(0, end - limit);
-  if (before === undefined) {
-    const waiting = messages.findIndex(
-      (message, index) => index >= end - MAX_TRANSCRIPT_PAGE && isWaitingPrompt(message),
-    );
-    if (waiting >= 0) start = Math.min(start, waiting);
+  if (before === undefined && start > 0) {
+    const from = Math.max(0, end - MAX_TRANSCRIPT_PAGE);
+    const older = messages.slice(from, start);
+    if (older.some(isWaitingPrompt)) {
+      const ids = held?.();
+      const waiting = older.findIndex(
+        (message) => isWaitingPrompt(message) && (!ids || ids.has(message.messageId)),
+      );
+      if (waiting >= 0) start = from + waiting;
+    }
   }
   const boundary = () => messages[start]?.startedSeq;
   while (start > 0 && messages[start - 1].startedSeq === boundary()) start--;

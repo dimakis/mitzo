@@ -294,7 +294,10 @@ it.each([
     expect(state()).toBe('completed');
   },
 );
-it('places a prompt that waited where its turn started, not inside the turn it waited for', () => {
+it.each([
+  ['running state', 'ordinary_command_state', { messageId: 'waited', commandState: 'running' }],
+  ['reply', 'ordinary_reply_source', { version: 1, messageId: 'waited-1', commandId: 'waited' }],
+])('places a prompt that waited where its turn started, known from its %s', (_, type, payload) => {
   const events: StoredEvent[] = [];
   const add = (type: string, payload: Record<string, unknown>) =>
     events.push({ type, payload, seq: events.length + 1, sessionId: 's', createdAt: 1 });
@@ -308,9 +311,13 @@ it('places a prompt that waited where its turn started, not inside the turn it w
   add('user_message', { v: 2, type: 'user_message', messageId: 'first', text: 'First' });
   answer('first-1');
   add('user_message', { v: 2, type: 'user_message', messageId: 'waited', text: 'Next' });
-  add('ordinary_command_state', { messageId: 'waited', commandState: 'queued' });
+  add('ordinary_command_state', {
+    messageId: 'waited',
+    commandState: 'queued',
+    behindTurn: true,
+  });
   answer('first-2');
-  add('ordinary_command_state', { messageId: 'waited', commandState: 'running' });
+  add(type, payload);
   const runningSeq = events.length;
   answer('waited-1');
   const { messages } = replayEventsToTranscript(events);
@@ -322,4 +329,24 @@ it('places a prompt that waited where its turn started, not inside the turn it w
     'waited-1',
   ]);
   expect(messages.find((message) => message.messageId === 'waited')?.startedSeq).toBe(runningSeq);
+});
+it('tells a prompt queued behind a turn from an ordinary send that passes through the queue', () => {
+  const at = (seq: number, type: string, payload: Record<string, unknown>): StoredEvent => ({
+    type,
+    payload,
+    seq,
+    sessionId: 's',
+    createdAt: 1,
+  });
+  const read = (evidence: object) =>
+    replayEventsToTranscript([
+      at(1, 'user_message', { v: 2, type: 'user_message', messageId: 'sent', text: 'Sent' }),
+      at(2, 'ordinary_command_state', { messageId: 'sent', commandState: 'queued', ...evidence }),
+    ]).messages[0];
+  expect(read({ behindTurn: true })).toMatchObject({
+    commandState: 'queued',
+    queuedBehindTurn: true,
+  });
+  expect(read({})).toMatchObject({ commandState: 'queued' });
+  expect(read({})).not.toHaveProperty('queuedBehindTurn');
 });

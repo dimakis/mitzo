@@ -28,9 +28,11 @@ export function WaitingPromptRows({
         <small>
           {cancelling === prompt.id
             ? 'Cancelling…'
-            : index === 0
-              ? 'Next in line'
-              : `After ${index}`}
+            : prompt.sending
+              ? 'Sending…'
+              : index === 0
+                ? 'Next in line'
+                : `After ${index}`}
           {prompt.images.length > 0 &&
             ` · ${prompt.images.length} attachment${prompt.images.length > 1 ? 's' : ''}`}
           {prompt.replyTo && ' · Reply'}
@@ -42,7 +44,7 @@ export function WaitingPromptRows({
           className="queued-draft-icon"
           aria-label={`Cancel queued prompt ${index + 1}`}
           title="Cancel this prompt before its turn starts"
-          disabled={!onCancel || !!cancelling}
+          disabled={!onCancel || !!cancelling || prompt.sending}
           onClick={() => onCancel?.(prompt.id)}
         >
           <UiIcon name="close" size={16} />

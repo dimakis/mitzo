@@ -240,8 +240,10 @@ export interface FinishedMessage {
   replyToMessageId?: string;
   commandState?: CommandState;
   commandStateSeq?: number;
-  /** Set only on the client that sent it: whether a turn was running then. */
-  sentWhileRunning?: boolean;
+  /** The server queued this command behind another one. */
+  queuedBehindTurn?: boolean;
+  /** Only on the sending client: handed to the server's queue during a turn. */
+  handedOffMidTurn?: boolean;
   steersMessageId?: string;
   messageId: string;
   /** Durable user_message or message_start cursor, when known. */
