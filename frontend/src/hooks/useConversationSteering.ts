@@ -126,8 +126,11 @@ export function useConversationSteering(options: {
     const next = [...values.filter((record) => record.requestId !== value.requestId), parsed];
     if (next.length > 100) throw Error('Too many corrections need recovery');
     chatStorage.setItem(key(value.group), JSON.stringify(next));
-    await chatStorage.flush();
-    if (chatStorage.failed || chatStorage.getItem(key(value.group)) !== JSON.stringify(next))
+    await chatStorage.flush(key(value.group));
+    if (
+      chatStorage.failedFor(key(value.group)) ||
+      chatStorage.getItem(key(value.group)) !== JSON.stringify(next)
+    )
       throw Error('Correction recovery could not be retained');
     current.values = next;
   };
@@ -203,8 +206,9 @@ export function useConversationSteering(options: {
         const remaining = values.filter((value) => value.requestId !== original.requestId);
         if (remaining.length) chatStorage.setItem(key(original.group), JSON.stringify(remaining));
         else chatStorage.removeItem(key(original.group));
-        await chatStorage.flush();
-        if (chatStorage.failed) throw Error('Correction cleanup could not be confirmed');
+        await chatStorage.flush(key(original.group));
+        if (chatStorage.failedFor(key(original.group)))
+          throw Error('Correction cleanup could not be confirmed');
         current.values = remaining;
       }
       const accepted = original.targets.every((target) => target.status === 'accepted');

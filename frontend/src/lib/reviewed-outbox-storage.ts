@@ -19,7 +19,7 @@ import {
 } from './composer-draft-proof';
 
 type Disk = Pick<Storage, 'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'> & {
-  flush?: () => Promise<void>;
+  flush?: (...keys: string[]) => Promise<void>;
   recover?: () => Promise<void>;
   subscribe?: (listener: () => void) => () => void;
 };
@@ -177,7 +177,13 @@ export function createReviewedOutboxStorage(
           },
         }
       : {}),
-    ...(disk.flush ? { flush: () => disk.flush!() } : {}),
+    ...(disk.flush
+      ? {
+          // Commands and whatever this step hands over with them must be durable.
+          // Another conversation's failed draft save must not stop a send.
+          flush: () => disk.flush!(prefix, ...[...owned].map(key)),
+        }
+      : {}),
     ...(disk.recover ? { recover: () => disk.recover!() } : {}),
     ...(disk.subscribe ? { subscribe: (listener: () => void) => disk.subscribe!(listener) } : {}),
     getItem() {

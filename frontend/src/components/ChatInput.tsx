@@ -1610,9 +1610,11 @@ function ChatInputContent({
         }
       />
       <DiskFloorNotice />
-      {currentSave && (currentSave.failed || chatStorage.failed) && (
-        <ChatStatusMessage error="Couldn’t save this draft on this device. Keep it open and free some storage before leaving." />
-      )}
+      {currentSave &&
+        (currentSave.failed ||
+          chatStorage.failedFor(chatDraftStorageKey(currentSave.draft.id))) && (
+          <ChatStatusMessage error="Couldn’t save this draft on this device. Keep it open and free some storage before leaving." />
+        )}
       {attachmentError && <ChatStatusMessage error={attachmentError} />}
       {importing && (
         <ChatStatusMessage
@@ -1688,6 +1690,7 @@ function ChatInputContent({
         waitingEditorOpen) && (
         <QueuedDraftTray
           key={`queued-drafts:${composerScope}`}
+          storageKey={pauseKey}
           queue={queuedMessages}
           waiting={waitingRows}
           cancellingWaiting={waitingPrompts?.cancelling}
