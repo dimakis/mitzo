@@ -1,5 +1,41 @@
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
+import { createLogger } from './logger.js';
+
+const scopeLog = createLogger('connections');
+/** Which operator surface added the repository (diagnostics only). */
+export type GithubScopeRoute = 'connections' | 'pr_watch_coverage' | 'unspecified';
+export type GithubRepositoryScopeExtended = {
+  connectionId: string;
+  fromRevision: number;
+  toRevision: number;
+  repository: string;
+  route: GithubScopeRoute;
+};
+let scopeExtendedListener: ((change: GithubRepositoryScopeExtended) => void) | undefined;
+/** Application composition installs one listener (PR Watch re-pin). It runs
+ * after the scope change commits and can never change or undo it. */
+export function onGithubRepositoryScopeExtended(
+  listener: ((change: GithubRepositoryScopeExtended) => void) | undefined,
+) {
+  scopeExtendedListener = listener;
+}
+function notifyScopeExtended(change: GithubRepositoryScopeExtended) {
+  const listener = scopeExtendedListener;
+  if (!listener) return;
+  try {
+    listener(change);
+  } catch (error) {
+    // The startup reconcile re-pins anything this missed.
+    scopeLog.error('Listener for a GitHub connection scope change failed', {
+      stage: 'connection_scope',
+      code: 'github_scope_listener_failed',
+      connectionId: change.connectionId,
+      toRevision: change.toRevision,
+      cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+    });
+  }
+}
 
 export type ConnectionStatus =
   'provisioning' | 'needs_attention' | 'active' | 'rotating' | 'revoking' | 'revoked';
@@ -552,10 +588,18 @@ export class ConnectionStore {
     )
       throw new ConnectionAssignmentConflictError();
   }
-  /** Additive GitHub scope only; provider identity, credentials and assignments stay fixed. */
-  extendGithubRepositories(id: string, revision: number, repositories: string[], actor: string) {
+  /** Additive GitHub scope only; provider identity, credentials and assignments stay fixed.
+   * After it commits, the scope-extended listener (PR Watch re-pin) runs. */
+  extendGithubRepositories(
+    id: string,
+    revision: number,
+    repositories: string[],
+    actor: string,
+    route: GithubScopeRoute = 'unspecified',
+  ) {
     const db = this.database();
-    return db
+    let extended: GithubRepositoryScopeExtended | undefined;
+    const updated = db
       .transaction(() => {
         const current = this.get(id);
         if (!current || current.archivedAt || current.ownerId !== actor)
@@ -593,9 +637,25 @@ export class ConnectionStore {
           JSON.stringify(added),
           now,
         );
+        extended = {
+          connectionId: id,
+          fromRevision: revision,
+          toRevision: revision + 1,
+          repository: added[0]!,
+          route,
+        };
         return this.get(id)!;
       })
       .immediate();
+    if (extended) {
+      scopeLog.info('GitHub connection scope extended', {
+        stage: 'connection_scope',
+        code: 'github_repository_added',
+        ...extended,
+      });
+      notifyScopeExtended(extended);
+    }
+    return updated;
   }
   setAssignments(id: string, revision: number, accountIds: string[], actor: string) {
     const current = this.get(id);

@@ -37,7 +37,7 @@ const account = {
   label: 'Same label',
   provider: 'openai',
   billing: 'openai-api',
-  models: [{ id: 'luna', label: 'Luna' }],
+  models: [{ id: 'luna', label: 'Luna', inputImages: true }],
   modelDiscovery: { updatedAt: 999, stale: false },
   capabilities: { streaming: true, tools: true, images: false },
   credentialRef: '/secret',
@@ -328,7 +328,7 @@ it('includes the current Symposium catalog with owner-scoped identity even when 
       {
         ...account,
         label: 'Dynamic Symposium',
-        models: [{ id: 'dynamic-model', label: 'Dynamic model' }],
+        models: [{ id: 'dynamic-model', label: 'Dynamic model', inputImages: true }],
       },
     ],
   });

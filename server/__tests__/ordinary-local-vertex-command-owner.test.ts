@@ -3,12 +3,18 @@ import { EventStore } from '../event-store.js';
 import type { OrdinaryLocalCommandAdmission } from '../../packages/protocol/src/ordinary-local-admission.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
 import type { OrdinaryTurnLifecycle } from '../ordinary-turn-lifecycle.js';
-import { OrdinarySdkTurnEvidence } from '../ordinary-sdk-turn-evidence.js';
+import {
+  OrdinarySdkTurnEvidence,
+  readOrdinarySdkTurnDiagnostic,
+} from '../ordinary-sdk-turn-evidence.js';
 import { randomUUID } from 'node:crypto';
 import { replayEventsToMessages } from '../conversation-transcript.js';
 import type { OrdinarySdkCommandToolAuthority } from '../ordinary-local-vertex-sdk-query.js';
+import { createSessionEventCache } from '../session-event-cache.js';
 import {
   ordinarySdkRetryCommandId,
+  readOwnedVertexQueue,
+  readOwnedVertexQueueOverview,
   readOwnedVertexRetrySource,
 } from '../ordinary-local-vertex-queue.js';
 const stores: EventStore[] = [];
@@ -766,6 +772,60 @@ it.each([undefined, 'foreign-input'])(
     expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
   },
 );
+it.each([
+  [undefined, true, undefined],
+  [
+    { category: 'usage_exhausted', toolsStarted: true, resetsAt: 1_796_875_200_000 },
+    true,
+    'usage_limit',
+  ],
+  [
+    { category: 'usage_exhausted', toolsStarted: false, resetsAt: 1_796_875_200_000 },
+    false,
+    'usage_limit',
+  ],
+  [{ category: 'usage_exhausted', toolsStarted: false }, false, 'usage_limit'],
+] as const)(
+  'retains a settled usage refusal for retry confirmation and reset timing (%j)',
+  async (refusal, requiresConfirmation, retryReason) => {
+    const f = setup(undefined, true);
+    await f.owner.enqueue('first');
+    f.owner.assertInputCurrent('first');
+    f.owner.inputObserved('input');
+    await f.owner.resultObserved('input', true, { dispatchSuccessor: false, refusal });
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'session', 'first')).toMatchObject({
+      sdkOutcome: 'failed',
+      ...(refusal ? { refusal } : {}),
+    });
+    // A settled failure keeps the derived (not unsent) retry context either way.
+    expect(readOwnedVertexRetrySource(f.store, 'session')).toMatchObject({
+      sourceCommandId: 'first',
+      settledFailure: true,
+      requiresConfirmation,
+    });
+    const queue = readOwnedVertexQueue(f.store, 'session', true);
+    expect(queue).toMatchObject({
+      failed: 1,
+      retryable: true,
+      requiresRetryConfirmation: requiresConfirmation,
+    });
+    expect(queue.retryReason).toBe(retryReason);
+    expect(queue.retryAvailableAt).toBe(
+      refusal && 'resetsAt' in refusal ? refusal.resetsAt : undefined,
+    );
+  },
+);
+it('never records a refusal for a result settled by Stop', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  f.owner.assertInputCurrent('first');
+  f.owner.inputObserved('input');
+  f.store.transitionExecution(f.store.getExecutionAdmission('session', 'first')!.token, 'STOPPING');
+  await f.owner.resultObserved('input', true, {
+    refusal: { category: 'usage_exhausted', toolsStarted: false },
+  });
+  expect(readOrdinarySdkTurnDiagnostic(f.store, 'session', 'first')).not.toHaveProperty('refusal');
+});
 it('still fails a foreign result identity when no Stop is in progress', async () => {
   const f = setup(undefined, true);
   await f.owner.enqueue('first');
@@ -888,6 +948,11 @@ it('shows a prompt sent mid-turn as queued, then running when the turn ends and 
   await f.owner.enqueue('second');
   expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first']);
   expect(commandStates(f.store)).toEqual(['second:queued']);
+  // Stored with it, so a reload or another device also knows it waits for a turn.
+  expect(
+    f.store.getSessionEvents('session').find(({ type }) => type === 'ordinary_command_state')
+      ?.payload,
+  ).toMatchObject({ messageId: 'second', behindTurn: true });
   // A repeated enqueue of the same durable command is not shown twice.
   await f.owner.enqueue('second');
   expect(commandStates(f.store)).toEqual(['second:queued']);
@@ -910,6 +975,29 @@ it('shows a prompt sent mid-turn as queued, then running when the turn ends and 
   await f.owner.resultObserved('second-input');
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:completed']);
   expect(replayed()).toBe('completed');
+});
+it('settles a cancel against the turn starting: once started it is refused and runs exactly once', async () => {
+  const f = setup();
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  f.store.claimOrdinaryLocalVertexCommandDispatch('second');
+  f.store.completeOrdinaryLocalVertexCommand('second');
+  const cancels: string[] = [];
+  const begin = f.store.beginOrdinaryLocalVertexCommandExecution.bind(f.store);
+  vi.spyOn(f.store, 'beginOrdinaryLocalVertexCommandExecution').mockImplementation(
+    (id, commandId) => {
+      const execution = begin(id, commandId);
+      // The operator's cancel lands in the same instant the turn starts.
+      cancels.push(f.store.cancelOrdinaryLocalVertexQueuedCommand(id, commandId));
+      return execution;
+    },
+  );
+  await f.owner.complete('first');
+  expect(cancels).toEqual(['not_queued']);
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(f.store.getSendCommand('second')?.error).toBeFalsy();
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
 });
 it('shows a waiting command restored by a new owner after a restart as running, then final', async () => {
   const f = setup();
@@ -1004,4 +1092,144 @@ it('keeps admission and dispatch when the queued display state cannot be saved',
   append.mockRestore();
   expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
   expect(commandStates(f.store)).toEqual([]);
+});
+
+/** "first" runs; "second" waits behind it with its message stored, as a send does. */
+async function waitingSecond(recordEvidence = false, text = 'second') {
+  const f = setup(undefined, recordEvidence);
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, {
+    ...command('second'),
+    payload: { text, images: ['kept'] },
+  });
+  f.store.append('session', 'user_message', { v: 2, messageId: 'second', text });
+  await f.owner.enqueue('second');
+  f.store.claimOrdinaryLocalVertexCommandDispatch('second');
+  f.store.completeOrdinaryLocalVertexCommand('second');
+  const edit = (text: string, from = 'second') =>
+    f.store.editOrdinaryLocalVertexQueuedCommand({
+      sessionId: 'session',
+      commandId: 'second',
+      from,
+      text,
+    });
+  const shown = () =>
+    replayEventsToMessages(f.store.getSessionEvents('session'))
+      .find((row) => row.messageId === 'second')
+      ?.blocks.map(({ content }) => content);
+  const ran = () =>
+    f.query.push.mock.calls.map(([id, , payload]) => [id, (payload as { text: string }).text]);
+  return { ...f, edit, shown, ran };
+}
+it('runs an edited waiting prompt once, in its new wording, with everything else it was sent with', async () => {
+  const f = await waitingSecond();
+  expect(f.edit('second, reworded')).toEqual({ status: 'edited', seq: expect.any(Number) });
+  // Saving again after a lost reply is already done and changes nothing.
+  expect(f.edit('second, reworded')).toEqual({ status: 'edited' });
+  expect(readOwnedVertexQueueOverview(f.store, 'session').queued).toEqual([
+    { id: 'second', preview: 'second, reworded', editable: true },
+  ]);
+  expect(f.shown()).toEqual(['second, reworded']);
+  await f.owner.complete('first');
+  expect(f.ran()).toEqual([
+    ['first', 'first'],
+    ['second', 'second, reworded'],
+  ]);
+  expect(f.query.push.mock.calls[1]![2]).toMatchObject({ images: ['kept'] });
+  // The admission a late resend is compared with is untouched.
+  expect(f.store.getSendCommand('second')?.payload.text).toBe('second');
+});
+it('settles an edit against the turn starting: once started it is refused and the old wording runs once', async () => {
+  const f = await waitingSecond();
+  const edits: unknown[] = [];
+  const begin = f.store.beginOrdinaryLocalVertexCommandExecution.bind(f.store);
+  vi.spyOn(f.store, 'beginOrdinaryLocalVertexCommandExecution').mockImplementation(
+    (id, commandId) => {
+      const execution = begin(id, commandId);
+      // The operator's save lands in the same instant the turn starts.
+      edits.push(f.edit('too late'));
+      return execution;
+    },
+  );
+  await f.owner.complete('first');
+  expect(edits).toEqual([{ status: 'not_queued' }]);
+  expect(f.ran().slice(1)).toEqual([['second', 'second']]);
+  expect(f.shown()).toEqual(['second']);
+});
+it('runs the new wording when the edit lands during the last authority check before the start', async () => {
+  const f = await waitingSecond();
+  const edits: unknown[] = [];
+  let checks = 0;
+  // Every await before the start gives an edit a chance to land. Whichever one
+  // it uses, the prompt runs exactly once in the wording the edit reported.
+  f.assertCurrent.mockImplementation(async () => {
+    checks += 1;
+    if (!f.store.getExecutionAdmission('session', 'second'))
+      edits.push(f.edit(`attempt ${checks}`, checks === 1 ? 'second' : `attempt ${checks - 1}`));
+  });
+  await f.owner.complete('first');
+  expect(edits.length).toBeGreaterThan(0);
+  expect(edits).toEqual(edits.map(() => ({ status: 'edited', seq: expect.any(Number) })));
+  expect(f.ran().slice(1)).toEqual([['second', `attempt ${edits.length}`]]);
+  expect(f.shown()).toEqual([`attempt ${edits.length}`]);
+});
+it('keeps an edit through a server restart, and never overwrites another device', async () => {
+  const f = await waitingSecond();
+  f.edit('second, from the phone');
+  expect(f.edit('second, from the laptop')).toEqual({ status: 'changed' });
+  await f.owner.complete('first', false, undefined, { dispatchSuccessor: false });
+  await f.restart().enqueue('second');
+  expect(f.ran().slice(1)).toEqual([['second', 'second, from the phone']]);
+});
+it('repeats the edited wording when the failed turn is tried again', async () => {
+  const f = await waitingSecond(true);
+  f.edit('second, reworded');
+  f.owner.inputObserved('first-input');
+  await f.owner.resultObserved('first-input');
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input', true);
+  expect(readOwnedVertexRetrySource(f.store, 'session')?.command.payload.text).toBe(
+    'second, reworded',
+  );
+});
+it('shows the new wording from a transcript read that began before the edit', async () => {
+  const f = await waitingSecond();
+  const cache = createSessionEventCache(f.store);
+  const read = async () =>
+    replayEventsToMessages(await cache.read('session')).find((row) => row.messageId === 'second');
+  expect((await read())?.blocks[0]?.content).toBe('second');
+  const { seq } = f.edit('second, reworded') as { seq: number };
+  expect(await read()).toMatchObject({
+    editedSeq: seq,
+    blocks: [{ content: 'second, reworded' }],
+  });
+});
+it.each([
+  ['a command', '/review', 'second'],
+  ['nothing', '   ', 'second'],
+])('never turns a waiting prompt into %s', async (_case, text) => {
+  const f = await waitingSecond();
+  expect(f.edit(text)).toEqual({ status: 'not_editable' });
+  await f.owner.complete('first');
+  expect(f.ran().slice(1)).toEqual([['second', 'second']]);
+});
+it('leaves skill commands, peer messages, timers and attached context as they were sent', async () => {
+  const skill = await waitingSecond(false, '/review');
+  expect(skill.edit('something else', '/review')).toEqual({ status: 'not_editable' });
+  const envelope =
+    'The user has attached the following reference files for this message.\n' +
+    'Use them to inform your response.\n\n' +
+    '<context name="a" source="a">\nA\n</context>\n\n---CONTEXT_END---\nsecond';
+  const attached = await waitingSecond(false, envelope);
+  const automated = setup();
+  await automated.owner.enqueue('first');
+  automated.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('session-prompt:1'));
+  for (const [store, id, editable] of [
+    [skill.store, 'second', false],
+    [automated.store, 'session-prompt:1', false],
+    [attached.store, 'second', false],
+  ] as const)
+    expect(store.isQueuedCommandEditable('session', id)).toBe(editable);
+  expect(skill.store.isQueuedCommandEditable('another-session', 'second')).toBe(false);
+  expect(skill.edit('x', 'y')).toEqual({ status: 'not_editable' });
 });

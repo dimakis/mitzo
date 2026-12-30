@@ -94,6 +94,65 @@ describe('deferred Gemini durable compatibility', () => {
     await collect(new NativeResponsesRunner(options()).run('continue'));
     expect(JSON.stringify(fetchMock.mock.calls.at(-1)![1].body)).toContain('memory_exhausted');
   });
+  it('redacts retained image blocks for a model without image input, keeping the text history', async () => {
+    const profilesFile = join(root, 'text-only-profiles.json');
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(
+      profilesFile,
+      JSON.stringify([
+        {
+          id: 'personal',
+          label: 'Deferred Gemini',
+          provider: 'google-vertex',
+          projectId: 'fixture-project',
+          region: 'global',
+          credentialRef: '/credentials/fixture-adc.json',
+          models: [
+            {
+              id: 'gemini-text-only-fixture',
+              label: 'Text-only fixture',
+              inputModalities: ['text'],
+            },
+          ],
+        },
+      ]),
+    );
+    process.env.MITZO_ACCOUNT_PROFILES_FILE = profilesFile;
+    const textOnlyBinding: AccountBinding = {
+      ...binding,
+      model: 'gemini-text-only-fixture',
+    };
+    try {
+      const opts = options();
+      opts.binding = textOnlyBinding;
+      const imageContent: import('@mitzo/harness').ContentBlock[] = [
+        { type: 'text', text: 'describe this screenshot' },
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: 'aGVsbG8=' },
+        },
+      ];
+      const events = await collect(new NativeResponsesRunner(opts).run(imageContent));
+      expect(JSON.stringify(events)).not.toContain('aGVsbG8=');
+      const body = JSON.stringify(JSON.parse(fetchMock.mock.calls.at(-1)![1].body).contents);
+      expect(body).toContain('describe this screenshot');
+      expect(body).toContain('[image omitted: model has no image input]');
+      expect(body).not.toContain('aGVsbG8=');
+      // The redaction is durable: a restart does not restore the image blocks.
+      store.close();
+      store = new NativeResponsesStore(join(root, 'continuation.db'));
+      const restartedOpts = options();
+      restartedOpts.binding = textOnlyBinding;
+      await collect(new NativeResponsesRunner(restartedOpts).run('continue'));
+      const restarted = JSON.stringify(JSON.parse(fetchMock.mock.calls.at(-1)![1].body).contents);
+      expect(restarted).not.toContain('aGVsbG8=');
+      expect(JSON.stringify(store.load('app-id', textOnlyBinding)?.history)).not.toContain(
+        'aGVsbG8=',
+      );
+    } finally {
+      delete process.env.MITZO_ACCOUNT_PROFILES_FILE;
+    }
+  });
   it('persists signed history and tool outcomes before another request, without exposing credentials', async () => {
     fetchMock.mockResolvedValueOnce(response(1));
     const opts = options();

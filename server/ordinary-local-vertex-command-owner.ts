@@ -1,4 +1,4 @@
-import type { EventStore } from './event-store.js';
+import { effectiveCommandPayload, type EventStore } from './event-store.js';
 import { isDeepStrictEqual } from 'node:util';
 import { checkSkillTool } from '@mitzo/harness';
 import type { OrdinarySkillContext } from '@mitzo/protocol';
@@ -7,7 +7,7 @@ import {
   type OrdinarySdkInterruptTarget,
   type ExecutionToken,
 } from '@mitzo/protocol';
-import type { OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
+import type { OrdinaryLocalCommandAdmission, OrdinarySdkTurnRefusal } from '@mitzo/protocol';
 import {
   assertOrdinarySynchronousFence,
   type OrdinaryTurnLifecycle,
@@ -121,11 +121,14 @@ export class OrdinaryLocalVertexCommandOwner {
     commandState: 'queued' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled',
   ) {
     const { sessionId } = this.owners;
+    // This owner shows "queued" only for a command waiting behind another.
+    const waiting = commandState === 'queued' ? { behindTurn: true } : {};
     let seq: number;
     try {
       seq = this.owners.store.append(sessionId, 'ordinary_command_state', {
         messageId: commandId,
         commandState,
+        ...waiting,
       });
     } catch (error) {
       log.warn('SDK command display state could not be saved', {
@@ -146,6 +149,7 @@ export class OrdinaryLocalVertexCommandOwner {
         sessionId,
         messageId: commandId,
         commandState,
+        ...waiting,
         seq,
         prevSessionSeq: this.owners.store.getSessionPredecessorSeq(sessionId, seq),
       });
@@ -542,7 +546,12 @@ export class OrdinaryLocalVertexCommandOwner {
     {
       dispatchSuccessor = true,
       stoppedUnconfirmed = false,
-    }: { dispatchSuccessor?: boolean; stoppedUnconfirmed?: boolean } = {},
+      refusal,
+    }: {
+      dispatchSuccessor?: boolean;
+      stoppedUnconfirmed?: boolean;
+      refusal?: OrdinarySdkTurnRefusal;
+    } = {},
   ): Promise<void> {
     return this.#serialize(async () => {
       await this.#fence();
@@ -563,7 +572,13 @@ export class OrdinaryLocalVertexCommandOwner {
       // The owned query exposes a result only after sealing and settling its
       // original callbacks. Generic cleanup/abort never calls this path.
       if (inputUuid) {
-        this.owners.turnEvidence?.settled(commandId, inputUuid, failed ? 'failed' : 'completed');
+        // A Stop settles as stopped; only a failed result keeps its refusal.
+        this.owners.turnEvidence?.settled(
+          commandId,
+          inputUuid,
+          failed ? 'failed' : 'completed',
+          failed && !stopping ? refusal : undefined,
+        );
         this.owners
           .turnLifecycle?.(commandId)
           ?.terminal(commandId, inputUuid, failed ? 'failed' : 'completed');
@@ -622,7 +637,7 @@ export class OrdinaryLocalVertexCommandOwner {
   resultObserved(
     inputUuid: string | undefined,
     failed = false,
-    options?: { dispatchSuccessor?: boolean },
+    options?: { dispatchSuccessor?: boolean; refusal?: OrdinarySdkTurnRefusal },
   ): Promise<void> {
     if (
       this.#active &&
@@ -646,7 +661,10 @@ export class OrdinaryLocalVertexCommandOwner {
       });
       this.#resultObserved = true;
       this.#inputUuid = undefined;
-      return this.complete(commandId, failed, accepted, { ...options, stoppedUnconfirmed: true });
+      return this.complete(commandId, failed, accepted, {
+        dispatchSuccessor: options?.dispatchSuccessor,
+        stoppedUnconfirmed: true,
+      });
     }
     if (!this.#active || !inputUuid || this.#inputUuid !== inputUuid) {
       this.#failed = true;
@@ -730,7 +748,9 @@ export class OrdinaryLocalVertexCommandOwner {
     await this.#fence();
     assertPreparation();
     this.#turnLifecycle(commandId);
-    const payload = this.owners.store.getSendCommand(commandId)!.payload;
+    // Read and begin run without an await between them, so an edit either lands
+    // before this read or is refused by the begun execution.
+    const payload = effectiveCommandPayload(this.owners.store.getSendCommand(commandId)!);
     const skillContext = this.owners.store.getOrdinarySkillContext(
       this.owners.sessionId,
       commandId,

@@ -20,8 +20,7 @@ In guarded conversations (owned local Claude SDK and Codex), an unpaused queue
 hands each prompt to the conversation's durable server queue as soon as it is
 queued, even mid-turn. The server runs it when the current turn ends, ahead of
 timer, PR-wake and peer prompts, whether or not a browser is still connected.
-The transcript shows it as "Queued — waiting for the current turn" until it
-starts; the queue drawer can cancel it until then. Prompts are handed off one at
+Until then it is listed in "Up next" (see below). Prompts are handed off one at
 a time, each after the previous delivery receipt. A refused hand-off stays in
 the tray with Retry and pauses automatic dispatch.
 
@@ -37,6 +36,61 @@ prompt unsent indefinitely. Dimitri chose immediate hand-off ("get them all in")
 over keeping the browser tray as the default holding place, via the Mitzo CoS
 seat on 6 December 2026. Editing and reordering prompts in the server queue
 itself is a follow-up.
+
+## Where a waiting prompt is shown (30 December 2026)
+
+Reason: Dimitri reported on 23 December 2026 that a message sent during a turn
+appeared in the transcript, above the running turn's activity, instead of in the
+queue. The server hand-off above (#1553) caused this: the prompt left the tray
+at once and was drawn as a transcript row. The hand-off itself is unchanged.
+Dimitri approved this layout on 30 December 2026; the design ledger records it as
+`chat-status/waiting-prompts-up-next-2026-12-30`.
+
+- A prompt the server holds is listed first in "Up next", in dispatch order, and
+  is left out of the transcript. This covers Claude SDK and Codex chats.
+- Every accepted send passes through the server's queue, also to an idle chat.
+  Claude and Codex therefore store `behindTurn` with the `queued` state when
+  another command was active or ahead. Only such a prompt is waiting, so every
+  device agrees. Until that arrives, the sending client lists a prompt it handed
+  over during a turn as "Sending…", with nothing to cancel yet.
+- It can be read in full or cancelled. The server settles a cancel against the
+  turn starting in one transaction, so exactly one wins; a refused cancel says
+  so. A cancelled prompt stays in the transcript, marked "Cancelled".
+- When its turn starts it enters the transcript at that point, after the output
+  of the turn it waited for. The live view and a reload use the same rule
+  (`packages/protocol/src/waiting-prompt.ts`).
+- The state is durable, so a reload, another device or a server restart shows
+  the same prompt in "Up next". The newest transcript page reaches back to a
+  prompt the server still holds, up to the page cap.
+- The transcript leaves out only what "Up next" lists. If the server no longer
+  holds a prompt that is stored as queued, it returns to the transcript.
+- Timer, PR-wake and peer prompts keep their existing transcript rows.
+
+## Editing a waiting prompt (30 December 2026)
+
+Dimitri's approval of the layout above names this as its follow-up. Tapping a
+waiting prompt opens the same inline editor as a draft held on the device.
+
+- An edit changes only the text. The prompt keeps its ID, place in line,
+  attachments and reply.
+- The edit and the turn start take the same database lock, so exactly one wins.
+  An accepted edit is what runs. Once the turn starts, the edit is refused, the
+  screen says so, and the typed text stays in the editor. A Codex prompt that a
+  failed start or a retry put back in line counts as started.
+- The original admission is never rewritten, because resends and recovery compare
+  against it. `send_commands.edited_text` holds the latest wording, and
+  `effectiveCommandPayload` gives what runs. A queued Codex row takes the edit as
+  it is claimed and keeps `original_input` for a late resend.
+- The stored message carries the new wording for history and search. The
+  `ordinary_command_edited` event updates open devices, cached transcripts and
+  the search index.
+- Each save names the wording it replaces. If another device changed the prompt
+  first, the save is refused once and a second save replaces that version.
+- A lost reply is shown as unconfirmed. Saving the same text again is safe. A
+  sign-in that may not control the chat gets a definite refusal instead.
+- Skill commands, prompts with attached context files, and timer, PR-wake and
+  peer prompts cannot be edited. OpenShell Codex, Responses and Gemini chats do
+  not offer it yet. Those rows still open in full and can be cancelled.
 
 The implementation reuses UiIcon, MotionPresence, semantic theme roles, shared
 spacing/type/control tokens and the existing IndexedDB-backed queue. Storage flush

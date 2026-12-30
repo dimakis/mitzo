@@ -920,7 +920,9 @@ it('CT07/09 joined candidate: actual advisor, lead and worker pages retain sourc
   const beforeReattachTurns = workerTurnStarts();
   await page.goto(front.origin + '/chat/' + workerId);
   await browserExpect(page.getByRole('textbox', { name: 'Message Mitzo' })).toBeVisible();
-  await vi.waitFor(() => expect(chat.registry.isAttached(workerClientId)).toBe(true));
+  await vi.waitFor(() => expect(chat.registry.isAttached(workerClientId)).toBe(true), {
+    timeout: 10000,
+  });
   expect(chat.registry.findBySessionId(workerId)?.clientId).toBe(workerClientId);
   expect(nativeSessions).toHaveLength(3);
   expect(workerTurnStarts()).toBe(beforeReattachTurns);

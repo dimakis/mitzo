@@ -4,6 +4,7 @@ import type { EventStore } from './event-store.js';
 import type { CodexConversationStore } from './codex-conversation-store.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { assembleSourceSnapshots } from './source-snapshot-context.js';
+import { admittedCommandWordings } from './message-reply-context.js';
 import {
   ordinaryLocalCommandFingerprint,
   OrdinaryLocalCodexCommandRequestSchema,
@@ -217,8 +218,11 @@ export class RetainedLocalCodexRecovery {
         images?: unknown;
       };
       if (
-        queued.prompt !== assembleSourceSnapshots(p.text, p.sourceSnapshots) ||
-        (queued.intent ?? queued.prompt) !== (p.intent ?? p.text) ||
+        !admittedCommandWordings(this.events, this.commandId, p).some(
+          (wording) =>
+            queued.prompt === assembleSourceSnapshots(wording.text, wording.sourceSnapshots) &&
+            (queued.intent ?? queued.prompt) === (wording.intent ?? wording.text),
+        ) ||
         !isDeepStrictEqual(queued.images ?? [], p.images ?? []) ||
         queued.model !== this.receipt.selection.model ||
         (queued.reasoningEffort ?? null) !== this.receipt.selection.thinking

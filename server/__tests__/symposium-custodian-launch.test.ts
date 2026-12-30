@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import {
   custodianAppEnvironment,
   canonicalCustodianEnvironment,
@@ -104,19 +104,30 @@ it('rotates app authentication for every child while retaining the configured lo
 
 it('rejects a prior child JWT on generic replay, SSE and WebSocket authentication after replacement', async () => {
   const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  // The app logger writes to stdout by default, and auth now logs each login's
+  // lifecycle. Send the probes' logs to a file so stdout carries only their result.
+  const logDir = mkdtempSync(join(tmpdir(), 'mitzo-custodian-auth-probe-'));
+  const logFile = join(logDir, 'app.log');
+  onTestFinished(() => rmSync(logDir, { recursive: true, force: true }));
   const run = (env: NodeJS.ProcessEnv, code: string, input = '') => {
     const result = spawnSync(
       process.execPath,
       ['--import', 'tsx', '--input-type=module', '-e', code],
       {
         cwd: process.cwd(),
-        env: { ...env, NODE_ENV: 'test' },
+        env: { ...env, NODE_ENV: 'test', LOGGER_SYNC: '1', LOG_FILE_PATH: logFile },
         input,
         encoding: 'utf8',
         timeout: 15000,
       },
     );
-    if (result.status !== 0) throw new Error('Offline child authentication probe failed');
+    if (result.status !== 0)
+      throw new Error(
+        `Offline child authentication probe failed (status ${result.status}, signal ${result.signal}): ${String(result.error ?? '')} ${String(result.stderr ?? '').slice(-2000)}`,
+      );
     return result.stdout.trim();
   };
   const source = { PATH: process.env.PATH, AUTH_PASSPHRASE: 'synthetic-custodian-test-passphrase' };
@@ -154,6 +165,9 @@ it('rejects a prior child JWT on generic replay, SSE and WebSocket authenticatio
     freshSse: { next: true, status: 200 },
     freshWs: true,
   });
+  const logged = readFileSync(logFile, 'utf8');
+  expect(logged).toContain('operator_login_created');
+  expect(logged).toContain('operator_login_revoked');
 });
 
 it('preserves explicit ordinary sandbox routing without forwarding provider management credentials', () => {

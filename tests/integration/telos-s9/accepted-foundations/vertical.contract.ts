@@ -12,6 +12,14 @@ afterEach(async () => {
   await cleanupS9Fixtures();
 });
 
+// One journey through real Git, SQLite and four durable restarts; its cost is
+// the behavior. Uncontended Linux CI ran it in 1.3 s, a saturated shard in over
+// 5 s (main e19f5fb0, run 48816335341, while neighbouring workers' workspace
+// checks took 5-6 s). Locally under contention it took 3.0-4.8 s, about 1.5 s
+// of it synchronous git subprocesses. It is CPU-bound, not racy, so Vitest's
+// 5 s default is too tight for this file; 30 s still fails a stuck journey fast.
+vi.setConfig({ testTimeout: 30_000 });
+
 it('CT06/17/18 partial: origin and actual advisor-created child reach accepted delegation, retained result and explicit task review without pre-seeding the child', async () => {
   const f = await createS9Fixture({ seedChild: false });
   const childIds = () => {

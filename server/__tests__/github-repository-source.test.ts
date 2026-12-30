@@ -111,6 +111,38 @@ it('previews the canonical default branch and exact remote commit without clonin
   expect(f.run.mock.calls.every(([command]) => command === 'gh')).toBe(true);
 });
 
+it('previews through the shared REST broker without an unmetered gh call', async () => {
+  const f = await fixture();
+  const read = vi.fn(async (endpoint: string) => ({
+    status: 200,
+    body: JSON.stringify(
+      endpoint === '/repos/example/repo/branches/main'
+        ? { name: 'main', commit: { sha: f.oid } }
+        : { full_name: 'example/repo', default_branch: 'main', size: 1, archived: false },
+    ),
+  }));
+  expect(await inspectGithubRepositorySource('example/repo', f.signal, f.run, read)).toMatchObject({
+    repository: 'example/repo',
+    baseBranch: 'main',
+    baseOid: f.oid,
+  });
+  expect(read.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+    '/repos/example/repo',
+    '/repos/example/repo/branches/main',
+  ]);
+  expect(f.run).not.toHaveBeenCalled();
+});
+
+it('refuses a broker non-200 without falling back to an unmetered gh call', async () => {
+  const f = await fixture();
+  const read = vi.fn(async () => ({ status: 404, body: '' }));
+  await expect(
+    inspectGithubRepositorySource('example/repo', f.signal, f.run, read),
+  ).rejects.toThrow('GitHub repository lookup failed with status 404');
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(f.run).not.toHaveBeenCalled();
+});
+
 it('prepares a retained repository-chat draft with Mitzo-sized metadata and expanded source', async () => {
   const f = await fixture();
   // Mitzo measured 73,054 KiB on GitHub and about 87 MiB expanded on 21 October.
@@ -247,6 +279,57 @@ it('creates an independent feature checkout pinned to the preview without execut
   );
   await writeFile(join(target, 'file.txt'), 'task change\n');
   expect(await readFile(join(f.source, 'file.txt'), 'utf8')).toBe('original\n');
+});
+
+it('prepares a consultation checkout at the reviewed head with its base comparison', async () => {
+  const f = await fixture();
+  // A feature branch diverged from main, as a lead's review head would be.
+  f.git(f.source, 'checkout', '-q', '-b', 'mitzo/lead-1');
+  await writeFile(join(f.source, 'file.txt'), 'the reviewed change\n');
+  f.git(f.source, 'commit', '-qam', 'reviewed');
+  const head = f.git(f.source, 'rev-parse', 'HEAD');
+  const target = join(f.root, 'head-task');
+  const result = await prepareGithubRepositorySource(
+    {
+      repository: 'example/repo',
+      baseBranch: 'main',
+      baseOid: head,
+      comparison: { baseTipOid: f.oid, mergeBaseOid: f.oid, headRef: 'mitzo/lead-1' },
+    },
+    target,
+    'mitzo/task-123',
+    f.signal,
+    f.run,
+  );
+  expect(result).toMatchObject({ baseOid: head, directory: target });
+  // The reviewer starts at the head, on the task branch.
+  expect(f.git(target, 'symbolic-ref', '--short', 'HEAD')).toBe('mitzo/task-123');
+  expect(f.git(target, 'rev-parse', 'HEAD')).toBe(head);
+  expect(await readFile(join(target, 'file.txt'), 'utf8')).toBe('the reviewed change\n');
+  // The base branch refs show the tip the review compares against, and the
+  // lead's branch is named for display, so a diff against origin/main works.
+  expect(f.git(target, 'rev-parse', 'refs/heads/main')).toBe(f.oid);
+  expect(f.git(target, 'rev-parse', 'refs/remotes/origin/main')).toBe(f.oid);
+  expect(f.git(target, 'rev-parse', 'refs/remotes/origin/mitzo/lead-1')).toBe(head);
+  expect(f.git(target, 'diff', '--name-only', 'origin/main..HEAD')).toBe('file.txt');
+});
+
+it('refuses a comparison whose head ref equals the base branch', async () => {
+  const f = await fixture();
+  await expect(
+    prepareGithubRepositorySource(
+      {
+        repository: 'example/repo',
+        baseBranch: 'main',
+        baseOid: f.oid,
+        comparison: { baseTipOid: f.oid, mergeBaseOid: f.oid, headRef: 'main' },
+      },
+      join(f.root, 'bad-comparison'),
+      'mitzo/task-123',
+      f.signal,
+      f.run,
+    ),
+  ).rejects.toThrow('Head ref must differ from the base branch');
 });
 
 it('refuses a moved starting commit and cleans only its own preparation directory', async () => {

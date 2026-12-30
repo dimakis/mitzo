@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { CodexLifecycleTransport } from '../codex-app-server-client.js';
@@ -49,6 +49,71 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+// The first stage used to load the whole chat runtime graph cold inside its own
+// 20 s budget: 4.1 s locally against 0.65 s for each later stage, and over 20 s
+// under parallel CPU load, after which its abandoned body raced the next stage.
+// Load the graph once under its own deadline; every stage still evaluates fresh
+// modules after vi.resetModules().
+beforeAll(async () => {
+  await import('./fixtures/owned-ordinary-workspace-runtime.js');
+  const chat = await import('../chat.js');
+  const { closeAgentLibrary } = await import('../agent-library-runtime.js');
+  closeAgentLibrary();
+  chat.eventStore.close();
+}, 120_000);
+
+const CHILD_RELEASE_DEADLINE_MS = 5_000;
+/**
+ * Revokes the operator login and waits a bounded time for the launched child to
+ * leave the registry. If it does not, closes the child transport itself and fails
+ * with a stable code. A teardown failure never replaces the stage's own failure.
+ */
+async function releaseLaunchedChild(input: {
+  revoke: () => void;
+  childId: string | null;
+  isRegistered: (childId: string) => boolean;
+  closeTransport: () => void;
+  failure: unknown;
+}) {
+  input.revoke();
+  const childId = input.childId;
+  if (!childId) return;
+  const released = (timeout: number) =>
+    vi.waitFor(() => expect(input.isRegistered(childId)).toBe(false), { timeout, interval: 20 });
+  try {
+    await released(CHILD_RELEASE_DEADLINE_MS);
+    return;
+  } catch (cause) {
+    input.closeTransport();
+    let closed = true;
+    try {
+      await released(1_000);
+    } catch {
+      closed = false;
+    }
+    const error = Object.assign(
+      Error(
+        `owned_runtime_teardown_timeout: child ${childId} stayed registered ${CHILD_RELEASE_DEADLINE_MS} ms after login revocation; ` +
+          (closed
+            ? 'closing its transport released it'
+            : 'it stayed registered after its transport closed'),
+        { cause },
+      ),
+      { code: 'owned_runtime_teardown_timeout' },
+    );
+    if (input.failure === undefined) throw error;
+    // Keep the stage's own failure as the reported cause; record the teardown one.
+    console.error(
+      JSON.stringify({
+        stage: 'owned_runtime_teardown',
+        code: error.code,
+        childId,
+        transportCloseReleased: closed,
+      }),
+    );
+  }
+}
+
 it.each([
   'normal',
   'coordinator-tools',
@@ -56,6 +121,7 @@ it.each([
   'after-reservation',
   'before-dispatch',
   'remove-prepared',
+  'disk-runs-out',
 ] as const)(
   'starts or resumes real ordinary ownership exactly once after %s',
   async (stage) => {
@@ -116,6 +182,8 @@ it.each([
       .spyOn(native.CodexAppServerClient, 'launchIsolated')
       .mockImplementation((_home, _env, callbacks) => {
         lifecycle = callbacks;
+        // Each launch gets a transport of its own to close.
+        closed = false;
         return f.first.rpc as unknown as ReturnType<
           typeof native.CodexAppServerClient.launchIsolated
         >;
@@ -131,6 +199,9 @@ it.each([
       await import('../agent-library-transport.js');
     const store = new SessionLaunchStore(join(f.configuredWorkspace, '.mitzo', 'events.db'));
     cleanups.push(() => store.close());
+    // Runs first: a body abandoned by its timeout loses authority before the
+    // stores close, instead of continuing into the next stage.
+    cleanups.push(() => f.signal.abort(Error('Stage ended')));
     const port = createSessionLaunchPort();
     const originalStart = port.start;
     let startupError: unknown;
@@ -186,9 +257,70 @@ it.each([
       },
     };
     let childId: string | null = null;
+    let failure: unknown;
     try {
       expect(launch).not.toHaveBeenCalled();
       let created: Awaited<ReturnType<typeof service.approve>>;
+      if (stage === 'disk-runs-out') {
+        const assertSpace = port.assertSpace.bind(port);
+        // Space is there at the preflight and gone at the workspace claim.
+        vi.spyOn(port, 'assertSpace').mockImplementationOnce(async (configuration) => {
+          await assertSpace(configuration);
+          vi.stubEnv('MITZO_DISK_FLOOR_GB', '99999999');
+        });
+        type Operator = Omit<typeof authority, 'operatorConnectionId'> & {
+          operatorConnectionId: string;
+        };
+        const asOperator = <T>(action: (current: Operator) => Promise<T>) =>
+          withAgentLibraryRecoveryAuthorization(f.auth, async (operatorConnectionId) =>
+            action({ ...authority, operatorConnectionId: operatorConnectionId! }),
+          );
+        const stopped = await asOperator((current) =>
+          service.approve(proposal.proposalId, 'user', edits, proposal.revision, current),
+        );
+        const advice =
+          /^Not enough disk: .* GB free, need 99999999 GB\. Nothing ran, and this request cannot be resumed\..*start it again as a new request\.$/;
+        expect(stopped.state).toBe('failed');
+        expect(stopped.error).toMatch(advice);
+        expect(
+          f.first.rpc.request.mock.calls.filter(([method]) => method === 'turn/start'),
+        ).toHaveLength(0);
+        // The card reads the same on its next refresh, and is not resumable.
+        const refreshed = await asOperator((current) =>
+          service.refresh(proposal.proposalId, 'user', current),
+        );
+        expect(refreshed).toEqual(stopped);
+        await expect(
+          asOperator((current) =>
+            service.resume(proposal.proposalId, 'user', refreshed.revision, current),
+          ),
+        ).rejects.toThrow(/Startup changed/);
+        // The advised next step, once there is space again.
+        vi.stubEnv('MITZO_DISK_FLOOR_GB', undefined);
+        const again = store.propose({
+          operatorId: 'user',
+          sourceSessionId: f.first.receipt.sessionId,
+          requestId: randomUUID(),
+          ...edits,
+        });
+        const restarted = await asOperator((current) =>
+          service.approve(again.proposalId, 'user', edits, again.revision, current),
+        );
+        childId = restarted.childSessionId;
+        expect(childId).not.toBe(stopped.childSessionId);
+        expect(restarted.state, restarted.error).toMatch(/created|running/);
+        await vi.waitFor(() =>
+          expect(
+            f.first.rpc.request.mock.calls.filter(([method]) => method === 'turn/start'),
+          ).toHaveLength(1),
+        );
+        expect((await service.refresh(again.proposalId, 'user', authority)).state).toBe('running');
+        // The refused command stays retained and was never dispatched.
+        expect(chat.eventStore.getOrdinaryCommandAdmission(stopped.commandId!)?.state).toBe(
+          'uncertain',
+        );
+        return;
+      }
       if (stage === 'before-reservation') {
         store.approve(proposal.proposalId, 'user', edits, proposal.revision);
         store.claimStart(proposal.proposalId);
@@ -327,10 +459,17 @@ it.each([
           expect(tools.map((tool) => tool.name)).toContain(name);
       }
       expect(f.forbidden).not.toHaveBeenCalled();
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      revokeAuthSession(f.auth);
-      if (childId)
-        await vi.waitFor(() => expect(chat.registry.findBySessionId(childId!)).toBeNull());
+      await releaseLaunchedChild({
+        revoke: () => revokeAuthSession(f.auth),
+        childId,
+        isRegistered: (id) => Boolean(chat.registry.findBySessionId(id)),
+        closeTransport: () => f.first.rpc.close(),
+        failure,
+      });
     }
   },
   20000,

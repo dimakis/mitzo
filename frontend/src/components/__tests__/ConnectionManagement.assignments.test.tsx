@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionCard } from '../ConnectionManagement';
@@ -10,8 +10,9 @@ import {
 } from '../../lib/connection-change-authorization';
 import type { PendingConnectionChange } from '../../lib/connection-change-authorization';
 
-const api = vi.hoisted(() => ({ updateAssignments: vi.fn() }));
+const api = vi.hoisted(() => ({ updateAssignments: vi.fn(), addGithubRepository: vi.fn() }));
 vi.mock('../../lib/connections-api', () => ({
+  addGithubRepository: api.addGithubRepository,
   deleteConnection: vi.fn(),
   getConnectionCapabilityGrants: vi.fn().mockResolvedValue([]),
   retryConnection: vi.fn(),
@@ -92,6 +93,7 @@ const checkbox = () => screen.getByRole('checkbox', { name: 'claude-account' });
 
 beforeEach(() => {
   api.updateAssignments.mockReset().mockResolvedValue({});
+  api.addGithubRepository.mockReset().mockResolvedValue({});
 });
 afterEach(cleanup);
 
@@ -113,6 +115,31 @@ describe('AI accounts with access', () => {
         id: 'github',
         revision: 4,
         accountIds: ['claude-account'],
+        csrf: 'fresh-csrf',
+      }),
+    );
+  });
+});
+
+describe('GitHub repositories', () => {
+  it('names a retained repository add beside the repository control, not under AI accounts', async () => {
+    render(<Harness />);
+    fireEvent.change(screen.getByLabelText('Repository to add'), {
+      target: { value: 'dimakis/centaur' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Review addition' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add repository' }));
+    expect(api.addGithubRepository).not.toHaveBeenCalled();
+    const repositories = screen.getByRole('region', { name: 'GitHub repositories' });
+    expect(within(repositories).getByText(/Add dimakis\/centaur to GitHub\./)).toBeTruthy();
+    const accounts = screen.getByRole('group', { name: 'AI accounts with access' });
+    expect(within(accounts).queryByText(/dimakis\/centaur/)).toBeNull();
+    fireEvent.click(within(repositories).getByRole('button', { name: 'Confirm your identity' }));
+    await waitFor(() =>
+      expect(api.addGithubRepository).toHaveBeenCalledWith({
+        id: 'github',
+        revision: 4,
+        repository: 'dimakis/centaur',
         csrf: 'fresh-csrf',
       }),
     );

@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, cleanup } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
-import { chatStorage } from '../../lib/large-chat-storage';
+import { chatStorage, CHAT_STORAGE_CHANGED } from '../../lib/large-chat-storage';
 import { useDraft, type DraftSessionAssignment } from '../useDraft';
 import {
   createChatDraft,
@@ -650,4 +650,49 @@ it('offers a shared next draft before unload while preserving the original uncer
   expect(restored.result.current[0]).toBe(
     'Keep the next draft while the other agent is uncertain.',
   );
+});
+
+describe('a composer opened before saved chats could be read', () => {
+  const unavailable = () => {
+    const spies = [
+      vi.spyOn(chatStorage, 'loaded', 'get').mockReturnValue(false),
+      ...(['getItem', 'setItem', 'setRevision', 'removeItem'] as const).map((method) =>
+        vi.spyOn(chatStorage, method).mockImplementation(() => {
+          throw Error('Saved chat storage is loading');
+        }),
+      ),
+    ];
+    return () => {
+      for (const spy of spies) spy.mockRestore();
+      act(() => void window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED)));
+    };
+  };
+
+  it('shows the saved draft once storage loads', () => {
+    localStorage.setItem('mitzo-draft-worker', 'Saved earlier');
+    const recover = unavailable();
+    const view = renderHook(() => useDraft('worker'));
+    expect(view.result.current[0]).toBe('');
+    recover();
+    expect(view.result.current[0]).toBe('Saved earlier');
+  });
+
+  it('keeps both the saved draft and what was typed without it', () => {
+    localStorage.setItem('mitzo-draft-worker', 'Saved earlier');
+    const recover = unavailable();
+    const view = renderHook(() => useDraft('worker'));
+    act(() => view.result.current[1]('Typed meanwhile'));
+    recover();
+    expect(view.result.current[0]).toBe('Saved earlier\n\nTyped meanwhile');
+    view.unmount();
+    expect(localStorage.getItem('mitzo-draft-worker')).toBe('Saved earlier\n\nTyped meanwhile');
+  });
+
+  it('does not replace a loaded draft on later storage changes', () => {
+    const view = renderHook(() => useDraft('worker'));
+    act(() => view.result.current[1]('Mine'));
+    localStorage.setItem('mitzo-draft-worker', 'Another tab');
+    act(() => void window.dispatchEvent(new Event(CHAT_STORAGE_CHANGED)));
+    expect(view.result.current[0]).toBe('Mine');
+  });
 });

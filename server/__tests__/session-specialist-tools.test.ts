@@ -7,7 +7,10 @@ import { sessionProfileTools, profileToolDefinitions } from '../session-profile-
 import { agentToolCatalog } from '../agent-tool-catalog.js';
 import { revokeAuthSession } from '../auth.js';
 import { callbackOutcome, TurnCallbacks } from '../turn-callbacks.js';
-import { SpecialistContextLimitError } from '../specialist-context-envelope.js';
+import {
+  ConsultationHeadUnavailableError,
+  SpecialistContextLimitError,
+} from '../specialist-context-envelope.js';
 import { EventStore } from '../event-store.js';
 
 const fixture = vi.hoisted(() => ({
@@ -105,6 +108,7 @@ it('delivers exact context-limit components as a settled no-start tool result', 
     components: {
       assignment: 36000,
       reviewContribution: 0,
+      headSection: 0,
       sourceMetadata: 0,
       purpose: 0,
       joiningBrief: 0,
@@ -141,6 +145,78 @@ it('delivers exact context-limit components as a settled no-start tool result', 
   expect(JSON.parse(result!.content).message).toContain('Narrow');
   expect(callbackOutcome(result)).toBe('settled');
   await expect(callbacks.settle(signal())).resolves.toBeUndefined();
+});
+it('delivers the reviewed-head refusal as a settled no-start tool result with the head passthrough', async () => {
+  const { tool } = tools();
+  const headOid = 'c'.repeat(40);
+  fixture.consult.mockRejectedValueOnce(
+    new ConsultationHeadUnavailableError(
+      { headOid, reason: 'Commit is not available from GitHub' },
+      true,
+    ),
+  );
+  const callbacks = new TurnCallbacks({ retainUnknownOutcomes: true });
+  const result = await callbacks.track(() =>
+    tool.execute(
+      'SymposiumConsult',
+      {
+        operation: 'consult',
+        requestId: randomUUID(),
+        policyId: randomUUID(),
+        role: 'reviewer',
+        assignment: 'Review',
+        headOid,
+        headRef: 'mitzo/lead-1',
+      },
+      signal(),
+      call,
+    ),
+  );
+  expect(result?.isError).toBe(true);
+  expect(JSON.parse(result!.content)).toMatchObject({
+    error: 'consultation_head_unavailable',
+    outcome: 'not_started',
+    stage: 'context_preflight',
+    head: { headOid, reason: 'Commit is not available from GitHub' },
+  });
+  expect(JSON.parse(result!.content).message).toContain('pass headOid explicitly');
+  expect(callbackOutcome(result)).toBe('settled');
+  await expect(callbacks.settle(signal())).resolves.toBeUndefined();
+  // The explicit head reached the service input unchanged.
+  expect(fixture.consult.mock.calls[0][2]).toMatchObject({
+    headOid,
+    headRef: 'mitzo/lead-1',
+  });
+});
+it('keeps an existing request unsettled when its reviewed head is unavailable', async () => {
+  const { tool } = tools();
+  fixture.consult.mockRejectedValueOnce(
+    new ConsultationHeadUnavailableError({ reason: 'mirror lookup failed' }, false),
+  );
+  const callbacks = new TurnCallbacks({ retainUnknownOutcomes: true });
+  const result = await callbacks.track(() =>
+    tool.execute(
+      'SymposiumConsult',
+      {
+        operation: 'consult',
+        requestId: randomUUID(),
+        policyId: randomUUID(),
+        role: 'reviewer',
+        assignment: 'Review',
+      },
+      signal(),
+      call,
+    ),
+  );
+  expect(result?.isError).toBe(true);
+  const body = JSON.parse(result!.content);
+  expect(body).toMatchObject({
+    error: 'consultation_head_unavailable',
+    outcome: 'existing_request',
+    stage: 'context_preflight',
+  });
+  expect(body.message).toContain('The existing request is retained');
+  expect(callbackOutcome(result)).not.toBe('settled');
 });
 it('returns the durable overlap diagnostic when consultation fails before reservation', async () => {
   const events = new EventStore(':memory:');

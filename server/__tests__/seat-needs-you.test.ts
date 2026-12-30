@@ -176,6 +176,45 @@ it('is a view of Inbox: resolving or expiring the Inbox item removes it, and not
   });
 });
 
+it('keeps an expired question as an unanswered item, after live requests, until dismissed', () => {
+  approval(
+    'ask',
+    'worker-a',
+    {
+      toolName: 'AskUserQuestion',
+      toolInput: '',
+      expiresAt: NOW - 1,
+      questions: [
+        {
+          id: 'q',
+          header: 'Chats',
+          question: 'What do you look for first in Chats?',
+          options: [],
+          multiSelect: false,
+        },
+      ],
+    },
+    NOW - 600_000,
+  );
+  approval('live', 'e109a6fa', { expiresAt: NOW + 60_000 });
+  let result = view('seat');
+  expect(result.items.map((item) => item.id)).toEqual(['permission:ask']);
+  expect(view().items.map((item) => item.id)).toEqual(['permission:live', 'permission:ask']);
+  expect(result.items[0]).toMatchObject({
+    kind: 'question',
+    unanswered: true,
+    detail: 'What do you look for first in Chats?',
+    relation: 'worker',
+    chat: { id: 'worker-a', title: 'Slice 2 worker', href: '/chat/worker-a' },
+    expiresAt: null,
+    expiresInMs: null,
+    respond: null,
+  });
+  notifications.archive('permission:ask', NOW);
+  result = view('seat');
+  expect(result.count).toBe(0);
+});
+
 const blockedTimer = (id: string, sessionId: string, updatedAt = NOW - 120_000) => ({
   id,
   sessionId,
@@ -288,12 +327,65 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     expect(result.items.filter((item) => item.kind === 'disk')).toHaveLength(1);
     expect(result.count).toBe(result.items.length);
   }
-  // Above the floor, or when the volume cannot be read, there is no disk item.
+  // Low, but not refused yet: one warning with its own ID.
+  const low = { freeBytes: 31 * GiB, floorBytes: 20 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+  expect(needsYouView({ ...base, diskFloor: () => low, scope: 'seat' }).items[0]).toMatchObject({
+    id: 'disk:low',
+    kind: 'disk',
+    title: 'Disk space is low: 31 GB free',
+    detail: expect.stringContaining('Below 20 GB'),
+  });
+  // With the floor off nothing is ever refused, so the warning must not say so.
+  const off = { ...low, floorBytes: 0 };
+  const [offItem] = needsYouView({ ...base, diskFloor: () => off, scope: 'seat' }).items;
+  expect(offItem).toMatchObject({
+    id: 'disk:low',
+    detail: expect.stringContaining('floor is off'),
+  });
+  expect(offItem!.detail).not.toMatch(/refuses/);
+  // With enough space, or when the volume cannot be read, there is no disk item.
   for (const diskFloor of [
     () => ({ ...below, freeBytes: 40 * GiB, belowFloor: false }),
+    () => ({ ...low, freeBytes: 40 * GiB }),
     () => undefined,
   ])
     expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(
       false,
     );
+});
+
+// 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.
+it('shows a stopped chat in its requesting seat, and resolves it when the chat resumes', () => {
+  const stopped = (id: string, sessionId: string, relatedSessionId?: string) =>
+    notifications.record(
+      {
+        id: `stopped:${sessionId}:${id}`,
+        kind: 'session',
+        title: 'r17 author stopped',
+        body: 'It stopped mid-turn because the Mitzo sign-in that started it expired.',
+        sessionId,
+        ...(relatedSessionId ? { relatedSessionId } : {}),
+        inbox: {
+          agent: 'mitzo',
+          tags: ['stopped-chat'],
+          category: 'alert',
+          severity: 'warning',
+          needsAttention: true,
+          status: 'open',
+        },
+      },
+      NOW - 1_000,
+    );
+  // Started by the seat term but never registered as a worker.
+  stopped('cmd-1', 'unregistered-child', 'term-1');
+  // Started by a chat with no seat at all.
+  stopped('cmd-2', 'stranger-child', 'stranger');
+  expect(view('seat').items.map((item) => [item.id, item.relation, item.kind])).toEqual([
+    ['stopped:unregistered-child:cmd-1', 'worker', 'inbox'],
+  ]);
+  expect(view('all').items.map((item) => item.id)).toContain('stopped:stranger-child:cmd-2');
+  // Only this chat's stopped rows resolve when it starts its next turn.
+  expect(notifications.resolveStoppedChat('unregistered-child')).toBe(1);
+  expect(notifications.resolveStoppedChat('unregistered-child')).toBe(0);
+  expect(view('all').items.map((item) => item.id)).toEqual(['stopped:stranger-child:cmd-2']);
 });

@@ -26,29 +26,12 @@ import {
   restoreDependencySet,
   sharedBrowsersMarker,
 } from './lib/dependency-store.mjs';
+import { failureCode, git, snapshotCommit } from './lib/host-commands.mjs';
+import { seedRustCaches } from './lib/rust-dependency-seed.mjs';
 
 // Only reviewed host code writes the store: an operator's `setup:dev:host` or
 // the release's launchd job. Task sandboxes cannot write the fixed store root,
 // and no flag or environment variable turns a session into a writer.
-const git = (args, home) =>
-  promisify(execFile)('git', args, {
-    encoding: 'utf8',
-    // No user/system Git configuration (insteadOf rewrites, credential helpers).
-    env: {
-      PATH: process.env.PATH,
-      HOME: home,
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-  });
-
-async function snapshotCommit(repository, build, revision = 'HEAD') {
-  const archive = join(build, 'source.tar');
-  await git(['-C', repository, 'archive', '--format=tar', '--output', archive, revision], build);
-  await promisify(execFile)('tar', ['-xf', archive, '-C', build]);
-  await rm(archive);
-}
 
 /** Shared browsers against the snapshot's locked Playwright, from source only. */
 async function browserState(store, build) {
@@ -109,11 +92,7 @@ export async function installSharedBrowsers({
       );
       await rm(home, { recursive: true });
     } catch (cause) {
-      // Report a stable code only; installer output can be large or sensitive.
-      if (/^[A-Za-z_]{1,64}$/.test(cause.code ?? '')) return `failed:${cause.code}`;
-      if (Number.isInteger(cause.code)) return `failed:exit_${cause.code}`;
-      if (cause.signal) return `failed:signal_${cause.signal}`;
-      return 'failed:install_failed';
+      return `failed:${failureCode(cause) ?? 'install_failed'}`;
     }
     await writeFile(
       join(pending, sharedBrowsersMarker),
@@ -146,6 +125,10 @@ export async function seedDependencyStore({
   browsers = installSharedBrowsers,
   // The toolchain specification this setup implementation builds with.
   toolchainKey = developmentToolchainKey(),
+  // Local Rust repositories whose download caches and toolchains to share.
+  cargoRepositories,
+  rustSearchPath,
+  rust = seedRustCaches,
 } = {}) {
   cwd = await realpath(cwd);
   store = await ownedDirectory(store);
@@ -232,6 +215,18 @@ export async function seedDependencyStore({
       }
       published.browsers = await browsers({ store, build });
     }
+    // Rust caches are independent of the Node entry: every failure is reported
+    // in `rust` and never blocks the Node seed, retention or cleanup.
+    try {
+      published.rust = await rust({
+        store,
+        build,
+        repositories: cargoRepositories,
+        searchPath: rustSearchPath,
+      });
+    } catch (cause) {
+      published.rust = { status: `failed:${failureCode(cause) ?? 'rust_seed_failed'}` };
+    }
     let consumers = usageRoots;
     if (!consumers) {
       const scan = await managedDependencyConsumers({ containers });
@@ -260,8 +255,9 @@ export async function seedDependencyStore({
 }
 
 /** The release's own consumer locations: REPO_PATH and MITZO_ORDINARY_TASK_ROOT
- * from its .env (no other value is read) and REPO_PATH's .mitzo.json `repos`. */
-async function releaseContainers(release) {
+ * from its .env (no other value is read) and REPO_PATH's .mitzo.json `repos`,
+ * plus that file's optional `dependencyStore.cargoRepositories` to seed. */
+async function releaseConfiguration(release) {
   const read = async (path, parse) => {
     try {
       return parse(await readFile(path, 'utf8'));
@@ -271,14 +267,19 @@ async function releaseContainers(release) {
     }
   };
   const env = await read(join(release, '.env'), parseEnv);
-  const repos = isAbsolute(env.REPO_PATH ?? '')
-    ? ((await read(join(env.REPO_PATH, '.mitzo.json'), JSON.parse)).repos ?? {})
+  const config = isAbsolute(env.REPO_PATH ?? '')
+    ? await read(join(env.REPO_PATH, '.mitzo.json'), JSON.parse)
     : {};
-  return defaultConsumerContainers(
-    { REPO_PATH: env.REPO_PATH, MITZO_ORDINARY_TASK_ROOT: env.MITZO_ORDINARY_TASK_ROOT },
-    undefined,
-    typeof repos === 'object' && repos ? Object.values(repos) : [],
-  );
+  const repos = config.repos ?? {};
+  const cargoRepositories = config.dependencyStore?.cargoRepositories;
+  return {
+    containers: defaultConsumerContainers(
+      { REPO_PATH: env.REPO_PATH, MITZO_ORDINARY_TASK_ROOT: env.MITZO_ORDINARY_TASK_ROOT },
+      undefined,
+      typeof repos === 'object' && repos ? Object.values(repos) : [],
+    ),
+    cargoRepositories: Array.isArray(cargoRepositories) ? cargoRepositories : [],
+  };
 }
 
 /** The launchd job (com.mitzo.dependency-store). Seeds the deployed release's
@@ -295,13 +296,15 @@ export async function scheduledSeed({
 } = {}) {
   release = await realpath(release);
   const commit = (await git(['-C', release, 'rev-parse', 'HEAD^{commit}'], release)).stdout.trim();
+  const { containers, cargoRepositories } = await releaseConfiguration(release);
   const result = await seedDependencyStore({
     cwd: release,
     store,
     // Exactly the resolved commit, even if the checkout moves meanwhile.
     snapshot: (repository, build) => snapshotCommit(repository, build, commit),
     prepare,
-    containers: await releaseContainers(release),
+    containers,
+    cargoRepositories,
     skipCurrent: true,
     inspectConsumers,
     browsers,

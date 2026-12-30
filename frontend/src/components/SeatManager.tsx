@@ -1,9 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
+  READONLY_REVIEWER_PROFILE_ID,
+  READONLY_REVIEWER_PROFILE_REVISION,
   SEAT_REPOSITORIES_MAX,
   SEAT_SCOPE_MAX,
   SEAT_TITLE_MAX,
+  SeatReviewerAutoStartPolicy,
+  type AccountProvider,
   type SeatClass,
   type SeatDetail,
   type SeatLabel,
@@ -18,6 +22,8 @@ import {
   useAllSeats,
   useSeatDetail,
   useSeatProfileOptions,
+  useReviewerAccountOptions,
+  type ReviewerAccountOption,
   type SeatProfileOption,
 } from '../hooks/useCosSeat';
 import { COS_UNAVAILABLE_COPY, formatClock } from '../lib/cos-seat';
@@ -332,10 +338,34 @@ interface Draft {
   /** Work seats only: whether the seat also reads personal data. */
   readsPersonal: boolean;
   rotation: SeatRotationPolicy;
+  reviewerAutoStart: ReviewerAutoStartDraft;
   symposiumProfileId: string;
   /** Paths are edited as comma-separated text. */
   repositories: RepositoryDraft[];
 }
+/** The `reviewerAutoStart` policy edited as form state; `enabled` false is off.
+ * The account reference is picked from the Local Mac Codex inventory (the
+ * routing revision travels with it) or carried verbatim from the stored policy
+ * when the operator doesn't change it. */
+interface ReviewerAutoStartDraft {
+  enabled: boolean;
+  account: { accountId: string; provider: AccountProvider; profileRevision: string };
+  model: string;
+  maxConcurrent: number;
+  idleMinutes: number;
+  cardLapseMinutes: number;
+  /** Preserved from the stored policy; the form has no control for it. */
+  reasoningEffort: string | null;
+}
+const REVIEWER_AUTO_START_OFF: ReviewerAutoStartDraft = {
+  enabled: false,
+  account: { accountId: '', provider: 'openai-codex', profileRevision: '' },
+  model: '',
+  maxConcurrent: 3,
+  idleMinutes: 30,
+  cardLapseMinutes: 30,
+  reasoningEffort: null,
+};
 interface RepositoryDraft {
   repo: string;
   paths: string;
@@ -371,6 +401,21 @@ function draftFrom(seat: SeatRecord | null): Draft {
     seatClass: seat?.seatClass ?? 'work',
     readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+    reviewerAutoStart: seat?.reviewerAutoStart
+      ? {
+          enabled: true,
+          account: {
+            accountId: seat.reviewerAutoStart.account.accountId,
+            provider: seat.reviewerAutoStart.account.provider,
+            profileRevision: seat.reviewerAutoStart.account.profileRevision,
+          },
+          model: seat.reviewerAutoStart.account.model,
+          maxConcurrent: seat.reviewerAutoStart.maxConcurrent,
+          idleMinutes: seat.reviewerAutoStart.idleMinutes,
+          cardLapseMinutes: seat.reviewerAutoStart.cardLapseMinutes,
+          reasoningEffort: seat.reviewerAutoStart.account.reasoningEffort ?? null,
+        }
+      : { ...REVIEWER_AUTO_START_OFF, account: { ...REVIEWER_AUTO_START_OFF.account } },
     symposiumProfileId: seat?.symposiumProfileId ?? '',
     repositories: (seat?.repositories ?? []).map((entry) => ({
       repo: entry.repo,
@@ -378,6 +423,32 @@ function draftFrom(seat: SeatRecord | null): Draft {
       mergeOrder: !!entry.mergeOrder,
     })),
   };
+}
+
+/** The `reviewerAutoStart` value to send, or null when off. A stored account
+ * reference round-trips verbatim (including its reasoningEffort) unless the
+ * operator picks a different account or model. */
+function reviewerAutoStartFor(draft: ReviewerAutoStartDraft): SeatReviewerAutoStartPolicy | null {
+  if (!draft.enabled) return null;
+  return {
+    account: {
+      accountId: draft.account.accountId,
+      provider: draft.account.provider,
+      profileRevision: draft.account.profileRevision,
+      model: draft.model,
+      ...(draft.reasoningEffort ? { reasoningEffort: draft.reasoningEffort } : {}),
+    },
+    maxConcurrent: draft.maxConcurrent,
+    idleMinutes: draft.idleMinutes,
+    cardLapseMinutes: draft.cardLapseMinutes,
+  };
+}
+
+/** The policy schema is the one source of truth for the bounds; the editor
+ * refuses to send anything it doesn't accept. */
+function reviewerAutoStartValid(draft: ReviewerAutoStartDraft): boolean {
+  if (!draft.enabled) return true;
+  return SeatReviewerAutoStartPolicy.safeParse(reviewerAutoStartFor(draft)).success;
 }
 
 function labelsFor(draft: Draft): SeatLabel[] {
@@ -393,27 +464,122 @@ function ProfileField({ value, onChange }: { value: string; onChange: (value: st
   const options: SeatProfileOption[] = profiles.value ?? [];
   const known = !value || options.some((option) => option.profileId === value);
   return (
-    <label className="seat-field" htmlFor="seat-edit-profile">
-      <span>Symposium profile (optional)</span>
-      <select
-        id="seat-edit-profile"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      >
-        <option value="">None</option>
-        {!known && <option value={value}>{value} (not in the library)</option>}
-        {options.map((option) => (
-          <option key={option.profileId} value={option.profileId}>
-            {option.name}
-          </option>
-        ))}
-      </select>
-      {profiles.error && !profiles.value && (
-        <small className="seat-error" role="alert">
-          Profiles couldn’t be read. The current choice is kept.
-        </small>
-      )}
-    </label>
+    <>
+      <label className="seat-field" htmlFor="seat-edit-profile">
+        <span>Symposium profile (optional)</span>
+        <select
+          id="seat-edit-profile"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          <option value="">None</option>
+          {!known && <option value={value}>{value} (not in the library)</option>}
+          {options.map((option) => (
+            <option key={option.profileId} value={option.profileId}>
+              {option.name}
+            </option>
+          ))}
+        </select>
+        {profiles.error && !profiles.value && (
+          <small className="seat-error" role="alert">
+            Profiles couldn’t be read. The current choice is kept.
+          </small>
+        )}
+      </label>
+      <small className="workspace-muted seat-field-note">Stored only; not used yet.</small>
+    </>
+  );
+}
+
+/** A `not in the current inventory` option for a stored value the inventory
+ * no longer lists; picking it is a no-op that keeps the stored choice. */
+const KEPT_CHOICE = '__kept__';
+
+/**
+ * The reviewer account and model, picked from the Local Mac Codex inventory
+ * the way New chat picks its account reference: the routing revision
+ * (`profileRevision`) travels with the account, so a saved policy starts
+ * against the account catalog it was chosen from. A stored choice the
+ * inventory no longer lists stays visible and round-trips unchanged.
+ */
+function ReviewerAccountField({
+  draft,
+  onChange,
+}: {
+  draft: ReviewerAutoStartDraft;
+  onChange: (next: ReviewerAutoStartDraft) => void;
+}) {
+  const accounts = useReviewerAccountOptions();
+  const options: ReviewerAccountOption[] = accounts.value ?? [];
+  const keyOf = (account: { accountId: string; profileRevision: string }) =>
+    `${account.accountId}::${account.profileRevision}`;
+  const selected = options.find((option) => keyOf(option.account) === keyOf(draft.account));
+  const models = selected?.models ?? [];
+  const modelKnown = models.some((model) => model.id === draft.model);
+  return (
+    <>
+      <label className="seat-field" htmlFor="seat-edit-reviewer-account">
+        <span>Reviewer account</span>
+        <select
+          id="seat-edit-reviewer-account"
+          value={selected ? keyOf(selected.account) : draft.account.accountId ? KEPT_CHOICE : ''}
+          onChange={(event) => {
+            const option = options.find((row) => keyOf(row.account) === event.target.value);
+            if (!option) return;
+            const model = option.models[0];
+            onChange({
+              ...draft,
+              account: option.account,
+              model: model?.id ?? '',
+              reasoningEffort: model?.defaultReasoningEffort ?? null,
+            });
+          }}
+        >
+          <option value="">Choose an account</option>
+          {!selected && draft.account.accountId && (
+            <option value={KEPT_CHOICE}>
+              {draft.account.accountId} (not in the current inventory)
+            </option>
+          )}
+          {options.map((option) => (
+            <option key={keyOf(option.account)} value={keyOf(option.account)}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        {accounts.error && !accounts.value && (
+          <small className="seat-error" role="alert">
+            Reviewer accounts couldn’t be read. The current choice is kept.
+          </small>
+        )}
+      </label>
+      <label className="seat-field" htmlFor="seat-edit-reviewer-model">
+        <span>Model</span>
+        <select
+          id="seat-edit-reviewer-model"
+          value={modelKnown ? draft.model : draft.model ? KEPT_CHOICE : ''}
+          onChange={(event) => {
+            const model = models.find((row) => row.id === event.target.value);
+            if (!model) return;
+            onChange({
+              ...draft,
+              model: model.id,
+              reasoningEffort: model.defaultReasoningEffort ?? null,
+            });
+          }}
+        >
+          <option value="">Choose a model</option>
+          {!modelKnown && draft.model && (
+            <option value={KEPT_CHOICE}>{draft.model} (not in the current inventory)</option>
+          )}
+          {models.map((model) => (
+            <option key={model.id} value={model.id}>
+              {model.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
   );
 }
 
@@ -443,12 +609,21 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       setMessage({ error: true, text: 'Write each repository as owner/name.' });
       return;
     }
+    if (!reviewerAutoStartValid(draft.reviewerAutoStart)) {
+      setBusy(false);
+      setMessage({
+        error: true,
+        text: 'Choose a reviewer account and model, keep idle stop 5-240 and card lapse 5-1440 minutes.',
+      });
+      return;
+    }
     const body = {
       repositories,
       title: draft.title.trim(),
       scope: draft.scope.trim(),
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
+      reviewerAutoStart: reviewerAutoStartFor(draft.reviewerAutoStart),
       symposiumProfileId: draft.symposiumProfileId || null,
       // The Telos item is the seat's own (created at its first handover);
       // Seat info's picker changes it, so the editor never sends it.
@@ -582,6 +757,96 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
             </select>
           </label>
         </div>
+      </fieldset>
+      <fieldset className="seat-fieldset">
+        <legend>Reviewer auto-start</legend>
+        <label className="seat-choice">
+          <input
+            type="checkbox"
+            checked={draft.reviewerAutoStart.enabled}
+            onChange={(event) =>
+              update('reviewerAutoStart', {
+                ...draft.reviewerAutoStart,
+                enabled: event.target.checked,
+              })
+            }
+          />
+          <span>
+            <b>Start reviewers without a card</b>
+            <small>
+              Starts a read-only Local Mac Codex reviewer, without an approval card, for a seat
+              worker's pull request when the PR author is a different model family. Claude reviewers
+              aren't qualified yet, so a Codex-authored PR keeps the card.
+            </small>
+          </span>
+        </label>
+        {draft.reviewerAutoStart.enabled && (
+          <div className="seat-inline-form">
+            <ReviewerAccountField
+              draft={draft.reviewerAutoStart}
+              onChange={(next) => update('reviewerAutoStart', next)}
+            />
+            <label className="seat-field" htmlFor="seat-edit-reviewer-concurrent">
+              <span>At most</span>
+              <select
+                id="seat-edit-reviewer-concurrent"
+                value={draft.reviewerAutoStart.maxConcurrent}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    maxConcurrent: Number(event.target.value),
+                  })
+                }
+              >
+                {[1, 2, 3].map((count) => (
+                  <option key={count} value={count}>
+                    {count} live reviewer{count > 1 ? 's' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-idle">
+              <span>Idle stop (minutes)</span>
+              <input
+                id="seat-edit-reviewer-idle"
+                type="number"
+                min={5}
+                max={240}
+                step={1}
+                value={draft.reviewerAutoStart.idleMinutes}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    idleMinutes: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+            <label className="seat-field" htmlFor="seat-edit-reviewer-lapse">
+              <span>Card lapse (minutes)</span>
+              <input
+                id="seat-edit-reviewer-lapse"
+                type="number"
+                min={5}
+                max={1440}
+                step={1}
+                value={draft.reviewerAutoStart.cardLapseMinutes}
+                onChange={(event) =>
+                  update('reviewerAutoStart', {
+                    ...draft.reviewerAutoStart,
+                    cardLapseMinutes: Number(event.target.value),
+                  })
+                }
+              />
+            </label>
+          </div>
+        )}
+        <small className="workspace-muted">
+          Always the built-in {READONLY_REVIEWER_PROFILE_ID} agent profile (revision{' '}
+          {READONLY_REVIEWER_PROFILE_REVISION}); the account reference comes from the Local Mac
+          Codex inventory, the only route qualified today. The proposing worker's runtime choices
+          are ignored. Off is the default: every reviewer proposal is an approval card.
+        </small>
       </fieldset>
       <fieldset className="seat-fieldset">
         <legend>Repositories</legend>

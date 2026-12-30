@@ -47,6 +47,28 @@ export function diskFloorBytes(totalBytes: number, env: Env = process.env): numb
   return Math.min(DEFAULT_FLOOR_BYTES, Math.floor(totalBytes * DEFAULT_FLOOR_FRACTION));
 }
 
+/** Where Needs you starts to warn: `MITZO_DISK_WARN_GB`, or twice the floor.
+ * `0` switches the warning off, and so does a disabled floor by default. */
+export function diskWarnBytes(floorBytes: number, env: Env = process.env): number {
+  const configured = env.MITZO_DISK_WARN_GB;
+  if (configured !== undefined && /^\d+(\.\d+)?$/.test(configured.trim()))
+    return Math.round(Number(configured) * GiB);
+  return floorBytes * 2;
+}
+
+/** A raised warning clears only this far above its level, so free space hovering
+ * there does not add and remove a Needs you item, which wakes seat check-ins. */
+const WARN_CLEAR_FACTOR = 1.1;
+const warnedVolumes = new Set<string>();
+
+/** The level to report: the clear level while the warning is raised. */
+function heldWarnBytes(path: string, freeBytes: number, warnBytes: number): number {
+  const clearBytes = Math.round(warnBytes * WARN_CLEAR_FACTOR);
+  if (freeBytes < warnBytes) warnedVolumes.add(path);
+  else if (freeBytes >= clearBytes) warnedVolumes.delete(path);
+  return warnedVolumes.has(path) ? clearBytes : warnBytes;
+}
+
 function existingAncestor(path: string): string {
   let current = resolve(path);
   for (;;) {
@@ -259,6 +281,8 @@ export interface DiskFloorStatus {
   floorBytes: number;
   /** New workspaces and sub-agents are refused while this is true. */
   belowFloor: boolean;
+  /** Needs you warns below this, before anything is refused. */
+  warnBytes: number;
   checkedAt: string;
 }
 /** Free space against the floor right now, the same check allocation uses.
@@ -280,6 +304,7 @@ export function currentDiskFloor(
     ...space,
     floorBytes,
     belowFloor: space.freeBytes < floorBytes,
+    warnBytes: heldWarnBytes(path, space.freeBytes, diskWarnBytes(floorBytes, deps.env)),
     checkedAt: new Date().toISOString(),
   };
 }

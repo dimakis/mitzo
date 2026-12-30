@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { reportToolFailure } from './tool-failure-reporting.js';
 import { copyCallbackOutcome } from './turn-callbacks.js';
 import { GeminiSession, type GeminiOptions } from './gemini-session.js';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
+import { redactImageBlocks } from './model-input-history.js';
 import type { AccountBinding } from '@mitzo/protocol';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
 import {
@@ -265,6 +267,23 @@ export class NativeResponsesRunner {
       };
       // Gemini remains deferred. There is no OpenAI constructor or credential
       // fallback in this retained provider-specific compatibility boundary.
+      // A text-only model must never receive image blocks already retained in
+      // the private history (for example from a model switch), so they are
+      // replaced with the reviewed placeholder before the provider attempt.
+      if (!modelAcceptsImagesForBinding(opts.binding, selectedModel)) {
+        const redaction = redactImageBlocks(state.history);
+        if (redaction.replaced > 0) {
+          state.history = redaction.value as typeof state.history;
+          save();
+          log.warn('Responses history image blocks redacted for a text-only model', {
+            code: 'model_input_history_redacted',
+            stage: 'history_repair',
+            sessionId: opts.conversationId,
+            model: selectedModel,
+            replaced: redaction.replaced,
+          });
+        }
+      }
       const session = new GeminiSession(config, { ...opts.gemini!, checkpoint });
       for await (const event of runDeferredGeminiLoop(session, state.history, {
         sessionId: opts.conversationId,

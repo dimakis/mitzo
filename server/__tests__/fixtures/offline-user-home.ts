@@ -26,5 +26,7 @@ vi.mock('node:os', async (original) => {
   const { realpathSync } = await import('node:fs');
   // A lexical /var alias would enroll that ancestor as a protected selector
   // and accidentally fence every sibling fixture under the physical temp root.
-  return { ...os, homedir: () => join(realpathSync(os.tmpdir()), 'mitzo-offline-user-home') };
+  // One home per worker: suites running in parallel create and remove entries here.
+  const home = `mitzo-offline-user-home-${process.env.VITEST_POOL_ID ?? process.pid}`;
+  return { ...os, homedir: () => join(realpathSync(os.tmpdir()), home) };
 });

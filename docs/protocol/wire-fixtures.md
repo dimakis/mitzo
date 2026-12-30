@@ -17,7 +17,8 @@ packages/protocol/fixtures/wire/<channel>/<direction>/<type>/<name>.json
 - `direction`: `client-to-server` or `server-to-client`.
 - File body: `{ fixtureVersion: 1, channel, direction, type, source, capturedBy?,
 description, message }`. `source` is `captured` when recorded from server code
-  under test, otherwise `synthetic`. `events` messages are `{ event, data }`.
+  under test (see Captured fixtures), otherwise `synthetic`. `events` messages
+  are `{ event, data }`.
 
 ## Checks
 
@@ -27,6 +28,25 @@ description, message }`. `source` is `captured` when recorded from server code
   values (`wire-fixture-scrub.ts`).
 - `packages/client/__tests__/wire-catalog-coverage.test.ts`: every message type
   the client handles is in the catalog.
+
+## Captured fixtures
+
+A captured fixture is a message the real server sent to the apps' own client
+in a parity scenario (`tests/parity`, see its README). The scenario passes the
+message to `captureWireFixture` (`tests/parity/support/wire-capture.ts`):
+
+- The message must satisfy its catalog schema exactly as it arrived.
+- Only what differs per run is replaced: the identifiers the scenario names,
+  and clock readings (a number under a key ending in `At`), which become
+  `2026-01-01T00:00:00Z`.
+- An ordinary `npm run test:parity` requires the committed fixture to equal
+  the message. A server that changes what it sends fails there.
+- `npm run capture:wire-fixtures -- tests/parity/<file>.scenario.ts` records
+  the fixtures of that scenario file. Commit the result.
+
+`capturedBy` names the scenario file. The fixture test fails when that file no
+longer records the fixture. When a captured fixture covers a type, delete the
+synthetic one it replaces.
 
 ## Changing the protocol
 

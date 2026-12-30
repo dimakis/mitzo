@@ -11,6 +11,8 @@ interface Props {
   commandsDisabled?: boolean;
   onAttach: () => void;
   attachmentDisabled: boolean;
+  /** Why attachment is unavailable, when the disabled state needs an explanation. */
+  attachmentDisabledReason?: string;
   expanded?: boolean;
   onExpand?: () => void;
   onDismiss: () => void;
@@ -28,6 +30,7 @@ export function ComposerTools({
   commandsDisabled,
   onAttach,
   attachmentDisabled,
+  attachmentDisabledReason,
   expanded,
   onExpand,
   onDismiss,
@@ -131,8 +134,15 @@ export function ComposerTools({
             onAttach();
           }}
           disabled={attachmentDisabled}
-          title="Attach images or PDF"
-          aria-label="Attach images or PDF"
+          title={attachmentDisabledReason ?? 'Attach images or PDF'}
+          aria-label={
+            attachmentDisabledReason
+              ? // The visible label stays first in the accessible name
+                // (WCAG 2.5.3 label-in-name), and the disabled reason rides
+                // along so screen-reader users hear why it is unavailable.
+                `Attach images or PDF. ${attachmentDisabledReason}`
+              : 'Attach images or PDF'
+          }
         >
           <UiIcon name="plus" size={16} />
           <span className="composer-tools-label">Attach images or PDF</span>

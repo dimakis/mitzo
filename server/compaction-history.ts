@@ -30,6 +30,29 @@ function usageObservation(
   };
 }
 
+const COMPACTION_PHASES: ReadonlySet<string> = new Set([
+  'compacting',
+  'completed',
+  'failed',
+  'interrupted',
+  'unknown',
+] satisfies ContextCompaction['phase'][]);
+
+/**
+ * A valid compaction lifecycle event: a string id and a known phase, or null.
+ * The one rule shared by the compaction history and the compaction count
+ * (`readChatContext`), so they never disagree.
+ */
+export function compactionLifecycle(
+  event: Pick<StoredEvent, 'type' | 'payload'>,
+): { id: string; phase: ContextCompaction['phase'] } | null {
+  const { id, phase } = event.payload;
+  if (event.type !== 'context_compaction' || typeof id !== 'string') return null;
+  return typeof phase === 'string' && COMPACTION_PHASES.has(phase)
+    ? { id, phase: phase as ContextCompaction['phase'] }
+    : null;
+}
+
 /** Lifecycle timestamps remain separate from nearby usage observations. */
 export function projectCompactions(events: StoredEvent[]): ContextCompaction[] {
   const records = new Map<string, ContextCompaction>();
@@ -61,23 +84,19 @@ export function projectCompactions(events: StoredEvent[]): ContextCompaction[] {
       }
       continue;
     }
-    if (
-      event.type !== 'context_compaction' ||
-      typeof value.id !== 'string' ||
-      !['compacting', 'completed', 'failed', 'interrupted', 'unknown'].includes(String(value.phase))
-    )
-      continue;
-    const previous = records.get(value.id);
-    const starting = value.phase === 'compacting';
+    const lifecycle = compactionLifecycle(event);
+    if (!lifecycle) continue;
+    const previous = records.get(lifecycle.id);
+    const starting = lifecycle.phase === 'compacting';
     const observation = starting ? latest.get(event.sessionId) : null;
     const turnIndex = previous?.turnIndex ?? count(value.turnIndex);
     const record: ContextCompaction = {
-      id: value.id,
+      id: lifecycle.id,
       seq: previous?.seq ?? event.seq,
       observedAt: event.createdAt,
       startedAt: previous?.startedAt ?? (starting ? event.createdAt : null),
       endedAt: starting ? null : (previous?.endedAt ?? event.createdAt),
-      phase: value.phase as ContextCompaction['phase'],
+      phase: lifecycle.phase,
       afterMessageId:
         previous?.afterMessageId ??
         (typeof value.afterMessageId === 'string' ? value.afterMessageId : null),
@@ -96,7 +115,7 @@ export function projectCompactions(events: StoredEvent[]): ContextCompaction[] {
         ? value.retainedProviderMessageIds.filter((id): id is string => typeof id === 'string')
         : (previous?.retainedProviderMessageIds ?? []),
     };
-    records.set(value.id, record);
+    records.set(lifecycle.id, record);
     awaitingUsage.delete(event.sessionId);
     // A bounded usage tail starting after completion cannot prove which reading was first.
     if (record.phase === 'completed' && !record.usageAfter && latest.has(event.sessionId))

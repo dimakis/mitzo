@@ -236,6 +236,10 @@ const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatu
   ordinary_provider_dispatch_started: {
     schema: event('ordinary_provider_dispatch_started', { messageId: id }),
   },
+  /** The operator reworded a command that still waited behind a turn. */
+  ordinary_command_edited: {
+    schema: event('ordinary_command_edited', { messageId: id, text: z.string() }),
+  },
   ordinary_command_state: {
     schema: event('ordinary_command_state', {
       messageId: id,
@@ -250,6 +254,8 @@ const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatu
         'steered',
         'uncertain',
       ]),
+      /** With `queued`: another command was active or ahead of this one. */
+      behindTurn: z.boolean().optional(),
     }),
   },
   ordinary_command_completed: {

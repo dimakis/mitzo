@@ -196,6 +196,39 @@ it('resolves the agent-publish owner login only while it is current and unrevoke
   expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
   clock.mockRestore();
 });
+it('names the newest current operator login for Watch renewal, never a revoked or expired one', async () => {
+  const f = await fixture();
+  expect(f.auth.newestOperatorSession()).toEqual({
+    id: f.login.id,
+    expiresAt: f.login.expiresAt,
+  });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(f.login.expiresAt + 1);
+  expect(f.auth.newestOperatorSession()).toBeUndefined();
+  clock.mockRestore();
+  f.store.revokeAuthSession(f.login);
+  expect(f.auth.newestOperatorSession()).toBeUndefined();
+});
+it('never names a login of another subject for Watch renewal, even one signed with the same secret', async () => {
+  const { SignJWT } = await import('jose');
+  const auth = createInteractiveAuth({
+    passphrase: 'offline-test-passphrase',
+    secret: 'offline-secret-longer-than-thirty-two-characters',
+    maxAgeHours: 1,
+    cookieName: 'offline',
+  });
+  const other = await new SignJWT({ sub: 'someone-else' })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setJti('other-subject')
+    .setExpirationTime('2h')
+    .setIssuedAt()
+    .sign(new TextEncoder().encode('offline-secret-longer-than-thirty-two-characters'));
+  expect(await auth.authenticateToken(other)).toBeNull();
+  expect(auth.newestOperatorSession()).toBeUndefined();
+  expect(auth.isAuthenticatedOperatorSessionId('other-subject')).toBe(false);
+  const user = (await auth.authenticateToken((await auth.login('offline-test-passphrase'))!))!;
+  // Only the verified `user` subject, and the newest (latest expiry) of those.
+  expect(auth.newestOperatorSession()).toEqual({ id: user.id, expiresAt: user.expiresAt });
+});
 it('stops standing Watch in one step and resumes it with bumped revisions', async () => {
   const f = await fixture();
   const grant = f.consent.startStanding(f.login, {

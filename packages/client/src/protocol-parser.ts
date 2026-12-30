@@ -390,6 +390,7 @@ export function parseServerMessage(
       if (typeof msg.messageId === 'string' && typeof msg.replyToMessageId === 'string')
         result.messagesActions.push({
           type: 'REPLY_SOURCE',
+          ...(typeof msg.seq === 'number' ? { seq: msg.seq } : {}),
           messageId: msg.messageId,
           replyToMessageId: msg.replyToMessageId,
         });
@@ -423,6 +424,16 @@ export function parseServerMessage(
           seq: typeof msg.seq === 'number' ? msg.seq : undefined,
           messageId: msg.messageId,
           commandState: msg.commandState as import('@mitzo/protocol').CommandState,
+          ...(msg.behindTurn === true ? { behindTurn: true } : {}),
+        });
+      break;
+    case 'ordinary_command_edited':
+      if (typeof msg.messageId === 'string' && typeof msg.text === 'string')
+        result.messagesActions.push({
+          type: 'COMMAND_EDITED',
+          seq: typeof msg.seq === 'number' ? msg.seq : undefined,
+          messageId: msg.messageId,
+          text: msg.text,
         });
       break;
     case 'ordinary_command_completed':

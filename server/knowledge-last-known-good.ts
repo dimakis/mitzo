@@ -176,17 +176,15 @@ export function lastKnownGoodKnowledgeStore(
   const now = options.now ?? Date.now;
   let failure: { since: number; reason: string } | undefined;
   let latest: KnowledgeFreshness | undefined;
-  // Convergence under rapid change: concurrent turns and prewarm race to the
-  // publisher, and their completions can arrive in any order. Only the attempt
-  // that started last may change host state (freshness, failure age and the
-  // retained record), so a slow, superseded attempt never regresses it.
+  // Convergence under rapid change. Fresh reconciliations run one at a time (see
+  // `run`), so each completes in start order and decides host state (freshness,
+  // failure age and the retained record). Prewarm runs beside them and observes
+  // a snapshot without the freshness barrier: its failure marks host state stale
+  // only if no reconciliation that started after it has already applied, and it
+  // never outranks a reconciliation's success, even one that started earlier.
   let started = 0;
-  let applied = 0;
-  const supersedes = (attempt: number) => {
-    if (attempt < applied) return false;
-    applied = attempt;
-    return true;
-  };
+  /** Start order of the last reconciliation that applied its outcome. */
+  let appliedReconcile = 0;
 
   const contained = (seed: string) => {
     const root = realpathSync(options.bundleRoot);
@@ -195,17 +193,7 @@ export function lastKnownGoodKnowledgeStore(
   // Only a fresh reconciliation passes the publisher's freshness barrier, so only
   // it clears a failure or advances verifiedAt. Prewarm observes an existing
   // snapshot and must not make a failing publication look current.
-  const remember = (selection: KnowledgeBundleSelection, attempt: number) => {
-    if (!supersedes(attempt))
-      // The superseded turn still receives the bundle it verified.
-      return {
-        ...selection,
-        freshness: {
-          status: 'current' as const,
-          sourceCommit: selection.sourceCommit,
-          verifiedAt: now(),
-        },
-      };
+  const remember = (selection: KnowledgeBundleSelection) => {
     const record: VerifiedRecord = {
       schema: 1,
       storeId: store.id,
@@ -238,11 +226,11 @@ export function lastKnownGoodKnowledgeStore(
     }
     return { ...selection, freshness: latest };
   };
-  const failed = (error: unknown, attempt: number) => {
+  const failed = (error: unknown, applies: boolean) => {
     const classified = options.classify(error);
     const reason = reasonPattern.test(classified) ? classified : 'unexpected_failure';
-    // A newer attempt already decided host state; this turn reports its own cause.
-    if (!supersedes(attempt)) return { since: failure?.since ?? now(), reason, applied: false };
+    // A newer reconciliation already decided host state; this attempt reports its own cause.
+    if (!applies) return { since: failure?.since ?? now(), reason, applied: false };
     failure = { since: failure?.since ?? now(), reason };
     if (latest)
       latest = {
@@ -313,9 +301,12 @@ export function lastKnownGoodKnowledgeStore(
     return (async (): Promise<FlightOutcome> => {
       try {
         const selection = await store.reconcile(AbortSignal.timeout(refreshTimeoutMs));
-        return { ok: true, selection: remember(selection, attempt) };
+        appliedReconcile = attempt;
+        return { ok: true, selection: remember(selection) };
       } catch (error) {
-        return { ok: false, error, failure: failed(error, attempt) };
+        // Serialized: no newer reconciliation can have applied before this one.
+        appliedReconcile = attempt;
+        return { ok: false, error, failure: failed(error, true) };
       } finally {
         if (flight === entry) flight = undefined;
       }
@@ -357,8 +348,42 @@ export function lastKnownGoodKnowledgeStore(
           : aheadElapsedMs >= request.budgetMs
             ? 0
             : request.budgetMs;
-      const outcome = await within(entry, signal, budgetMs);
+      // When the refresh is still running halfway through the budget, start
+      // re-verifying the retained bundle beside it. Deploy-11: right after a
+      // restart the refresh outlasted the 3 s budget and the retained bundle's
+      // own re-verification then outlasted the 1 s grace, so the command
+      // started without knowledge although a verified bundle existed. The
+      // retained bundle is still completely re-verified before it is served;
+      // the work only starts earlier and is abandoned when the refresh wins.
+      const speculation = new AbortController();
+      const stopSpeculation = () => speculation.abort(signal.reason);
+      signal.addEventListener('abort', stopSpeculation, { once: true });
+      let early: Promise<VerifiedRecord | undefined> | undefined;
+      const speculate = () => {
+        // The command's abort listener lives exactly as long as this work.
+        early ??= fallback(speculation.signal, failure?.reason ?? REFRESH_IN_PROGRESS).finally(() =>
+          signal.removeEventListener('abort', stopSpeculation),
+        );
+        // Settled here; the waiting branch below observes its result.
+        early.catch(() => {});
+        return early;
+      };
+      const timer =
+        budgetMs !== undefined && budgetMs > 0
+          ? setTimeout(speculate, Math.floor(budgetMs / 2))
+          : undefined;
+      let outcome: FlightOutcome | undefined;
+      try {
+        outcome = await within(entry, signal, budgetMs);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (!early) {
+          signal.removeEventListener('abort', stopSpeculation);
+          speculation.abort();
+        }
+      }
       signal.throwIfAborted();
+      if (outcome?.ok) speculation.abort();
       if (!outcome) {
         // The budget elapsed and the refresh continues for later commands. This
         // command keeps the last verified revision for its whole turn. A recorded
@@ -367,7 +392,7 @@ export function lastKnownGoodKnowledgeStore(
         const pending = failure
           ? { reason: failure.reason, since: failure.since }
           : { reason: REFRESH_IN_PROGRESS, since: ahead?.startedAt ?? now() };
-        const record = await fallback(signal, pending.reason);
+        const record = await (early ?? fallback(signal, pending.reason));
         signal.throwIfAborted();
         if (!record) throw new KnowledgeRefreshPendingError(request?.budgetMs ?? 0, pending.reason);
         const refreshElapsedMs = Math.max(0, now() - pending.since);
@@ -403,7 +428,7 @@ export function lastKnownGoodKnowledgeStore(
       }
       if (outcome.ok) return outcome.selection;
       const current = outcome.failure;
-      const record = await fallback(signal, current.reason);
+      const record = await (early ?? fallback(signal, current.reason));
       signal.throwIfAborted();
       // Without a verified bundle, refuse with the original cause.
       if (!record) throw outcome.error;
@@ -424,7 +449,7 @@ export function lastKnownGoodKnowledgeStore(
             try {
               return await store.prewarm!(signal);
             } catch (error) {
-              if (!signal.aborted) failed(error, attempt);
+              if (!signal.aborted) failed(error, attempt > appliedReconcile);
               throw error;
             }
           },

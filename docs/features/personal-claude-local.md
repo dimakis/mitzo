@@ -85,8 +85,21 @@ and custody are checked before publishing the catalog; ordinary send admission
 still checks current authority. Failed discovery retains the last catalog (or the
 configured aliases before the first success) with a visible retry notice.
 
-Mitzo pins Agent SDK **0.3.322**, which bundles Claude Code **2.1.322**. Login,
-model discovery and chat use that bundled executable; updating a globally
+Mitzo pins Agent SDK **0.3.354**, which bundles Claude Code **2.1.354**
+(darwin-arm64 executable SHA-256
+`249230c523fc20284f09e5f944511769cc4662a0e5799b37dbe545bd8d887618`). 0.3.354 is
+the first SDK release that knows Claude Opus 5.6 (`claude-opus-5-6`) and Sonnet
+5.6 (`claude-sonnet-5-6`); 0.3.322 stopped at 5.5. An offline `supportedModels()`
+probe of the bundled executable (empty home, synthetic key, no prompt) reported
+the native aliases resolving as `default` and `opus` to `claude-opus-5-6`,
+`sonnet` to `claude-sonnet-5-6`, `haiku` to `claude-haiku-5-5` and `fable` to
+`claude-fable-5-2`. Mitzo does not remap aliases; the native catalog decides, so
+after this upgrade the `opus`, `sonnet` and default choices run 5.6, including
+in existing chats that selected an alias. Exact model IDs keep their model.
+Labels use the SDK's reported `resolvedModel` when it is in the alias's own
+family, so the default choice reads "Claude Opus 5.6 · Default (recommended)".
+Model
+discovery, sign-in verification and chat use that bundled executable; updating a globally
 installed `claude` does not update Mitzo. Upgrade through the reviewed Mitzo
 dependency and release workflow. Retained conversations still enforce their
 original runtime and account custody; an upgrade does not authorize rebinding
@@ -133,8 +146,9 @@ On Apple silicon it is
 `node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`; Intel Macs use
 the corresponding `darwin-x64` package. Sign-in and refresh remain owned by Claude
 Code. In this manual setup, codes go directly to the CLI. The managed private form
-above relays one authorization code to that same native command; Mitzo does not
-exchange or copy OAuth tokens.
+above relays one authorization code to the pinned sign-in CLI instead
+(`claude-login-cli-darwin-<arch>`, see [Sign-in CLI pin](#sign-in-cli-pin)); Mitzo
+does not exchange or copy OAuth tokens.
 
 Give the account a dedicated physical directory, owned by the Mac user with mode
 0700, for example `$HOME/.claude-mitzo-personal`. Keep it outside `.mitzo` and the
@@ -226,6 +240,17 @@ until their own initialized SDK child confirms the selected subscription identit
 The SDK's filesystem history readers run in a separate process for personal
 accounts, so concurrent work/personal sessions never mutate the controller's
 global `CLAUDE_CONFIG_DIR`. Transcript parsing remains SDK-owned.
+
+### Sign-in CLI pin
+
+Only the sign-in command runs a separate CLI: Claude Code **2.1.322**, installed
+as `claude-login-cli-darwin-<arch>` (an npm alias of the 0.3.322 platform
+package). From 2.1.354 the native link is an opaque
+`https://claude.ai/oauth/authorize?<token>` without `redirect_uri`, `state` or
+PKCE parameters, so Mitzo could neither validate it nor bind the pasted
+`code#state` to it. The pin keeps both checks unchanged. After sign-in, the
+current SDK binary must still verify the account before it is connected. Remove
+the pin once the opaque link has its own reviewed validation.
 
 ## Verification status
 

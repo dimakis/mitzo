@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isIP } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { createRequire } from 'node:module';
@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { Readable, Writable } from 'node:stream';
 import { createLogger } from './logger.js';
+import { agentProcessCommand } from './agent-process-tier.js';
+import { removeTemporaryTree } from './temporary-tree-removal.js';
 import {
   HOST_GITHUB_TOKEN_TRANSFER,
   hostGithubEnvironment,
@@ -26,6 +28,46 @@ import {
 } from './host-github-credential.js';
 import { githubReadAgentLaunch, githubReadShimAdmissible } from './github-read-agent-launch.js';
 const log = createLogger('credential-sdk-boundary');
+
+/** Workspaces already reported this process, so each is logged once. Only
+ * workspaces with something to report are recorded, so the set stays small. */
+const reportedCredentialWorkspaces = new Set<string>();
+/** The kernel denial itself is silent to Mitzo. When a launch's own workspace
+ * holds credential files the sandbox denies (at any depth the patterns reach),
+ * say so once per workspace with workspace-relative paths only, never
+ * contents, so an agent's EPERM is explainable. An incomplete or failed scan,
+ * or a file without a literal denial, means rename protection is partial. */
+function reportWorkspaceCredentialDenials(
+  workspace: string,
+  scan: { files: readonly string[]; complete: boolean; failure?: unknown; unprotected: number },
+) {
+  const partial = !scan.complete || scan.unprotected > 0;
+  if (reportedCredentialWorkspaces.has(workspace) || (!scan.files.length && !partial)) return;
+  reportedCredentialWorkspaces.add(workspace);
+  const files = scan.files
+    .filter((path) => path.startsWith(workspace + '/'))
+    .map((path) => relative(workspace, path));
+  if (files.length)
+    log.warn('SDK sandbox denies repository credential files in its workspace', {
+      stage: 'sdk_launch',
+      code: 'sdk_workspace_credential_files_denied',
+      workspace,
+      files,
+    });
+  if (partial)
+    log.warn('SDK workspace credential rename protection is partial', {
+      stage: 'sdk_launch',
+      code: scan.failure
+        ? 'sdk_workspace_credential_scan_failed'
+        : 'sdk_workspace_credential_scan_partial',
+      workspace,
+      complete: scan.complete,
+      unprotected: scan.unprotected,
+      ...(scan.failure
+        ? { causeCode: (scan.failure as NodeJS.ErrnoException).code ?? 'unknown' }
+        : {}),
+    });
+}
 export type ProtectedSdkProcess = SpawnedProcess & {
   stderr: Readable;
   once(
@@ -64,6 +106,8 @@ import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
 import {
   operatorCredentialStoreRoots,
+  repositoryCredentialFilePatterns,
+  workspaceRepositoryCredentialFiles,
   withinHomeCredentialStore,
 } from './home-credential-stores.js';
 import {
@@ -71,6 +115,7 @@ import {
   workspaceRuntimePrivateFiles,
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
+import { workspaceBuildCacheEnvironment } from './workspace-build-caches.js';
 
 /** Force SRT's glob branch so it cannot follow the final selector pointer.
  * macOS Seatbelt sees the pointer's physical directory entry for unlink/create,
@@ -265,6 +310,12 @@ function createSdkBoundary(
     ...new Set(operatorCredentialStoreRoots(homedir()).map(canonical)),
   ]);
   homeCredentialRoots.forEach(validatePath);
+  // Other repositories' .env files hold host credentials (a GitHub token in
+  // ~/projects/centaur/.env). Denied for every chat launch, including one
+  // whose workspace is that repository; see repositoryCredentialFilePatterns.
+  const repositoryCredentialPatterns = Object.freeze(
+    repositoryCredentialFilePatterns(canonical(homedir())),
+  );
   let readProjection: Readonly<SdkRepositoryReadProjection> | undefined;
   return {
     credentialIsolation,
@@ -340,6 +391,8 @@ function createSdkBoundary(
             .filter((path) => isAbsolute(path))
             .map(canonical);
       const homeReadDenials = runtimeOnly ? [] : homeCredentialRoots;
+      // Read- and write-denied with no re-allowance, even inside the workspace.
+      const repositoryCredentialDenials = runtimeOnly ? [] : repositoryCredentialPatterns;
       const homeReadAllowances = providerPaths.filter((path) =>
         withinHomeCredentialStore(path, homeReadDenials),
       );
@@ -351,18 +404,49 @@ function createSdkBoundary(
           !writableRoots.some((path) => path !== '/' && withinHomeCredentialStore(path, [root])),
       );
       const cleanup = () => {
-        for (const path of [temporary, scratch]) {
-          try {
-            rmSync(path, { recursive: true, force: true });
-          } catch (cause) {
-            log.warn('SDK temporary cleanup failed', {
-              stage: 'sdk_cleanup',
-              code: 'sdk_temporary_cleanup_failed',
-              err: cause,
-            });
-          }
+        // The private launch directory holds a few files; scratch is unbounded.
+        try {
+          rmSync(temporary, { recursive: true, force: true });
+        } catch (cause) {
+          log.warn('SDK temporary cleanup failed', {
+            stage: 'sdk_cleanup',
+            code: 'sdk_temporary_cleanup_failed',
+            err: cause,
+          });
         }
+        removeTemporaryTree(scratch);
       };
+      // The patterns deny reads by current path. Existing matches inside the
+      // workspace are also denied literally, so the sandbox refuses to rename
+      // their parent directories below the pattern depth. Only the git work
+      // root is a repository: scratch is outside home and account directories
+      // are credential stores. Rename protection is defense in depth over the
+      // read denial, so an incomplete or failed scan degrades (reported once
+      // per workspace) rather than refusing the chat.
+      let repositoryCredentialFiles: string[] = [];
+      if (!runtimeOnly) {
+        let scan: { files: string[]; complete: boolean; failure?: unknown };
+        try {
+          scan = workspaceRepositoryCredentialFiles(canonical(homedir()), gitWorkRoot, (path) =>
+            withinHomeCredentialStore(path, homeCredentialRoots),
+          );
+        } catch (failure) {
+          scan = { files: [], complete: false, failure };
+        }
+        // A name the policy cannot express literally keeps only the pattern.
+        repositoryCredentialFiles = scan.files.filter((path) => {
+          try {
+            validatePath(path);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        reportWorkspaceCredentialDenials(gitWorkRoot, {
+          ...scan,
+          unprotected: scan.files.length - repositoryCredentialFiles.length,
+        });
+      }
       // SRT keeps hooks read-only. Git's stock template copies sample hooks on
       // init/clone, so give setup an empty, immutable template instead.
       const gitTemplate = join(temporary, 'git-template');
@@ -407,6 +491,10 @@ function createSdkBoundary(
               XDG_CACHE_HOME: join(scratch, 'cache'),
               npm_config_cache: join(scratch, 'npm'),
               PIP_CACHE_DIR: join(scratch, 'pip'),
+              // Persistent workspace build caches (provisioned by chat.ts before
+              // the turn) replace the wiped scratch npm cache and give Cargo and
+              // rustup a home. Only what already exists is passed.
+              ...workspaceBuildCacheEnvironment(gitWorkRoot, options.env?.PATH ?? ''),
             }
           : {}),
       };
@@ -458,6 +546,8 @@ function createSdkBoundary(
               ...launchDeniedRoots,
               ...homeReadDenials,
               ...privateEnvironmentPatterns,
+              ...repositoryCredentialDenials,
+              ...repositoryCredentialFiles,
               ...sessions.legacyPatterns,
               sessions.root,
               temporary,
@@ -471,6 +561,8 @@ function createSdkBoundary(
               ...launchDeniedRoots,
               ...homeWriteDenials,
               ...privateEnvironmentPatterns,
+              ...repositoryCredentialDenials,
+              ...repositoryCredentialFiles,
               ...runtime.writeRoots,
               ...selectedWriteRoots,
               ...runtime.patterns,
@@ -530,7 +622,11 @@ function createSdkBoundary(
         authority.verify();
         // The payload holds the target environment. It crosses to the worker on
         // an inherited pipe and is never written to disk, argv or environment.
-        child = spawn(process.execPath, [...workerArgs, SDK_LAUNCH_PAYLOAD_DESCRIPTOR], {
+        const [launcher, launcherArgs] = agentProcessCommand(process.execPath, [
+          ...workerArgs,
+          SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
+        ]);
+        child = spawn(launcher, launcherArgs, {
           cwd: gitWorkRoot,
           env: {
             PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -561,11 +657,13 @@ function createSdkBoundary(
         const literalDenials = Object.freeze([
           ...launchDeniedRoots,
           ...homeReadDenials,
+          ...repositoryCredentialFiles,
           sessions.root,
           temporary,
         ]);
         const patternDenials = Object.freeze([
           ...privateEnvironmentPatterns,
+          ...repositoryCredentialDenials,
           ...sessions.legacyPatterns,
         ]);
         const originalRuntime = JSON.stringify(runtime);

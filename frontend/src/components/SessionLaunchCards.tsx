@@ -7,6 +7,7 @@ import {
   type SessionLaunchRecord,
 } from '@mitzo/protocol';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
+import { sessionLaunchRoutes } from '@mitzo/client';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
 import { ShareButton } from './ShareButton';
@@ -168,6 +169,15 @@ export function LaunchReview({
   }, []);
   const checking = checkFrom !== null;
   const pending = request.state === 'pending';
+  // One condition for the editor and its summary hint: the hint never invites
+  // a change the editor would refuse.
+  const settingsLocked =
+    Boolean(request.telos?.adoption) ||
+    busy ||
+    attempted ||
+    Boolean(frozen.current) ||
+    disabled ||
+    !pending;
   const configurationReason =
     (request.telos && !reviewedWorkContext(request)
       ? 'Reviewed work context is unavailable. Check the original request before approving.'
@@ -211,8 +221,8 @@ export function LaunchReview({
       const edits = frozen.current ?? { title, prompt, configuration, saveAsDefault };
       const response = await apiFetch(
         create
-          ? '/api/session-launch/requests/start'
-          : `/api/session-launch/requests/${encodeURIComponent(request.proposalId)}/${action}`,
+          ? sessionLaunchRoutes.start()
+          : sessionLaunchRoutes.decide(request.proposalId, action),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -345,19 +355,15 @@ export function LaunchReview({
             <details className="session-launch-settings">
               <summary>
                 <span>Session settings</span>
+                {!settingsLocked && (
+                  <span className="session-launch-settings-action">Change account or model</span>
+                )}
                 <ConfigSummary configuration={frozen.current?.configuration ?? configuration} />
               </summary>
               <SessionLaunchConfigEditor
                 configuration={frozen.current?.configuration ?? configuration}
                 onChange={updateConfiguration}
-                disabled={
-                  Boolean(request.telos?.adoption) ||
-                  busy ||
-                  attempted ||
-                  Boolean(frozen.current) ||
-                  disabled ||
-                  !pending
-                }
+                disabled={settingsLocked}
                 onValidityChange={setInvalid}
               />
             </details>
@@ -454,14 +460,11 @@ export function SessionLaunchCards({
     setResuming(request.proposalId);
     setResumeError(null);
     try {
-      const response = await apiFetch(
-        `/api/session-launch/requests/${encodeURIComponent(request.proposalId)}/${operation}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ expectedRevision: request.revision }),
-        },
-      );
+      const response = await apiFetch(sessionLaunchRoutes.decide(request.proposalId, operation), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedRevision: request.revision }),
+      });
       const result = await response.json();
       if (!response.ok)
         throw Error(

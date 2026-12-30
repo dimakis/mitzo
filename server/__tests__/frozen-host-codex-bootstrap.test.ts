@@ -32,7 +32,30 @@ import {
   runtimeFailureMessage,
 } from '@mitzo/protocol';
 import * as topologyTransport from '../sandboxed-command.js';
+import { HostToolAdmissionDeadline } from '../host-tool-admission-deadline.js';
 const roots: string[] = [];
+// Records warnings and errors per module while forwarding them unchanged.
+const logged = vi.hoisted(() => ({ entries: [] as Array<[string, string, string, unknown]> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'warn', message, ctx]);
+          logger.warn(message, ctx);
+        },
+        error: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'error', message, ctx]);
+          logger.error(message, ctx);
+        },
+      };
+    },
+  };
+});
 const deployment = vi.hoisted(() => ({ controller: false }));
 const apiKeys = vi.hoisted(() => ({
   assertReady: vi.fn(async () => {}),
@@ -1651,6 +1674,138 @@ it('forwards the tool admission cancellation signal to workspace validation', as
       const admission = new AbortController();
       await lease.assertToolCurrent!(admission.signal);
       expect(workspace).toHaveBeenLastCalledWith(f.expected, admission.signal);
+    });
+  } finally {
+    f.authority.currentLease()?.close();
+    f.store.close();
+  }
+});
+
+it('stops a workspace check cancelled by an admission deadline without retiring the lease', async () => {
+  const f = fixture();
+  const onClose = vi.fn();
+  // Bootstrap qualification runs one check too; only the admission under test is slow.
+  let slow = false;
+  let started = false;
+  Object.assign(f.options, {
+    lifecycle: { onNotification: vi.fn(), onRequest: vi.fn(), onClose },
+    // The 7 Dec shape: the workspace check is still running when admission's bound ends.
+    assertToolSelectionCurrent: (_expected: unknown, signal: AbortSignal) => {
+      if (!slow) return Promise.resolve();
+      started = true;
+      return new Promise<void>((_, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+      );
+    },
+  });
+  try {
+    await f.authority.withBootstrap(f.expected, f.claim, async (lease) => {
+      const admission = new AbortController();
+      slow = true;
+      const checking = lease.assertToolCurrent!(admission.signal);
+      await vi.waitFor(() => expect(started).toBe(true));
+      const before = logged.entries.length;
+      const deadline = new HostToolAdmissionDeadline(15_000);
+      admission.abort(deadline);
+      await expect(checking).rejects.toBe(deadline);
+      // The cancellation itself is not a deferred failure.
+      expect(logged.entries.slice(before).map(([, , , ctx]) => ctx)).not.toContainEqual(
+        expect.objectContaining({ code: 'admission_deadline_failure_deferred' }),
+      );
+      expect(onClose).not.toHaveBeenCalled();
+      expect(f.rpc.close).not.toHaveBeenCalled();
+      // The next admission on the same lease re-validates and succeeds.
+      slow = false;
+      await expect(lease.assertToolCurrent!(new AbortController().signal)).resolves.toBeUndefined();
+      expect(f.rpc.close).not.toHaveBeenCalled();
+    });
+  } finally {
+    f.authority.currentLease()?.close();
+    f.store.close();
+  }
+});
+
+it('reports, rather than discards, a real check failure that races an admission deadline', async () => {
+  const f = fixture();
+  const onClose = vi.fn();
+  let slow = false;
+  let started = false;
+  Object.assign(f.options, {
+    lifecycle: { onNotification: vi.fn(), onRequest: vi.fn(), onClose },
+    // The check ignores the abort and then fails for its own reason.
+    assertToolSelectionCurrent: (_expected: unknown, signal: AbortSignal) => {
+      if (!slow) return Promise.resolve();
+      started = true;
+      return new Promise<void>((_, reject) =>
+        signal.addEventListener(
+          'abort',
+          () => queueMicrotask(() => reject(Error('SECRET topology changed'))),
+          { once: true },
+        ),
+      );
+    },
+  });
+  try {
+    await f.authority.withBootstrap(f.expected, f.claim, async (lease) => {
+      const admission = new AbortController();
+      slow = true;
+      const checking = lease.assertToolCurrent!(admission.signal);
+      await vi.waitFor(() => expect(started).toBe(true));
+      const deadline = new HostToolAdmissionDeadline(15_000);
+      const before = logged.entries.length;
+      admission.abort(deadline);
+      await expect(checking).rejects.toBe(deadline);
+      const reports = logged.entries
+        .slice(before)
+        .filter(([, , , ctx]) => (ctx as { diagnosticId?: string })?.diagnosticId);
+      expect(reports).toEqual([
+        [
+          'frozen-host-codex-bootstrap',
+          'warn',
+          expect.stringContaining('deferring to the next admission'),
+          {
+            code: 'admission_deadline_failure_deferred',
+            diagnosticId: deadline.diagnosticId,
+            runtimeValidationStage: 'workspace_check',
+            runtimeValidationReason: expect.any(String),
+          },
+        ],
+      ]);
+      expect(JSON.stringify(reports)).not.toContain('SECRET');
+      // Deferred, not retired: the next admission meets any persistent failure.
+      expect(onClose).not.toHaveBeenCalled();
+      expect(f.rpc.close).not.toHaveBeenCalled();
+      slow = false;
+      await expect(lease.assertToolCurrent!(new AbortController().signal)).resolves.toBeUndefined();
+    });
+  } finally {
+    f.authority.currentLease()?.close();
+    f.store.close();
+  }
+});
+
+it('ends a physical workspace read cancelled by an admission deadline without closing the lease', async () => {
+  const f = fixture();
+  try {
+    await f.authority.withBootstrap(f.expected, f.claim, async (lease) => {
+      const admission = new AbortController();
+      let readSignal: AbortSignal | undefined;
+      const reading = lease.withQualifiedWorkspaceReadOwner!(admission.signal, (owner) => {
+        readSignal = owner.signal;
+        return new Promise<void>((_, reject) =>
+          owner.signal.addEventListener('abort', () => reject(owner.signal.reason), {
+            once: true,
+          }),
+        );
+      });
+      await vi.waitFor(() => expect(readSignal).toBeDefined());
+      const deadline = new HostToolAdmissionDeadline(15_000);
+      admission.abort(deadline);
+      await expect(reading).rejects.toBe(deadline);
+      // The read's own lifetime ended; the lease and its physical client did not.
+      expect(readSignal!.aborted).toBe(true);
+      expect(f.rpc.close).not.toHaveBeenCalled();
+      await expect(lease.assertToolCurrent!(new AbortController().signal)).resolves.toBeUndefined();
     });
   } finally {
     f.authority.currentLease()?.close();

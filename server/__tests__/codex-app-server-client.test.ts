@@ -253,8 +253,8 @@ describe('Codex app-server transport', () => {
     client.close();
   });
   it('admits OpenShell sandboxes on the pin or a reviewed earlier Codex version', async () => {
-    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
-    expect(openShellAcceptedCodexVersions()).toEqual(['0.171.0', '0.160.0']);
+    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.178.0');
+    expect(openShellAcceptedCodexVersions()).toEqual(['0.178.0', '0.171.0', '0.160.0']);
     for (const version of openShellAcceptedCodexVersions()) {
       const { child, sent, reply } = processStub();
       const client = new CodexAppServerClient(child, {
@@ -960,6 +960,38 @@ describe('Codex app-server transport', () => {
       },
     });
     expect(JSON.stringify(sent)).not.toContain('SECRET');
+    client.close();
+  });
+
+  it('shows a refused admission to the agent as a retryable failed result with its reference', async () => {
+    const { child, sent, reply } = processStub();
+    const diagnosticId = '0b5c7a3e-1f2d-4e6a-9b8c-7d6e5f4a3b2c';
+    const lifecycle = {
+      onNotification: vi.fn(),
+      onRequest: vi.fn(async () => {
+        throw new CodexHostToolRequestError('tool_admission_timeout', diagnosticId);
+      }),
+      onClose: vi.fn(),
+    };
+    const client = new CodexAppServerClient(child, { lifecycle });
+    reply({ id: 'slow', method: 'item/tool/call', params: {} });
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({
+      id: 'slow',
+      result: {
+        success: false,
+        contentItems: [
+          {
+            type: 'inputText',
+            text: `${new CodexHostToolRequestError('tool_admission_timeout').message} Reference: ${diagnosticId}`,
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(sent[0])).toMatch(/No tool was executed\. Retry/);
+    // The refusal is a tool result, not a transport failure.
+    expect(lifecycle.onClose).not.toHaveBeenCalled();
+    expect(child.kill).not.toHaveBeenCalled();
     client.close();
   });
 

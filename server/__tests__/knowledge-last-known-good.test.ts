@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import {
   chmodSync,
   mkdirSync,
@@ -22,8 +23,22 @@ import type { KnowledgeBundleSelection } from '../knowledge-publication-bridge.j
 import { KnowledgeAdapterError, localKnowledgeStore } from '../knowledge-store-config.js';
 import { knowledgeFailureReason } from '../knowledge-store-config.js';
 
+// Pass-through spy: observes when the retained bundle is re-verified.
+const reverified = vi.hoisted(() => ({ at: [] as number[] }));
+vi.mock('../knowledge-adapter-cache.js', async (original) => {
+  const actual = await original<typeof import('../knowledge-adapter-cache.js')>();
+  return {
+    ...actual,
+    reverifiedKnowledgeBundle: (...args: Parameters<typeof actual.reverifiedKnowledgeBundle>) => {
+      reverified.at.push(performance.now());
+      return actual.reverifiedKnowledgeBundle(...args);
+    },
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => {
+  reverified.at.length = 0;
   for (const root of roots) rmSync(root, { recursive: true, force: true });
   roots.length = 0;
 });
@@ -376,6 +391,51 @@ it('does not let a superseded failure mark a newer verified selection stale', as
   expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
 });
 
+it('lets a fresh reconciliation outrank a newer prewarm failure that finished first', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const turn = f.store.reconcile(f.signal);
+  const warm = f.store.prewarm!(f.signal);
+  f.settle[2](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(warm).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({ status: 'stale' });
+  // The turn passed the publisher's freshness barrier after the prewarm observation.
+  f.settle[1](b);
+  expect(await turn).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'current', sourceCommit: b.sourceCommit },
+  });
+  expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+  expect(f.recorded()).toBe(b.sourceCommit);
+  // A later failure falls back to the bundle that reconciliation verified.
+  const failing = f.store.reconcile(f.signal);
+  f.settle[3](new KnowledgeAdapterError('conversion_failed'));
+  expect(await failing).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'stale', reason: 'conversion_failed' },
+  });
+});
+
+it('lets a prewarm failure that started after the last reconciliation mark it stale', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const warm = f.store.prewarm!(f.signal);
+  f.settle[1](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(warm).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({
+    status: 'stale',
+    sourceCommit: a.sourceCommit,
+    reason: 'builder_unavailable',
+  });
+});
+
 it('does not let a superseded prewarm failure regress a newer failure age', async () => {
   const f = racingFixture();
   const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
@@ -418,6 +478,66 @@ describe('bounded freshness wait', () => {
     f.settle[2](b);
     expect((await joining).sourceCommit).toBe(b.sourceCommit);
     expect(f.recorded()).toBe(b.sourceCommit);
+  });
+
+  it('re-verifies the retained bundle during the wait, only when the refresh is slow', async () => {
+    const f = racingFixture();
+    const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+    const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+    const first = f.store.reconcile(f.signal);
+    f.settle[0](a);
+    await first;
+    // Budget timers are controlled; file I/O still completes between event-loop
+    // turns, which `until` yields without sleeping. Its limit is real time: on a
+    // loaded runner any fixed number of turns can pass before the I/O does.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const until = async (done: () => boolean) => {
+      const deadline = performance.now() + 4_000;
+      while (!done() && performance.now() < deadline)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(done()).toBe(true);
+    };
+    try {
+      // A refresh that finishes early never touches the retained bundle and
+      // leaves no timer or abort listener behind.
+      const fastCommand = new AbortController();
+      const fast = f.store.reconcile(fastCommand.signal, { budgetMs: 400 });
+      f.settle[1](a);
+      expect((await fast).freshness).toMatchObject({ status: 'current' });
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(reverified.at).toEqual([]);
+      expect(getEventListeners(fastCommand.signal, 'abort')).toHaveLength(0);
+      // A slow refresh: re-verification starts at half the budget, before it
+      // elapses, and that same complete re-verification serves the command.
+      const slowCommand = new AbortController();
+      let settled = false;
+      const slow = f.store.reconcile(slowCommand.signal, { budgetMs: 400 });
+      void slow.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(199);
+      expect(reverified.at).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await until(() => reverified.at.length === 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await slow).toMatchObject({
+        sourceCommit: a.sourceCommit,
+        freshness: { status: 'stale', reason: 'refresh_in_progress' },
+      });
+      expect(reverified.at).toHaveLength(1);
+      // No abort listener outlives the call on the command's signal.
+      await until(() => getEventListeners(slowCommand.signal, 'abort').length === 0);
+      f.settle[2](b);
+      await until(() => {
+        try {
+          return f.recorded() === b.sourceCommit;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not make every command wait again once the refresh is known to be slow', async () => {

@@ -10,7 +10,11 @@ import type {
 // Feed predicates read columns derived from `data` by SQLite triggers, so list,
 // count and source queries never parse every record's JSON (inbox Markdown
 // included). The triggers own consistency: every write of `data` re-derives them.
-const needs = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_attention=1)";
+/** Live requests: pending decisions and Inbox records that still need attention. */
+const live = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_attention=1)";
+/** Needs you: live requests plus questions whose card expired unanswered. Those
+ * grant nothing; they stay until the operator dismisses (archives) them. */
+const needs = `((${live}) OR unanswered=1)`;
 
 /** inbox_ref: 0 = no inbox source (visible), 1 = named source (current policy
  * decides), anything else (malformed record or filename, NULL) = never visible.
@@ -29,6 +33,33 @@ const derivedColumns = `inbox_ref=CASE WHEN NOT json_valid(data) THEN 2
     THEN COALESCE(json_extract(data,'$.inbox.needsAttention'),0)=1 ELSE 0 END`;
 type InboxReadPolicy = (filename: string, sourcePath?: string) => boolean;
 
+/** How long a question that expired unanswered stays in Needs you when its
+ * chat neither moves on nor goes away (#1619 keeps it so the operator sees it;
+ * three days so one expiring on a Friday night survives the weekend). */
+export const UNANSWERED_TTL_MS = 72 * 60 * 60_000;
+/** Rows retireStale changed, by reason. */
+export interface StaleRetirement {
+  chatGone: number;
+  superseded: number;
+  ttl: number;
+  /** Chats whose state could not be read this pass; their rows were kept. */
+  unavailable: string[];
+}
+/** A chat's state for Needs-you hygiene: gone (deleted, archived or retired),
+ * or when its latest prompt arrived (operator, peer agent or automated; null
+ * when none). A later prompt started a later turn: the chat moved on. */
+export type ChatProgress = (
+  sessionId: string,
+) => { gone: true } | { gone: false; lastMessageAt: number | null };
+
+/** A chat stopped mid-turn (Needs you): one row per stopped command. */
+export function stoppedChatNotificationId(sessionId: string, commandId: string): string {
+  return `stopped:${sessionId}:${commandId}`;
+}
+export function isStoppedChatNotificationId(id: string): boolean {
+  return id.startsWith('stopped:');
+}
+
 type Input = Omit<
   MitzoNotification,
   'createdAt' | 'readAt' | 'resolvedAt' | 'resolution' | 'archivedAt'
@@ -39,6 +70,7 @@ interface Row {
   resolved_at: number | null;
   resolution: NotificationResolution | null;
   archived_at: number | null;
+  unanswered: number;
 }
 function item(row: Row): MitzoNotification {
   return {
@@ -47,6 +79,7 @@ function item(row: Row): MitzoNotification {
     resolvedAt: row.resolved_at,
     resolution: row.resolution,
     archivedAt: row.archived_at,
+    ...(row.unanswered === 1 ? { unanswered: true } : {}),
   };
 }
 /** Local-authoritative shared state; read receipts never grant or resolve permissions. */
@@ -105,6 +138,10 @@ export class NotificationStore {
       this.db.exec('ALTER TABLE notifications ADD COLUMN inbox_source_path TEXT');
     if (!columns.some((column) => column.name === 'alerted_at'))
       this.db.exec('ALTER TABLE notifications ADD COLUMN alerted_at INTEGER');
+    // Existing rows start answered (0): questions that expired before this
+    // column existed are history, not new Needs you items.
+    if (!columns.some((column) => column.name === 'unanswered'))
+      this.db.exec('ALTER TABLE notifications ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0');
     this.db.transaction(() => {
       const missing = (
         [
@@ -136,8 +173,9 @@ export class NotificationStore {
         WHERE resolved_at IS NULL AND expires_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS notifications_live_permissions ON notifications(perm_id)
         WHERE perm_id IS NOT NULL AND resolved_at IS NULL;
-      CREATE INDEX IF NOT EXISTS notifications_needs_attention_v2 ON notifications(created_at DESC, id)
-        WHERE archived_at IS NULL AND (${needs});
+      DROP INDEX IF EXISTS notifications_needs_attention_v2;
+      CREATE INDEX IF NOT EXISTS notifications_needs_attention_v3 ON notifications(created_at DESC, id)
+        WHERE archived_at IS NULL AND ${needs};
       CREATE INDEX IF NOT EXISTS notifications_inbox_agent ON notifications(inbox_agent)
         WHERE inbox_agent IS NOT NULL;
     `);
@@ -355,7 +393,7 @@ export class NotificationStore {
   expire(now = Date.now()): number {
     return this.db
       .prepare(
-        "UPDATE notifications SET resolved_at=?, resolution='expired', delivery_status='cancelled' WHERE (perm_id IS NOT NULL OR id LIKE 'seat-access:%') AND resolved_at IS NULL AND expires_at <= ?",
+        "UPDATE notifications SET resolved_at=?, resolution='expired', delivery_status='cancelled', unanswered=CASE WHEN kind='question' THEN 1 ELSE unanswered END WHERE (perm_id IS NOT NULL OR id LIKE 'seat-access:%') AND resolved_at IS NULL AND expires_at <= ?",
       )
       .run(now, now).changes;
   }
@@ -370,12 +408,98 @@ export class NotificationStore {
       if (!isLive(row.perm_id)) count += this.resolvePermission(row.perm_id, 'expired', now);
     return count;
   }
-  resolvePermission(permId: string, resolution: NotificationResolution, now = Date.now()): number {
+  resolvePermission(
+    permId: string,
+    resolution: NotificationResolution,
+    now = Date.now(),
+    options: { cancelled?: boolean } = {},
+  ): number {
+    // Expiry (including a card lost at restart) leaves a question unanswered.
+    // Cancellation is recorded as expired but, like an answer, leaves nothing.
+    const unanswered = resolution === 'expired' && !options.cancelled ? 1 : 0;
     return this.db
       .prepare(
-        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE perm_id=? AND resolved_at IS NULL",
+        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled', unanswered=CASE WHEN kind='question' AND ?=1 THEN 1 ELSE unanswered END WHERE perm_id=? AND resolved_at IS NULL",
       )
-      .run(now, resolution, permId).changes;
+      .run(now, resolution, unanswered, permId).changes;
+  }
+  /** A chat that is archived or deleted no longer waits on the operator: its
+   * unanswered questions leave Needs you (all chats when no ID is given). The
+   * records stay in history as expired requests. */
+  clearUnanswered(sessionId?: string): number {
+    return sessionId === undefined
+      ? this.db.prepare('UPDATE notifications SET unanswered=0 WHERE unanswered=1').run().changes
+      : this.db
+          .prepare(
+            "UPDATE notifications SET unanswered=0 WHERE unanswered=1 AND json_extract(data, '$.sessionId')=?",
+          )
+          .run(sessionId).changes;
+  }
+  /**
+   * Needs-you hygiene, run at reconcile and from the delivery sweep, so rows
+   * left by events that already passed clear too. A question that expired
+   * unanswered leaves Needs you once its chat is gone, a later prompt
+   * superseded it, or UNANSWERED_TTL_MS after its card ended. A stopped-chat
+   * notice resolves (expired) once its chat is gone or a later prompt resumed
+   * it, whoever sent that prompt: nobody may have checked the uncertain tool
+   * calls, which the chat and its requester were told about. Rows stay in
+   * history; nothing is answered, and pending approvals or questions are
+   * never touched.
+   */
+  retireStale(chat: ChatProgress, now = Date.now()): StaleRetirement {
+    const rows = this.db
+      .prepare(
+        `SELECT id, unanswered, resolved_at, created_at, json_extract(data, '$.sessionId') AS session_id
+         FROM notifications WHERE archived_at IS NULL AND ${needs}
+         AND (unanswered=1 OR (id>='stopped:' AND id<'stopped;'))`,
+      )
+      .all() as {
+      id: string;
+      unanswered: number;
+      resolved_at: number | null;
+      created_at: number;
+      session_id: unknown;
+    }[];
+    // Read each chat once, before writing. A chat whose state cannot be read
+    // is skipped (only the time limit applies to it); the rest still retire.
+    const states = new Map<string, ReturnType<ChatProgress> | undefined>();
+    const unavailable: string[] = [];
+    for (const row of rows) {
+      if (typeof row.session_id !== 'string' || states.has(row.session_id)) continue;
+      try {
+        states.set(row.session_id, chat(row.session_id));
+      } catch {
+        states.set(row.session_id, undefined);
+        unavailable.push(row.session_id);
+      }
+    }
+    const clear = this.db.prepare(
+      'UPDATE notifications SET unanswered=0 WHERE id=? AND unanswered=1',
+    );
+    const resolve = this.db.prepare(
+      "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE id=? AND resolved_at IS NULL",
+    );
+    const tally: StaleRetirement = { chatGone: 0, superseded: 0, ttl: 0, unavailable };
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const state = typeof row.session_id === 'string' ? states.get(row.session_id) : undefined;
+        const question = row.unanswered === 1;
+        // A question waits from when its card ended; a stop from when it was raised.
+        const since = question ? (row.resolved_at ?? row.created_at) : row.created_at;
+        const reason: 'chatGone' | 'superseded' | 'ttl' | null = state?.gone
+          ? 'chatGone'
+          : state && (state.lastMessageAt ?? 0) > since
+            ? 'superseded'
+            : question && now - since >= UNANSWERED_TTL_MS
+              ? 'ttl'
+              : null;
+        if (!reason) continue;
+        // Superseded, not handled: a stop resolves as expired, like a gone chat's.
+        const changed = question ? clear.run(row.id) : resolve.run(now, 'expired', row.id);
+        tally[reason] += changed.changes;
+      }
+    })();
+    return tally;
   }
   resolveSessionNotice(
     id: string,
@@ -388,6 +512,16 @@ export class NotificationStore {
         "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE id=? AND json_extract(data, '$.sessionId')=? AND perm_id IS NULL AND resolved_at IS NULL",
       )
       .run(now, resolution, id, sessionId).changes;
+  }
+  /** Resolve every open stopped-chat row for this chat (the operator continued
+   * it). A primary-key range (';' sorts right after ':') keeps this indexed. */
+  resolveStoppedChat(sessionId: string, now = Date.now()): number {
+    const prefix = stoppedChatNotificationId(sessionId, '');
+    return this.db
+      .prepare(
+        "UPDATE notifications SET resolved_at=?, resolution='allowed', delivery_status='cancelled' WHERE id>=? AND id<? AND json_extract(data, '$.sessionId')=? AND resolved_at IS NULL",
+      )
+      .run(now, prefix, `${prefix.slice(0, -1)};`, sessionId).changes;
   }
   markRead(id: string, now = Date.now()): boolean {
     this.refreshInboxPolicy();
@@ -411,7 +545,7 @@ export class NotificationStore {
         .prepare(
           `UPDATE notifications SET archived_at=COALESCE(archived_at, ?),
       delivery_status='cancelled' WHERE id=? AND
-      NOT (${needs})`,
+      NOT (${live})`,
         )
         .run(now, id).changes > 0
     );

@@ -44,6 +44,96 @@ it('forwards validated usage to the snapshot observer without changing legacy ac
   expect(onContextUsage).toHaveBeenCalledTimes(1);
 });
 
+it('fires onResponseUsage per provider response even after the turn finished', () => {
+  const emitted = vi.fn();
+  const onResponseUsage = vi.fn();
+  const mapper = new CodexSessionEvents('app', 'thread', 'model', emitted, { onResponseUsage });
+  mapper.notification('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+  const snapshot = (last: Record<string, number>, total: Record<string, number>) => ({
+    threadId: 'thread',
+    turnId: 'turn',
+    tokenUsage: { total, last },
+  });
+  mapper.notification(
+    'thread/tokenUsage/updated',
+    snapshot(
+      { inputTokens: 40, cachedInputTokens: 15, outputTokens: 12, totalTokens: 52 },
+      {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        reasoningOutputTokens: 5,
+        totalTokens: 130,
+      },
+    ),
+  );
+  expect(onResponseUsage).toHaveBeenCalledTimes(1);
+  expect(onResponseUsage.mock.calls[0][0]).toEqual({
+    threadId: 'thread',
+    turnId: 'turn',
+    inputTokens: 40,
+    outputTokens: 12,
+    cacheReadTokens: 15,
+    totalTokens: 130,
+  });
+  // Malformed updates never fire the recorder.
+  mapper.notification('thread/tokenUsage/updated', { threadId: 'thread', turnId: 42 });
+  mapper.notification('thread/tokenUsage/updated', {
+    threadId: 'thread',
+    turnId: 'turn',
+    tokenUsage: { last: {} },
+  });
+  expect(onResponseUsage).toHaveBeenCalledTimes(1);
+  mapper.notification('turn/completed', {
+    threadId: 'thread',
+    turn: { id: 'turn', status: 'completed' },
+  });
+  mapper.notification(
+    'thread/tokenUsage/updated',
+    snapshot(
+      { inputTokens: 10, cachedInputTokens: 0, outputTokens: 2, totalTokens: 12 },
+      {
+        inputTokens: 110,
+        cachedInputTokens: 20,
+        outputTokens: 32,
+        reasoningOutputTokens: 5,
+        totalTokens: 142,
+      },
+    ),
+  );
+  expect(onResponseUsage).toHaveBeenCalledTimes(2);
+  expect(onResponseUsage.mock.calls[1][0]).toMatchObject({ totalTokens: 142 });
+});
+
+it('records native child-thread usage as log-only without moving this thread gauges', () => {
+  const emitted = vi.fn();
+  const onResponseUsage = vi.fn();
+  const onContextUsage = vi.fn();
+  const mapper = new CodexSessionEvents('app', 'thread', 'model', emitted, {
+    onResponseUsage,
+    onContextUsage,
+  });
+  mapper.notification('turn/started', { threadId: 'thread', turn: { id: 'turn' } });
+  const breakdown = {
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 3,
+    totalTokens: 13,
+  };
+  mapper.notification('thread/tokenUsage/updated', {
+    threadId: 'child-thread',
+    turnId: 'child-turn',
+    tokenUsage: { total: breakdown, last: breakdown },
+  });
+  // The child snapshot still reaches the accounting recorder with its thread id.
+  expect(onResponseUsage).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ threadId: 'child-thread', turnId: 'child-turn', totalTokens: 13 }),
+  );
+  // But it never moves this conversation's context gauges or renderer usage.
+  expect(onContextUsage).not.toHaveBeenCalled();
+  expect(emitted.mock.calls.some(([event]) => event?.type === 'provider_usage')).toBe(false);
+});
+
 it('retains file approval expiry through file completion and the terminal notice', () => {
   const events: Record<string, unknown>[] = [];
   const m = new CodexSessionEvents('app', 'thread', 'model', (event) => events.push(event));

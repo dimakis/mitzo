@@ -183,6 +183,32 @@ it('reads repository skills from the qualified prepared source before a task dir
   }
   f.service.close();
 });
+it('compiles owner-fence record reads once while every read observes the current row', async () => {
+  const f = await fixture();
+  const preview = await f.service.preview(
+    binding,
+    'connection',
+    'example/repo',
+    new AbortController().signal,
+  );
+  expect(f.service.get(preview.id).state).toBe('preview');
+  expect(f.service.getForConversation('chat')).toBeUndefined();
+  const db = (f.service as unknown as { db: import('better-sqlite3').Database }).db;
+  const original = db.prepare.bind(db);
+  const prepared = vi.spyOn(db, 'prepare');
+  original(
+    "UPDATE repository_workspaces SET record=json_set(record,'$.baseBranch','changed') WHERE id=?",
+  ).run(preview.id);
+  // Warm reads execute freshly: the changed row is observed, nothing recompiles.
+  expect(f.service.get(preview.id).baseBranch).toBe('changed');
+  expect(f.service.getForConversation('chat')).toBeUndefined();
+  expect(prepared).not.toHaveBeenCalled();
+  original('DELETE FROM repository_workspaces WHERE id=?').run(preview.id);
+  expect(() => f.service.get(preview.id)).toThrow();
+  f.service.close();
+  expect(() => f.service.get(preview.id)).toThrow();
+});
+
 it('persists a pinned preparation across restart and claims it for only one conversation', async () => {
   const f = await fixture();
   const preview = await f.service.preview(

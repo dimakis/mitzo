@@ -4,12 +4,18 @@ import {
   ordinaryOperatorsShareIdentity,
 } from './ordinary-operator-identity.js';
 import type { ManagedSession } from '@mitzo/harness';
-import { agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import {
+  AgentMessageCauseSchema,
+  agentMessagePrompt,
+  type AgentMessage,
+  type AgentMessageCause,
+} from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import type { AuthSession } from './auth.js';
 import { AgentCommunicationError, type AgentMessageRuntime } from './agent-message-runtime.js';
 import { createLogger } from './logger.js';
 import { SDK_STEER_PRIORITY, SdkUserSteering } from './sdk-user-steering.js';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import type { CodexSteerInput } from './codex-steering.js';
 
 const log = createLogger('sdk-agent-messages');
@@ -29,7 +35,27 @@ type Pending = {
   attempted: boolean;
   query?: object;
   heldTurn?: boolean;
+  /** Sending operator login: present only when the sender allows the one
+   * guarded next-input fallback after its target turn ends. */
+  auth?: AuthSession;
+  /** Its outcome is decided (refused, fallen back or abandoned): if an old
+   * stdin consumer offers this input again, it never reaches stdin. */
+  settled?: boolean;
 };
+
+/** Public causes carried by AgentCommunicationError codes from the guards. */
+const GUARD_CAUSES = new Set<string>(
+  AgentMessageCauseSchema.options.filter((cause) => cause !== 'unclassified'),
+);
+/** The specific cause of a stdin refusal: the guard's own code when it has one,
+ * otherwise the check that was running when it threw. */
+function refusalCause(error: unknown, running: AgentMessageCause): AgentMessageCause {
+  if (error instanceof AgentCommunicationError) {
+    if (GUARD_CAUSES.has(error.code)) return error.code as AgentMessageCause;
+    if (error.code === 'recipient_authority_unavailable') return 'recipient_owner_changed';
+  }
+  return running;
+}
 
 /** Corrections stay in the existing SDK query and its frozen active command.
  * Only the exact replay-user-messages acknowledgement proves provider acceptance.
@@ -43,8 +69,8 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
   readonly #pending = new Map<string, Pending>();
   readonly #ordinary = new Map<string, { current(): void; signal: AbortSignal }>();
   #ordinaryAck?: { commandId: string; uuid: string; text: string; acknowledged: boolean };
-  /** Bounded internal causes; public receipts/logs contain only sanitized diagnostics. */
-  readonly #failures = new Map<string, Error>();
+  /** Messages whose stale steer already fell back: one next-input admission each. */
+  readonly #fellBack = new Set<string>();
   constructor(
     private readonly owners: {
       events: EventStore;
@@ -75,6 +101,8 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
       ordinaryCommandId: () =>
         owners.ordinaryCommandId ? owners.ordinaryCommandId() : owners.activeCommandId(),
       push: (input) => owners.push(input),
+      modelAcceptsImages: () =>
+        modelAcceptsImagesForBinding(owners.session.accountBinding, owners.session.model),
     });
     owners.session.abortController.signal.addEventListener(
       'abort',
@@ -84,11 +112,28 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
   }
 
   /** A steer released to stdin is queued until its replay ACK. If its owning
-   * query or session ends first, the outcome is unknown; never leave it queued. */
+   * query or session ends first, the outcome is unknown; never leave it queued.
+   * A steer never released to stdin (positively unsubmitted) is not unknown:
+   * when only its query retired (for example the turn's normal result), it
+   * falls back once to the next ordinary input; otherwise it fails visibly. */
   #abandonUnacknowledged(stage: 'session_abort' | 'query_retirement', query?: object) {
     for (const pending of this.#pending.values()) {
       if (query && pending.query !== query) continue;
       const { messageId } = pending.message;
+      pending.settled = true;
+      this.#pending.delete(messageId);
+      if (!pending.attempted) {
+        if (stage === 'query_retirement' && pending.auth)
+          this.#fallBackToNextInput(pending, pending.auth);
+        else
+          this.#refuse(
+            pending.message,
+            stage === 'session_abort' ? 'query_ended' : 'stale_target',
+            Error('SDK peer input was not released before its query ended'),
+            stage,
+          );
+        continue;
+      }
       try {
         const { message } = this.owners.events.agentCommunication.forHost(messageId);
         if (message.status === 'pending' || message.status === 'queued')
@@ -96,6 +141,7 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
             messageId,
             'uncertain',
             'admission_uncertain',
+            'query_ended',
           );
       } catch (error) {
         log.warn('Unacknowledged SDK peer input receipt not settled', {
@@ -105,7 +151,6 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
           causeType: error instanceof Error ? error.name : typeof error,
         });
       }
-      this.#pending.delete(messageId);
     }
   }
 
@@ -161,7 +206,7 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
     return id;
   }
 
-  async steer(message: AgentMessage, current: () => void, signal: AbortSignal) {
+  async steer(message: AgentMessage, current: () => void, signal: AbortSignal, auth?: AuthSession) {
     signal.throwIfAborted();
     current();
     this.assertCurrent(this.owners.operatorAuthSessionId);
@@ -179,7 +224,14 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
     )
       throw Error('Original SDK peer-message identity unavailable');
     if (this.#pending.has(message.messageId)) return 'uncertain' as const;
-    const pending: Pending = { message, target, current, signal, attempted: false };
+    const pending: Pending = {
+      message,
+      target,
+      current,
+      signal,
+      attempted: false,
+      ...(auth ? { auth } : {}),
+    };
     const input: SDKUserMessage = {
       type: 'user',
       // The retained protocol record has already validated this UUID. The SDK
@@ -225,10 +277,13 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
     const userCorrection = this.userCorrections.beforeInput(input, queryAvailable, query);
     if (userCorrection !== undefined) return userCorrection;
     const pending = this.#inputs.get(input);
+    // Decided already (refused, fallen back or abandoned with its query).
+    if (pending?.settled) return false;
     if (!pending) {
       const commandId = (input as SDKUserMessage & { mitzoMessageId?: string }).mitzoMessageId;
       const retained = commandId && this.owners.events.agentCommunication.forCommand(commandId);
       if (!retained) return undefined;
+      let running: AgentMessageCause = 'unclassified';
       try {
         const guard = this.#ordinary.get(commandId!);
         if (
@@ -239,12 +294,21 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
             this.owners.operatorAuthSessionId,
           ) ||
           retained.message.recipientConversationId !== this.sessionId
-        )
+        ) {
+          running = !queryAvailable ? 'query_ended' : 'unclassified';
           throw Error('Original idle peer permission unavailable');
+        }
+        running = 'aborted';
         guard.signal.throwIfAborted();
+        running = 'unclassified';
         guard.current();
+        running = 'recipient_owner_changed';
         this.assertCurrent(this.owners.operatorAuthSessionId);
-        if (this.state() === 'stopped') throw Error('Original idle peer recipient stopped');
+        if (this.state() === 'stopped') {
+          running = 'recipient_stopped';
+          throw Error('Original idle peer recipient stopped');
+        }
+        running = 'unclassified';
         const text = inputText(input.message.content);
         if (text === undefined) throw Error('Original idle peer input unavailable');
         input.uuid = retained.message.messageId as SDKUserMessage['uuid'];
@@ -260,17 +324,21 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
         return true;
       } catch (cause) {
         this.#ordinary.delete(commandId!);
+        const specific = refusalCause(cause, running);
         this.owners.events.agentCommunication.recordForHost(
           retained.message.messageId,
           'failed',
           'before_provider_submission',
+          specific,
         );
         log.warn('Idle SDK peer input refused before submission', {
           code: 'before_provider_submission',
+          cause: specific,
           stage: 'stdin',
           sessionId: this.sessionId,
           messageId: retained.message.messageId,
           commandId,
+          errorName: cause instanceof Error ? cause.name : typeof cause,
         });
         // This is an ordinary command, so its query must fail rather than wait
         // indefinitely for a result for input which was never submitted.
@@ -282,9 +350,12 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
         );
       }
     }
+    let running: AgentMessageCause = 'aborted';
     try {
       pending.signal.throwIfAborted();
+      running = 'unclassified';
       pending.current();
+      running = 'recipient_owner_changed';
       this.assertCurrent(this.owners.operatorAuthSessionId);
       if (
         !queryAvailable ||
@@ -292,39 +363,108 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
         this.owners.activeCommandId() !== pending.target
       )
         throw new AgentCommunicationError(
-          'stale_target',
+          this.state() === 'stopped' ? 'recipient_stopped' : 'stale_target',
           'stdin',
           'The original SDK turn is unavailable.',
         );
     } catch (cause) {
-      this.#failures.set(
-        pending.message.messageId,
-        new AgentCommunicationError(
-          'before_provider_submission',
-          'stdin',
-          'SDK peer input was refused before provider submission.',
-          { cause },
-        ),
-      );
-      while (this.#failures.size > 32) this.#failures.delete(this.#failures.keys().next().value!);
-      this.owners.events.agentCommunication.recordForHost(
-        pending.message.messageId,
-        'failed',
-        'before_provider_submission',
-      );
+      // This input object is settled here: it can never reach stdin or the
+      // fallback again, even if a caller offers it twice.
       this.#pending.delete(pending.message.messageId);
-      log.warn('SDK peer input refused before submission', {
-        code: 'before_provider_submission',
-        stage: 'stdin',
-        sessionId: this.sessionId,
-        messageId: pending.message.messageId,
-        commandId: pending.message.commandId,
-      });
+      pending.settled = true;
+      const specific = refusalCause(cause, running);
+      // Nothing reached stdin. If only the targeted turn ended, the sender's
+      // message still goes to this recipient once, as its next ordinary input.
+      if (specific === 'stale_target' && pending.auth) {
+        this.#fallBackToNextInput(pending, pending.auth);
+        return false;
+      }
+      this.#refuse(pending.message, specific, cause);
       return false;
     }
     pending.attempted = true;
     pending.query = query;
     return true;
+  }
+
+  /** Records a peer input that never reached stdin as failed, with its cause.
+   * Leaving `queued` this way wakes the sender (agent-message-outcome-notice). */
+  #refuse(
+    message: AgentMessage,
+    cause: AgentMessageCause,
+    error: unknown,
+    stage: 'stdin' | 'fallback_admission' | 'session_abort' | 'query_retirement' = 'stdin',
+  ) {
+    log.warn('SDK peer input refused before submission', {
+      code: 'before_provider_submission',
+      cause,
+      stage,
+      sessionId: this.sessionId,
+      messageId: message.messageId,
+      commandId: message.commandId,
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+    try {
+      this.owners.events.agentCommunication.recordForHost(
+        message.messageId,
+        'failed',
+        'before_provider_submission',
+        cause,
+      );
+    } catch (recordError) {
+      log.warn('SDK peer refusal receipt not settled', {
+        code: 'peer_receipt_settlement_failed',
+        stage,
+        messageId: message.messageId,
+        causeType: recordError instanceof Error ? recordError.name : typeof recordError,
+      });
+    }
+  }
+
+  /** A steer whose target turn ended before stdin goes to the ordinary queue
+   * as this recipient's next input: once, under the sender's same live guard,
+   * which the ordinary stdin guard checks again. The receipt stays queued until
+   * that input's exact replay ACK; a refusal there fails visibly. */
+  #fallBackToNextInput(pending: Pending, auth: AuthSession): void {
+    const { message } = pending;
+    if (this.#fellBack.has(message.messageId) || this.#ordinary.has(message.commandId)) {
+      this.#refuse(message, 'stale_target', Error('Next-input fallback already used'));
+      return;
+    }
+    this.#fellBack.add(message.messageId);
+    while (this.#fellBack.size > 256) this.#fellBack.delete(this.#fellBack.values().next().value!);
+    const guard = () => {
+      pending.current();
+      this.assertCurrent(auth.id);
+      if (this.state() === 'stopped')
+        throw new AgentCommunicationError(
+          'recipient_stopped',
+          'admission',
+          'The recipient was stopped before admission.',
+        );
+    };
+    log.info('Stale SDK peer steer falls back to the next ordinary input', {
+      code: 'peer_steer_fallback',
+      stage: 'stdin',
+      sessionId: this.sessionId,
+      messageId: message.messageId,
+      commandId: message.commandId,
+    });
+    this.#ordinary.set(message.commandId, { current: guard, signal: pending.signal });
+    void (async () => {
+      try {
+        pending.signal.throwIfAborted();
+        guard();
+        await this.owners.enqueue(message, guard, pending.signal, auth);
+      } catch (error) {
+        this.#ordinary.delete(message.commandId);
+        const cause = refusalCause(
+          error,
+          pending.signal.aborted ? 'aborted' : 'fallback_admission_failed',
+        );
+        this.#refuse(message, cause, error, 'fallback_admission');
+      }
+    })();
   }
 
   /** Keep one terminal result open when a steer released to stdin has not been
