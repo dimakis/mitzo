@@ -21,7 +21,7 @@ import {
   validNativeNotificationAction,
 } from './native-notification-action.js';
 import type { NotificationResponseReceipt } from './notification-response-receipts.js';
-import { ROW_FINGERPRINT } from './notification-store.js';
+import { ROW_FINGERPRINT_PREFIX, rowFingerprint } from './notification-store.js';
 import { createLogger } from './logger.js';
 const log = createLogger('notification-response');
 const responseBody = z
@@ -136,12 +136,16 @@ export function notificationRouter(center: NotificationCenter): Router {
       return res
         .status(400)
         .json({ error: 'This item cannot be dismissed', code: 'not_dismissable' });
-    // A notification row is dismissed only as a row, and must exist; a derived
-    // item hides only while its fingerprint matches, so new state shows again.
+    // A notification row is dismissed only as the content the operator saw: a
+    // stale tab never hides what it did not show. A derived item hides only
+    // while its fingerprint matches, so new state shows again.
     const row = center.store.get(itemId);
-    if (row && fingerprint !== ROW_FINGERPRINT)
+    const asRow = fingerprint.startsWith(ROW_FINGERPRINT_PREFIX);
+    if (row && !asRow)
       return res.status(400).json({ error: 'Invalid dismissal', code: 'row_fingerprint' });
-    if (!row && fingerprint === ROW_FINGERPRINT)
+    if (row && fingerprint !== rowFingerprint(row))
+      return res.status(409).json({ error: 'This item changed', code: 'item_changed' });
+    if (!row && asRow)
       return res.status(404).json({ error: 'Needs you item not found', code: 'not_found' });
     const by = actor(res.locals);
     center.store.dismissNeedsYou({ ...parsed.data, actor: by });

@@ -99,7 +99,7 @@ it('aggregates pending approvals across chats with title, ask, age, expiry, deep
     kind: 'approval',
     title: 'Merge #1496',
     detail: 'gh pr merge 1496',
-    fingerprint: 'row',
+    fingerprint: expect.stringMatching(/^row:[0-9a-f]{16}$/),
     relation: 'unlinked',
     chat: { id: 'e109a6fa', title: 'Merge train', href: '/chat/e109a6fa' },
     createdAt: NOW - 600_000,
@@ -424,7 +424,7 @@ it('hides dismissed items until a derived item changes; the disk item has no dis
   const item = first.items.find((entry) => entry.kind === 'orphaned_prs')!;
   notifications.dismissNeedsYou({
     itemId: 'permission:p1',
-    fingerprint: 'row',
+    fingerprint: first.items.find((entry) => entry.id === 'permission:p1')!.fingerprint!,
     title: 'x',
     actor: 'operator',
   });

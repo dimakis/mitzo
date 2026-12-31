@@ -112,6 +112,36 @@ describe('one durable Inbox', () => {
     expect(inbox.feed({ view: 'all' }).needsYou).toBe(1);
     expect(store.due()).toEqual([]);
   });
+  // Review of #1674: an edit that is no escalation used to stay hidden.
+  it('shows a dismissed proposal again once its author rewrites it, not when only its date moves', () => {
+    const write = (day: string, body: string) =>
+      writeFileSync(
+        join(dir, 'plan.md'),
+        `---\nagent: chat\ntimestamp: 2026-10-${day}T07:00:00Z\nkind: proposal\naction: approve\n---\n\n# Plan\n\n${body}`,
+      );
+    const listed = () => inbox.feed({ view: 'needs' }).items.map((i) => i.id);
+    write('09', 'Delete the old backups');
+    const [shown] = inbox.feed({ view: 'needs' }).items;
+    store.dismissNeedsYou({
+      itemId: shown.id,
+      fingerprint: shown.fingerprint!,
+      title: shown.title,
+      actor: 'op',
+    });
+    expect(listed()).toEqual([]);
+    write('10', 'Delete the old backups');
+    expect(listed()).toEqual([]);
+    expect(store.needsAttentionCount()).toBe(0);
+    write('11', 'Delete every backup');
+    expect(listed()).toEqual(['inbox:plan.md']);
+    expect(store.needsAttentionCount()).toBe(1);
+    expect(store.feed('needs').items.map((i) => i.id)).toEqual(['inbox:plan.md']);
+    expect(store.dismissedNeedsRows()).toEqual([]);
+    // The dismissal is gone, so writing the first text back does not hide it.
+    expect(store.pruneNeedsYouDismissals()).toBe(1);
+    write('12', 'Delete the old backups');
+    expect(listed()).toEqual(['inbox:plan.md']);
+  });
   it('searches every view with bounded pagination and source/date/status filters', () => {
     for (let i = 0; i < 70; i++)
       file(`idea-${i}.md`, 'chat', 'kind: proposal\n', 'OpenShell budget');

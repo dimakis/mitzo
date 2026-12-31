@@ -322,7 +322,7 @@ describe('CosSeatCard Needs you', () => {
   });
 
   it('dismisses without answering, then restores from the seat view’s Dismissed list', async () => {
-    const item = seatItemFixture(now, { fingerprint: 'row' });
+    const item = seatItemFixture(now, { fingerprint: 'row:00ff' });
     api.seatNeeds = [seatView([item])];
     api.dismiss = [{ status: 200, body: { ok: true } }];
     await show();
@@ -336,7 +336,7 @@ describe('CosSeatCard Needs you', () => {
     const dismiss = api.calls.find((c) => c.url === '/api/notifications/needs-you/dismiss')!;
     expect(JSON.parse(String(dismiss.init?.body))).toEqual({
       itemId: 'permission:p1',
-      fingerprint: 'row',
+      fingerprint: 'row:00ff',
       title: 'Approve Bash: npm test',
     });
     expect(api.calls.some((c) => c.url.endsWith('/respond'))).toBe(false);
@@ -353,6 +353,19 @@ describe('CosSeatCard Needs you', () => {
     expect(screen.getByRole('status').textContent).toBe('Restored: Approve Bash: npm test.');
     // With a seat view, the Dismissed list never needs the Inbox-only read.
     expect(api.calls.some((c) => c.url === '/api/notifications/needs-you/dismissed')).toBe(false);
+  });
+
+  it('keeps an item that changed after it was opened, and says why', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.seatNeeds = [seatView([seatItemFixture(now, { fingerprint: 'row:00ff' })])];
+    api.dismiss = [{ status: 409, body: { code: 'item_changed' } }];
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash: npm test/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    });
+    expect(screen.getAllByText(/changed after you opened it/).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: /Approve Bash: npm test/ })).toBeTruthy();
   });
 
   it('rereads the Inbox Dismissed list after a refused restore without a seat', async () => {

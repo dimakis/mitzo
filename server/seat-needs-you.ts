@@ -11,7 +11,7 @@ import {
 } from '@mitzo/protocol';
 import { createHash } from 'node:crypto';
 import type { SeatStore } from './seat-store.js';
-import { ROW_FINGERPRINT, type NeedsYouDismissal } from './notification-store.js';
+import type { NeedsYouDismissal } from './notification-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('needs-you');
@@ -287,7 +287,7 @@ export function needsYouView(input: {
       kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
       title: item.title,
       detail: detail(item),
-      fingerprint: ROW_FINGERPRINT,
+      fingerprint: item.fingerprint,
       relation,
       chat: sessionId
         ? {
@@ -332,8 +332,7 @@ export function needsYouView(input: {
         now,
       ),
     )
-    .concat(seatItems)
-    .map((item) => (item.fingerprint ? item : { ...item, fingerprint: derivedFingerprint(item) }))
+    .concat(seatItems.map((item) => ({ ...item, fingerprint: derivedFingerprint(item) })))
     .filter((item) => {
       const stored = dismissed.get(item.id);
       if (stored === undefined) return true;
@@ -344,11 +343,10 @@ export function needsYouView(input: {
         hidden.push(item);
         return false;
       }
-      // A derived item that changed or recurred: its dismissal hides nothing
-      // now. The timers dismissal may come from another scope's subset, so it
-      // is never forgotten here; old ones are pruned after 14 days.
-      if (stored !== ROW_FINGERPRINT && !timers)
-        input.inbox.store.forgetNeedsYouDismissal?.(item.id);
+      // An item that changed or recurred: its dismissal hides nothing now.
+      // The timers dismissal may come from another scope's subset, so it is
+      // never forgotten here; old ones are pruned after 14 days.
+      if (!timers) input.inbox.store.forgetNeedsYouDismissal?.(item.id);
       return true;
     })
     .filter(inScope)

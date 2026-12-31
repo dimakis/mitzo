@@ -355,11 +355,13 @@ export const NeedsYouList = forwardRef<
     setErrors((old) => ({
       ...old,
       [item.id]:
-        status === 404
-          ? 'This item changed or is gone. The list has been refreshed.'
-          : status === 401 || status === 403
-            ? 'Sign in again to change Needs you.'
-            : 'Mitzo couldn’t confirm the change. Refresh before trying again.',
+        status === 409
+          ? 'This item changed after you opened it, so it is still listed. Review it before dismissing it.'
+          : status === 404
+            ? 'This item changed or is gone. The list has been refreshed.'
+            : status === 401 || status === 403
+              ? 'Sign in again to change Needs you.'
+              : 'Mitzo couldn’t confirm the change. Refresh before trying again.',
     }));
   }
 

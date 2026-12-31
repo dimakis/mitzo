@@ -51,8 +51,6 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
 };
 
 const DISK_TARGET_LABEL = 'See what can be reclaimed';
-/** The fingerprint of an item backed by a notification row (server ROW_FINGERPRINT). */
-const ROW_FINGERPRINT = 'row';
 
 /** The disk row (low, or not enough): from the seat view, or from the live reading when
  * Needs you falls back to Inbox (no seat). One row either way. */
@@ -212,7 +210,7 @@ export function entryFromNotification(
         : `/inbox?notice=${encodeURIComponent(item.id)}`,
       targetLabel: 'Open in Inbox',
       respond: null,
-      fingerprint: ROW_FINGERPRINT,
+      ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
     };
   const request = item.request;
   const question = item.kind === 'question' || !!request?.questions?.length;
@@ -250,7 +248,7 @@ export function entryFromNotification(
       : `/inbox?notice=${encodeURIComponent(item.id)}`,
     targetLabel: item.sessionId ? 'Open chat' : 'Open in Inbox',
     respond: answerable ? { sessionId: item.sessionId!, decisions: [...DECISIONS] } : null,
-    fingerprint: ROW_FINGERPRINT,
+    ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
   };
 }
 

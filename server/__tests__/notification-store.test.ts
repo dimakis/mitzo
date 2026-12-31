@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   DERIVED_DISMISSAL_MS,
   NotificationStore,
+  rowFingerprint,
   UNANSWERED_TTL_MS,
   stoppedChatNotificationId,
   type ChatProgress,
@@ -212,6 +213,8 @@ describe('Needs you dismissals', () => {
     },
   });
   const ids = (store: NotificationStore) => store.feed('needs').items.map((i) => i.id);
+  const seen = (store: NotificationStore, id: string) =>
+    store.feed('needs').items.find((i) => i.id === id)!.fingerprint!;
 
   it('shows a dismissed Inbox row again when it is renewed (escalated to critical)', () => {
     const store = new NotificationStore(':memory:');
@@ -219,7 +222,7 @@ describe('Needs you dismissals', () => {
       store.syncInbox(alert('warning', 'low'), 1000);
       store.dismissNeedsYou({
         itemId: 'inbox:disk.md',
-        fingerprint: 'row',
+        fingerprint: seen(store, 'inbox:disk.md'),
         title: 'Disk',
         actor: 'op',
       });
@@ -233,12 +236,32 @@ describe('Needs you dismissals', () => {
     }
   });
 
+  it('identifies a row by what it asks, not by its timestamps or read state', () => {
+    const request = { permId: 'p', toolName: 'Bash', toolInput: 'npm test', expiresAt: 1 };
+    const row = { kind: 'approval' as const, title: 'Run?', body: 'chat', request };
+    const same = rowFingerprint(row);
+    expect(rowFingerprint({ ...row, request: { ...request, expiresAt: 2 } })).toBe(same);
+    expect(rowFingerprint({ ...row, request: { ...request, responseError: 'late' } })).toBe(same);
+    for (const changed of [
+      { ...row, title: 'Run it?' },
+      { ...row, body: 'another chat' },
+      { ...row, request: { ...request, toolInput: 'rm -rf build' } },
+      { ...row, request: { ...request, allowSessionGrant: true } },
+    ])
+      expect(rowFingerprint(changed)).not.toBe(same);
+  });
+
   it('prunes dismissals that hide nothing: a row that left Needs you, an old derived item', () => {
     const store = new NotificationStore(':memory:');
     try {
       store.record({ ...approval, expiresAt: 9000 }, 1000);
       store.dismissNeedsYou(
-        { itemId: approval.id, fingerprint: 'row', title: 'x', actor: 'op' },
+        {
+          itemId: approval.id,
+          fingerprint: rowFingerprint(store.get(approval.id)!),
+          title: 'x',
+          actor: 'op',
+        },
         1000,
       );
       store.dismissNeedsYou(

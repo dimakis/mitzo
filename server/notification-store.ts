@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { NotificationResponseReceipts } from './notification-response-receipts.js';
 import { NotificationPreferences } from '@mitzo/protocol';
@@ -15,12 +16,42 @@ const live = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_
 /** Needs you: live requests plus questions whose card expired unanswered. Those
  * grant nothing; they stay until the operator dismisses (archives) them. */
 const needs = `((${live}) OR unanswered=1)`;
-/** Notification rows the operator dismissed from Needs you (a row's
- * fingerprint is always ROW_FINGERPRINT). Kept out of `needs`, which also
- * defines a partial index and so cannot hold a subquery. */
-const notDismissed = 'id NOT IN (SELECT item_id FROM needs_you_dismissals)';
-/** The fingerprint of a Needs-you item backed by a notification row. */
-export const ROW_FINGERPRINT = 'row';
+/** Leaves out rows the operator dismissed, while the row still says what was
+ * dismissed: the digest is compared here, so whatever rewrites a row shows it
+ * again. The digest runs only for a dismissed row (primary-key match first).
+ * Kept out of `needs`, which also defines a partial index and so cannot hold
+ * a subquery. For queries whose outer table is `notifications`, unaliased. */
+const notDismissed = `NOT EXISTS (SELECT 1 FROM needs_you_dismissals d
+  WHERE d.item_id=notifications.id AND d.fingerprint=row_fingerprint(notifications.data))`;
+/** Inbox Markdown without its frontmatter `timestamp` line. */
+const undated = (content = '') =>
+  content.replace(/^---\n[\s\S]*?\n---\n/, (head) => head.replace(/^timestamp:.*\n/m, ''));
+/** Marks the fingerprint of an item backed by a notification row. */
+export const ROW_FINGERPRINT_PREFIX = 'row:';
+/**
+ * The dismiss identity of a notification row: a digest of what it asks. A
+ * reworded, re-scoped or re-graded request is a new one and shows again.
+ * Timestamps (an Inbox file's frontmatter date included), expiry, read state
+ * and a failed answer's message are left out, so an agent that rewrites the
+ * same file under a new date does not bring its row back.
+ */
+export function rowFingerprint(
+  row: Pick<MitzoNotification, 'kind' | 'title' | 'body' | 'request' | 'inbox'>,
+): string {
+  const request = row.request && { ...row.request };
+  delete request?.expiresAt;
+  delete request?.responseError;
+  const inbox = row.inbox;
+  const said = [
+    row.kind,
+    row.title,
+    row.body,
+    request ?? null,
+    inbox ? [inbox.category, inbox.severity, inbox.status, undated(inbox.content)] : null,
+  ];
+  const digest = createHash('sha256').update(JSON.stringify(said)).digest('hex').slice(0, 16);
+  return `${ROW_FINGERPRINT_PREFIX}${digest}`;
+}
 /** A derived item (orphaned or merge-ready PRs, held worker, timers) still
  * present this long after its dismissal shows again. */
 export const DERIVED_DISMISSAL_MS = 14 * 24 * 60 * 60_000;
@@ -98,6 +129,10 @@ function item(row: Row): MitzoNotification {
     archivedAt: row.archived_at,
     ...(row.unanswered === 1 ? { unanswered: true } : {}),
   };
+}
+function withFingerprint(row: Row): MitzoNotification {
+  const record = item(row);
+  return { ...record, fingerprint: rowFingerprint(record) };
 }
 /** Local-authoritative shared state; read receipts never grant or resolve permissions. */
 export class NotificationStore {
@@ -206,6 +241,13 @@ export class NotificationStore {
     `);
     // Only the derived filename and provenance cross into JavaScript: record
     // bodies (inbox Markdown) are never parsed merely to decide visibility.
+    this.db.function('row_fingerprint', { deterministic: true }, (data: unknown) => {
+      try {
+        return rowFingerprint(JSON.parse(String(data)) as MitzoNotification);
+      } catch {
+        return null; // A malformed record matches no dismissal.
+      }
+    });
     this.db.function('inbox_source_visible', (filename: unknown, source: string | null) => {
       if (typeof filename !== 'string') return 0;
       try {
@@ -393,6 +435,8 @@ export class NotificationStore {
       .all(...values, query.limit, query.offset) as Row[];
     const items = rows.map((row) => {
       const record = item(row);
+      // Before the content is left out: the digest covers it.
+      if (query.view === 'needs') record.fingerprint = rowFingerprint(record);
       if (record.inbox) {
         record.inbox = { ...record.inbox };
         delete record.inbox.content;
@@ -627,18 +671,20 @@ export class NotificationStore {
   }
   /**
    * Drop dismissals that no longer hide anything: a row that left Needs you
-   * (resolved, archived or deleted), and a derived item dismissed more than
+   * (resolved, archived or deleted) or now says something else, so changing it
+   * back never hides it again; and a derived item dismissed more than
    * DERIVED_DISMISSAL_MS ago (it shows again). Each is logged as expired.
    */
   pruneNeedsYouDismissals(now = Date.now()): number {
     const stale = this.db
       .prepare(
         `SELECT item_id FROM needs_you_dismissals d WHERE
-         (fingerprint=? AND NOT EXISTS (SELECT 1 FROM notifications n
-           WHERE n.id=d.item_id AND n.archived_at IS NULL AND ${needs}))
-         OR (fingerprint<>? AND dismissed_at <= ?)`,
+         (d.fingerprint LIKE '${ROW_FINGERPRINT_PREFIX}%' AND NOT EXISTS (SELECT 1 FROM notifications n
+           WHERE n.id=d.item_id AND n.archived_at IS NULL AND ${needs}
+           AND d.fingerprint=row_fingerprint(n.data)))
+         OR (d.fingerprint NOT LIKE '${ROW_FINGERPRINT_PREFIX}%' AND d.dismissed_at <= ?)`,
       )
-      .all(ROW_FINGERPRINT, ROW_FINGERPRINT, now - DERIVED_DISMISSAL_MS) as { item_id: string }[];
+      .all(now - DERIVED_DISMISSAL_MS) as { item_id: string }[];
     return stale.filter((row) => this.forgetNeedsYouDismissal(row.item_id, now)).length;
   }
   /** Dismissals, newest first (derived items are matched by the seat view). */
@@ -660,11 +706,12 @@ export class NotificationStore {
       this.db
         .prepare(
           `SELECT n.* FROM notifications n JOIN needs_you_dismissals d ON d.item_id=n.id
-           WHERE d.fingerprint=? AND n.archived_at IS NULL AND ${needs} AND ${visible}
+           WHERE d.fingerprint=row_fingerprint(n.data) AND n.archived_at IS NULL
+           AND ${needs} AND ${visible}
            ORDER BY d.dismissed_at DESC, n.id LIMIT 100`,
         )
-        .all(ROW_FINGERPRINT) as Row[]
-    ).map(item);
+        .all() as Row[]
+    ).map(withFingerprint);
   }
   private dropDismissal(
     itemId: string,
@@ -712,7 +759,7 @@ export class NotificationStore {
           `SELECT * FROM notifications WHERE ${where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
         )
         .all(Math.min(100, Math.max(1, limit)), Math.max(0, offset)) as Row[]
-    ).map(item);
+    ).map(filter === 'needs' ? withFingerprint : item);
     const needsYou = this.countNeedsAttention();
     const total = (
       this.db.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE ${where}`).get() as {
