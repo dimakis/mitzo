@@ -1240,6 +1240,18 @@ export class EventStore {
       )
       .map((row) => row.client_msg_id);
   }
+  /** Whether `getPendingOrdinaryLocalVertexCommandIds` has any, without decoding
+   * the chat's whole command history (read on every seat rotation tick). */
+  hasPendingOrdinaryLocalVertexCommand(sessionId: string): boolean {
+    return !!this.db!.prepare(
+      `SELECT 1 FROM send_commands AS command WHERE session_id=? AND ordinary_admission IS NOT NULL
+        AND error IS NULL AND json_extract(ordinary_admission,'$.state')='consumed'
+        AND json_extract(ordinary_admission,'$.binding.harness.implementation')='claude-sdk'
+        AND NOT EXISTS (SELECT 1 FROM execution_admissions AS execution
+          WHERE execution.session_id=command.session_id
+          AND execution.client_msg_id=command.client_msg_id) LIMIT 1`,
+    ).get(sessionId);
+  }
   getOrdinaryLocalVertexCommandAdmission(id: string) {
     const admission = this.getOrdinaryCommandAdmission(id);
     return admission?.binding.harness.implementation === 'claude-sdk'

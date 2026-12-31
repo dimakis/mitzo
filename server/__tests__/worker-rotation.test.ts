@@ -53,6 +53,12 @@ describe('rotationDue for a worker', () => {
     expect(due(40 * MIN, { context: 0.87 }, { contextPercent: 88 }).trigger).toBeNull();
     expect(due(40 * MIN, { context: 0.88 }, { contextPercent: 88 }).trigger).toBe('context');
   });
+  it('never starts while a command may still start a turn', () => {
+    expect(due(40 * MIN, { context: 0.9, commandPending: true })).toMatchObject({
+      trigger: null,
+      waiting: 'busy',
+    });
+  });
   it('never starts mid-turn', () => {
     expect(due(40 * MIN, { context: 0.9, busy: true })).toMatchObject({
       trigger: null,

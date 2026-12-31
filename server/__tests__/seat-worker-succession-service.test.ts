@@ -11,6 +11,7 @@ import {
   type SeatRotationPorts,
   type SeatTermLaunch,
   type SeatTermLaunchInspection,
+  type SeatTermObservation,
   type SeatWorkerFlushState,
 } from '../seat-rotation.js';
 import type { AuthSession } from '../interactive-auth-core.js';
@@ -247,6 +248,133 @@ describe('the successor launch', () => {
     current = seats.rotation(rotation.id);
     expect(resume).toHaveBeenCalledTimes(1);
     expect(current.nextAttemptAt).toBe(clock.value + 2 * MIN);
+  });
+});
+
+const unsettledStates: Array<[string, Partial<SeatTermObservation>]> = [
+  ['busy', { busy: true }],
+  ['stuck', { stuckSince: 5 }],
+  ['holding an unconfirmed command', { commandPending: true }],
+];
+/** Overlay w1's observation; the returned call restores it. */
+const overlay = (state: Partial<SeatTermObservation>) => {
+  const observe = ports.observe;
+  ports.observe = (chatId, since) => ({
+    ...observe(chatId, since),
+    ...(chatId === 'w1' ? state : {}),
+  });
+  return () => {
+    ports.observe = observe;
+  };
+};
+
+describe('no successor takes over from a turn that has not provably ended', () => {
+  it.each(unsettledStates)(
+    'does not launch after a restart while the predecessor is %s; launches once it ends',
+    async (_name, state) => {
+      const rotation = await flushed();
+      // The flush outcome was recorded, then Mitzo restarted before the launch.
+      seats.recordWorkerFlush(rotation.id, { outcome: 'fresh', settledAt: clock.value });
+      seats.updateRotation(rotation.id, 'flushing', { state: 'planned' });
+      const restore = overlay(state);
+      await service.tick();
+      expect(start).not.toHaveBeenCalled();
+      expect(seats.rotation(rotation.id)).toMatchObject({
+        state: 'planned',
+        lastError: { code: 'launch_predecessor_unsettled' },
+      });
+      // Past 30 min of hold the worker is released, as nothing was launched.
+      clock.value += 31 * MIN;
+      await service.tick();
+      expect(rotationOf().state).toBe('deferred');
+      expect(seats.workerHold('w1')).toBeNull();
+      restore();
+      clock.value = rotationOf().nextAttemptAt!;
+      await service.tick();
+      flushStates.set(derivedUuid(`${rotation.id}:flush:2`), 'settled');
+      await service.tick();
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(rotationOf().state).toBe('completed');
+    },
+  );
+
+  it.each(unsettledStates)(
+    'refuses the commit when the predecessor is %s by the time its successor is prepared',
+    async (_name, state) => {
+      const rotation = await flushed();
+      let restore = () => {};
+      start.mockImplementationOnce(async (launch) => {
+        restore = overlay(state);
+        launch.onPrepared(successor);
+      });
+      await service.tick();
+      const deferred = seats.rotation(rotation.id);
+      expect(deferred).toMatchObject({
+        state: 'deferred',
+        newChatId: null,
+        lastError: { code: 'launch_predecessor_unsettled' },
+      });
+      expect(closeChat).toHaveBeenCalledWith(successor, expect.any(String));
+      expect(movePrWatch).not.toHaveBeenCalled();
+      expect(moveCheckIns).not.toHaveBeenCalled();
+      const rows = seats.ledger('cos', 'workers').entries.map((row) => row.key);
+      expect(rows).toEqual(['w1']);
+      expect(seats.workerHold('w1')).toBeNull();
+      // One cause is reported: no second "failed, stays held" Incident.
+      expect(incidents().some((row) => row.key === `seat-rotation-${rotation.handoverId}`)).toBe(
+        false,
+      );
+      restore();
+    },
+  );
+
+  it('neither resumes nor commits a recovered launch until the predecessor settles', async () => {
+    const rotation = await flushed();
+    start.mockImplementationOnce(async () => {
+      throw new Error('interrupted');
+    });
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('launching');
+    const restore = overlay({ stuckSince: 5 });
+    for (const state of ['resumable', 'admitted'] as const) {
+      inspect.mockResolvedValueOnce({ childSessionId: successor, state });
+      clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+      await service.tick();
+      expect(seats.rotation(rotation.id)).toMatchObject({
+        state: 'launching',
+        lastError: { code: 'launch_predecessor_unsettled' },
+      });
+    }
+    expect(resume).not.toHaveBeenCalled();
+    // An admitted chat is never closed as one that ran nothing.
+    expect(closeChat).not.toHaveBeenCalled();
+    restore();
+    inspect.mockResolvedValueOnce({ childSessionId: successor, state: 'resumable' });
+    clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+    await service.tick();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(seats.rotation(rotation.id).state).toBe('completed');
+  });
+
+  it.each(unsettledStates)(
+    'never closes a retired predecessor that is %s',
+    async (_name, state) => {
+      await flushed();
+      await service.tick();
+      const restore = overlay(state);
+      await service.tick();
+      expect(closePredecessor).not.toHaveBeenCalled();
+      restore();
+      await service.tick();
+      expect(closePredecessor).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refuses Rotate worker for a stuck worker, before any flush or hold', () => {
+    overlay({ stuckSince: 5 });
+    expect(() => service.rotateWorkerNow('cos', 'w1', auth)).toThrow(/turn is stuck/);
+    expect(seats.openWorkerRotation('w1')).toBeNull();
+    expect(deliverFlush).not.toHaveBeenCalled();
   });
 });
 

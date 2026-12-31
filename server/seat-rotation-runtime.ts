@@ -22,6 +22,7 @@ import {
   type SeatTermLauncher,
   type SeatTermObservation,
   type SeatWorkerRotationPorts,
+  workerTurnSettled,
 } from './seat-rotation.js';
 import type { SessionPromptSeatHooks, SessionPromptService } from './session-prompt-service.js';
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
@@ -85,6 +86,9 @@ export function seatTermLaunchConfig(
  *   it (or a Stop has not ended it), or a command's dispatch is unconfirmed with
  *   no live owner. Since: the execution's last transition.
  * - busy: a turn is running or waiting for an approval.
+ * - commandPending: a command's dispatch is unconfirmed, live owner or not, or
+ *   the Claude queue took it and its turn has not begun (its delivery already
+ *   reads accepted, while the phase still shows the previous turn as ended).
  */
 export function observeSeatTerm(
   events: EventStore,
@@ -102,10 +106,11 @@ export function observeSeatTerm(
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
+  const commandUncertain = events.hasUncertainOrdinaryCommand(chatId);
   const unconfirmed =
     ((phase === 'RUNNING' || phase === 'STOPPING') && !live) ||
     (phase === 'STOPPING' && live) ||
-    (!live && events.hasUncertainOrdinaryCommand(chatId));
+    (!live && commandUncertain);
   return {
     context,
     claude: events.getSessionRuntimeBinding(chatId)?.harness.implementation === 'claude-sdk',
@@ -113,6 +118,7 @@ export function observeSeatTerm(
     compactions,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
+    commandPending: commandUncertain || events.hasPendingOrdinaryLocalVertexCommand(chatId),
   };
 }
 
@@ -152,7 +158,8 @@ export function createSeatWorkerRotationPorts(deps: {
   }): void;
   /** Running PR Watch subscriptions of the chat. */
   prWatches(chatId: string): number;
-  /** A turn is running or waiting for an approval in the chat. */
+  /** The chat's last turn has not provably ended (running, waiting for an
+   * approval, stuck, or a command unconfirmed). */
   busy(chatId: string): boolean;
   findLive(chatId: string): { clientId: string } | undefined;
   abort(clientId: string): void;
@@ -197,7 +204,7 @@ export function createSeatWorkerRotationPorts(deps: {
         case 'dispatching':
           return 'running';
         case 'accepted':
-          // Admitted: its turn settles when the chat is no longer busy.
+          // Admitted: its turn settles when the chat provably runs nothing.
           return deps.busy(delivery.recipientSessionId) ? 'running' : 'settled';
         case 'uncertain':
           return 'uncertain';
@@ -225,8 +232,8 @@ export function createSeatWorkerRotationPorts(deps: {
       });
     },
     closePredecessor(chatId, reason) {
-      // Its turn is idle (the service checks); stopping the runtime frees its
-      // memory and the chat stays readable, routed to its successor.
+      // Its turn has provably ended (the service checks); stopping the
+      // runtime frees its memory and the chat stays readable, routed to its successor.
       const live = deps.findLive(chatId);
       if (live) deps.abort(live.clientId);
       // Never insert: an upsert for a chat with no row would create a stub session.
@@ -546,7 +553,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
                 .filter((view) => view.subscription.lifecycle === 'watching').length,
             busy: (chatId) => {
               try {
-                return observeSeatTerm(events, registry, chatId, 0).busy;
+                return !workerTurnSettled(observeSeatTerm(events, registry, chatId, 0));
               } catch (error) {
                 // Unknown: treat as still running, so a flush is never settled by guess.
                 log.warn('Worker turn state unavailable', {

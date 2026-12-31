@@ -22,6 +22,7 @@ import {
   type SeatTermLaunch,
   type SeatTermLaunchInspection,
   type SeatTermObservation,
+  workerTurnSettled,
 } from '../seat-rotation.js';
 import { seatCheckInVerdict, observeSeatTerm } from '../seat-rotation-runtime.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
@@ -994,6 +995,7 @@ describe('observeSeatTerm', () => {
       ],
       getSessionRuntimeBinding: () => null,
       hasUncertainOrdinaryCommand: () => false,
+      hasPendingOrdinaryLocalVertexCommand: () => false,
     }) as unknown as EventStore;
   const live = { findBySessionId: () => ({}) } as never;
   const gone = { findBySessionId: () => undefined } as never;
@@ -1073,6 +1075,14 @@ describe('observeSeatTerm', () => {
     expect(
       observeSeatTerm(events({ executionPhase: 'STOPPING', executionUpdatedAt: 7 }), live, 'c', 0),
     ).toMatchObject({ stuckSince: 7 });
+  });
+  it('reports an unconfirmed command under a live owner, where the turn looks finished', () => {
+    const uncertain = Object.assign(events({}), { hasUncertainOrdinaryCommand: () => true });
+    const o = observeSeatTerm(uncertain, live, 'c', 0);
+    expect(o).toMatchObject({ busy: false, stuckSince: null, commandPending: true });
+    expect(workerTurnSettled(o)).toBe(false);
+    expect(workerTurnSettled(observeSeatTerm(events({}), live, 'c', 0))).toBe(true);
+    expect(workerTurnSettled(null)).toBe(false);
   });
   it('counts only compactions since the term started', () => {
     const compaction = {

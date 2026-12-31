@@ -40,6 +40,7 @@ let workers: SeatWorkerRotationPorts & {
 };
 let service: SeatRotationService;
 let observe: ReturnType<typeof vi.fn<SeatRotationPorts['observe']>>;
+let launcherStart: ReturnType<typeof vi.fn<SeatRotationPorts['launcher']['start']>>;
 
 const idle: SeatTermObservation = { context: 0.2, compacted: false, busy: false, stuckSince: null };
 
@@ -87,11 +88,12 @@ beforeEach(() => {
     closeChat: vi.fn(),
     closePredecessor: vi.fn(),
   };
+  launcherStart = vi.fn<SeatRotationPorts['launcher']['start']>();
   const ports: SeatRotationPorts = {
     seats,
     launcher: {
       configure: () => ({}),
-      start: vi.fn(),
+      start: launcherStart,
       inspect: vi.fn(),
       resume: vi.fn(),
     },
@@ -307,23 +309,85 @@ describe('worker flush outcome', () => {
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
   });
 
-  it('never resends an uncertain delivery: stale', async () => {
+  it('never resends an uncertain delivery: waits for its receipt, then settles', async () => {
     const { rotation, deliveryId } = await start();
     flushStates.set(deliveryId, 'uncertain');
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('flushing');
+    expect(seats.workerFlush(rotation.id)?.outcome).toBeNull();
+    expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
+    flushStates.set(deliveryId, 'settled');
     await service.tick();
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
     expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
   });
 
-  it('is stale when the turn runs past 20 min, and waits before that', async () => {
+  it.each(['running', 'uncertain'] as const)(
+    'releases the worker, and launches nothing, when its flush is still %s at 20 min',
+    async (state) => {
+      const { rotation, deliveryId } = await start();
+      flushStates.set(deliveryId, state);
+      clock.value += SEAT_WORKER_FLUSH_LIMIT_MS - 1;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      clock.value += 1;
+      await service.tick();
+      expect(seats.rotation(rotation.id)).toMatchObject({
+        state: 'deferred',
+        lastError: { code: 'launch_predecessor_unsettled' },
+      });
+      expect(seats.workerHold('w1')).toBeNull();
+      expect(launcherStart).not.toHaveBeenCalled();
+      const deferral = seats
+        .ledger('cos', 'incidents')
+        .entries.find((row) => row.key === `worker-rotation-deferred-${rotation.handoverId}`);
+      expect(deferral?.data).toMatchObject({ status: 'open' });
+      expect(String(deferral?.data.action)).toContain('no successor took over');
+      // Its turn still runs at the next check: not held again.
+      observations.set('w1', { context: 0.9, busy: true });
+      clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('deferred');
+      expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
+      // It ended: a new flush under a new delivery id.
+      observations.set('w1', { context: 0.9 });
+      clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      expect(workers.deliverFlush.mock.calls[1]![0].deliveryId).toBe(
+        derivedUuid(`${rotation.id}:flush:2`),
+      );
+    },
+  );
+
+  it.each([
+    ['running another turn', { busy: true }],
+    ['stuck with an unconfirmed turn', { stuckSince: 5 }],
+    ['holding an unconfirmed command', { commandPending: true }],
+  ])('does not settle a finished flush while the worker is %s', async (_name, unsettled) => {
     const { rotation, deliveryId } = await start();
-    flushStates.set(deliveryId, 'running');
-    clock.value += SEAT_WORKER_FLUSH_LIMIT_MS - 1;
+    report('w1', { lastReport: 'flushed' });
+    for (const state of ['settled', 'refused', 'failed', 'absent'] as const) {
+      flushStates.set(deliveryId, state);
+      observations.set('w1', { context: 0.9, ...unsettled });
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      expect(seats.workerFlush(rotation.id)?.outcome).toBeNull();
+    }
+    flushStates.set(deliveryId, 'settled');
+    observations.set('w1', { context: 0.9 });
     await service.tick();
-    expect(seats.rotation(rotation.id).state).toBe('flushing');
-    clock.value += 1;
+    expect(seats.workerFlush(rotation.id)?.outcome).toBe('fresh');
+    expect(launcherStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the worker when its queued flush starts just before the 20 min cancel', async () => {
+    const { rotation, deliveryId } = await start();
+    workers.cancelFlush.mockImplementationOnce(() => flushStates.set(deliveryId, 'running'));
+    clock.value += SEAT_WORKER_FLUSH_LIMIT_MS;
     await service.tick();
-    expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
+    expect(seats.rotation(rotation.id).state).toBe('deferred');
+    expect(launcherStart).not.toHaveBeenCalled();
   });
 
   it('cancels a flush prompt still queued at 20 min, and holds it like any other prompt', async () => {

@@ -63,6 +63,23 @@ export interface SeatTermObservation {
   busy: boolean;
   /** The term's turn has had an unconfirmed outcome since this time. */
   stuckSince: number | null;
+  /** A command is unconfirmed or waits to start, whether or not a runtime is
+   * live: it may still run a turn. `busy` and `stuckSince` alone miss this. */
+  commandPending?: boolean;
+}
+
+/**
+ * Positive proof that a worker's last turn ended: readable, no turn running or
+ * waiting, none with an unconfirmed outcome, and no command that may still
+ * start one. `busy: false` alone is not proof (a stuck turn reports it too).
+ */
+export function workerTurnSettled(observation: SeatTermObservation | null): boolean {
+  return (
+    !!observation &&
+    !observation.busy &&
+    observation.stuckSince === null &&
+    !observation.commandPending
+  );
 }
 
 /**
@@ -221,6 +238,7 @@ export class SeatRotationFailure extends Error {
       | 'launch_failed'
       | 'launch_blocked'
       | 'launch_stalled'
+      | 'launch_predecessor_unsettled'
       | 'seat_snapshot_failed'
       | 'seat_store_unavailable',
     message: string,
@@ -229,6 +247,9 @@ export class SeatRotationFailure extends Error {
     this.name = 'SeatRotationFailure';
   }
 }
+
+const PREDECESSOR_UNSETTLED =
+  "The worker's last turn has not provably ended, so no successor may take over yet.";
 
 /** A held worker is named in Needs you once its hold has lasted this long. */
 export const WORKER_HELD_NEEDS_YOU_MS = 15 * 60_000;
@@ -397,7 +418,8 @@ function automaticRotationDue(input: {
       : limit === undefined
         ? 'a context compaction happened'
         : `${o.compactions} compaction${o.compactions === 1 ? '' : 's'} in this generation (rule: ${limit})`;
-  if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
+  if (o.busy || (input.worker && o.commandPending))
+    return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
   // A called landing keeps its worker until the guard; a compaction has already
   // lost landing detail, so it rotates anyway (the handover carries `landing`).
   if (input.worker?.landing && trigger === 'context' && context < guard)
@@ -918,8 +940,14 @@ export class SeatRotationService {
    * Flush: one host prompt asks the worker to push its local work to a
    * handover branch and write its row. The delivery id is recorded before the
    * prompt is enqueued (from then on the worker is held), and an uncertain
-   * delivery is never resent. Every outcome continues; `stale` and `skipped`
-   * open an Incident so the successor re-derives state.
+   * delivery is never resent (the prompt queue reconciles its receipt).
+   *
+   * No outcome is recorded while the flush, or any other turn of the worker,
+   * may still be running: it could finish a push behind its successor. Past
+   * the limit such a worker is released and flushed again later (deferred: no
+   * launch ran, so nothing can still commit). Once its turn has provably
+   * ended every outcome continues; `stale` and `skipped` open an Incident so
+   * the successor re-derives state.
    */
   private flush(rotation: SeatRotation, seat: SeatRecord) {
     const seats = this.ports.seats;
@@ -929,7 +957,30 @@ export class SeatRotationService {
     const record = seats.workerFlush(rotation.id);
     if (!record) return this.startFlush(rotation, seat, 1);
     if (record.outcome) return this.settleFlush(rotation, record, record.outcome, null);
-    const state = workers.flushState(record.deliveryId);
+    const late = this.now() - record.requestedAt >= SEAT_WORKER_FLUSH_LIMIT_MS;
+    let state = workers.flushState(record.deliveryId);
+    if (late && state === 'pending') {
+      // A prompt still queued must not run later, behind the successor. Read
+      // again: it may have started just before the cancel.
+      this.cancelFlush(rotation, record);
+      state = workers.flushState(record.deliveryId);
+      if (state === 'refused' && this.predecessorSettled(rotation))
+        return this.settleFlush(
+          rotation,
+          record,
+          'stale',
+          'The flush prompt did not start within 20 minutes.',
+        );
+    }
+    if (
+      state === 'pending' ||
+      state === 'running' ||
+      state === 'uncertain' ||
+      !this.predecessorSettled(rotation)
+    ) {
+      if (late) this.deferWorker(rotation, 'launch_predecessor_unsettled');
+      return;
+    }
     switch (state) {
       case 'settled': {
         const current = row();
@@ -949,28 +1000,20 @@ export class SeatRotationService {
       }
       case 'failed':
         return this.settleFlush(rotation, record, 'stale', 'The flush turn failed.');
-      case 'uncertain':
-        return this.settleFlush(
-          rotation,
-          record,
-          'stale',
-          'The flush prompt delivery is uncertain; it is never resent.',
-        );
       case 'absent':
       case 'refused':
         return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
-      default:
-        if (this.now() - record.requestedAt >= SEAT_WORKER_FLUSH_LIMIT_MS) {
-          // A prompt still queued must not run later, behind the successor.
-          this.cancelFlush(rotation, record);
-          return this.settleFlush(
-            rotation,
-            record,
-            'stale',
-            'The flush turn did not finish within 20 minutes.',
-          );
-        }
     }
+  }
+
+  /** The worker being replaced provably runs nothing (unreadable is not proof). */
+  private predecessorSettled(rotation: SeatRotation): boolean {
+    return workerTurnSettled(this.observe(rotation.fromChatId, rotation.createdAt));
+  }
+
+  private assertPredecessorSettled(rotation: SeatRotation) {
+    if (!this.predecessorSettled(rotation))
+      throw new SeatRotationFailure('launch_predecessor_unsettled', PREDECESSOR_UNSETTLED);
   }
 
   /**
@@ -1008,9 +1051,8 @@ export class SeatRotationService {
     if (operator) {
       const refusal = this.operatorRefusal(seat, rotation.fromChatId);
       if (refusal) return end('worker_rotation_conflict', refusal.message);
-      // A running turn (or an unreadable one) waits; the flush never starts mid-turn.
-      const observation = this.observe(rotation.fromChatId, rotation.createdAt);
-      wait = !observation || observation.busy;
+      // A turn that has not provably ended waits; the flush never starts mid-turn.
+      wait = !this.predecessorSettled(rotation);
     } else {
       if (seat.workerRotation.mode !== 'auto')
         return end(
@@ -1223,6 +1265,8 @@ export class SeatRotationService {
           'No current operator login for this seat. Sign in to Mitzo; the worker stays held until then.',
         );
       if (rotation.state === 'planned') {
+        // The flush settled earlier (perhaps before a restart): prove it again.
+        this.assertPredecessorSettled(rotation);
         const frozen = this.freezeWorker(rotation, seat);
         rotation = seats.updateRotation(rotation.id, 'planned', {
           state: 'launching',
@@ -1244,6 +1288,9 @@ export class SeatRotationService {
               'launch_failed',
               'The handover command exists but its chat is unknown.',
             );
+          // Its command exists, so it is never closed here: an uncommitted one
+          // stays held and is checked again until the predecessor settles.
+          if (rotation.state === 'launching') this.assertPredecessorSettled(rotation);
           this.preparedWorker(rotation.id, child);
           return this.finishWorker(
             rotation.id,
@@ -1257,6 +1304,7 @@ export class SeatRotationService {
           // the commit: once committed the hold has ended, so its handover resumes.
           if (rotation.state === 'launching' && this.holdExpired(rotation, 'resumable'))
             return this.deferWorker(rotation, 'launch_resumable', child);
+          if (rotation.state === 'launching') this.assertPredecessorSettled(rotation);
           await this.ports.launcher.resume(this.launch(seats.rotation(rotation.id), frozen, auth));
           return this.finishWorker(rotation.id, 'admitted');
         default:
@@ -1315,8 +1363,10 @@ export class SeatRotationService {
    * messages. Synchronous, before the successor's first command. A rotation
    * that was deferred or superseded meanwhile refuses: the chat is closed and
    * listed in the Incident, and the throw keeps its first command from being
-   * dispatched. A commit refused because who the worker is changed supersedes
-   * the rotation for good. Idempotent once committed (a resume replays moves).
+   * dispatched. A predecessor whose turn has not provably ended defers the
+   * rotation the same way (the launch took time since the last check). A commit
+   * refused because who the worker is changed supersedes the rotation for good.
+   * Idempotent once committed (a resume replays moves).
    */
   private preparedWorker(rotationId: string, childSessionId: string) {
     const seats = this.ports.seats;
@@ -1329,6 +1379,10 @@ export class SeatRotationService {
       );
     }
     if (rotation.state === 'launching') {
+      if (!this.predecessorSettled(rotation)) {
+        this.deferWorker(rotation, 'launch_predecessor_unsettled', childSessionId);
+        throw new SeatRotationFailure('launch_predecessor_unsettled', PREDECESSOR_UNSETTLED);
+      }
       try {
         seats.succeedWorker({ rotationId, successorChatId: childSessionId });
       } catch (error) {
@@ -1495,10 +1549,14 @@ export class SeatRotationService {
   private deferWorker(rotation: SeatRotation, code: string, child: string | null = null) {
     const seats = this.ports.seats;
     const delay = this.deferralDelay(rotation);
+    const unsettled = code === 'launch_predecessor_unsettled';
+    const attempt = seats.workerFlush(rotation.id)?.attempt ?? 1;
     const deferred = seats.deferWorkerRotation(rotation.id, {
       lastError: {
         code,
-        message: 'The successor could not start; the worker was released and rotates later.',
+        message: unsettled
+          ? `${PREDECESSOR_UNSETTLED} It was released and rotates later.`
+          : 'The successor could not start; the worker was released and rotates later.',
       },
       nextAttemptAt: this.now() + delay,
     });
@@ -1506,10 +1564,13 @@ export class SeatRotationService {
     this.writeIncident(
       rotation.seat,
       `worker-rotation-deferred-${rotation.handoverId}`,
-      `${rotation.id}:deferred:${rotation.attempts}`,
+      `${rotation.id}:deferred:${rotation.attempts}:${attempt}`,
       {
         incident: `Worker ${rotation.fromChatId} rotation deferred: ${code} (handover ${rotation.handoverId})`,
-        action: `The worker was released after 30 min on hold. Mitzo flushes it again at ${new Date(this.now() + delay).toISOString()}.`,
+        ...(unsettled ? { cause: `${code}: ${PREDECESSOR_UNSETTLED}` } : {}),
+        action: unsettled
+          ? `The worker was released and keeps its work; no successor took over. Mitzo checks it again from ${new Date(this.now() + delay).toISOString()} and flushes it once its turn has ended. If the chat stays stuck, settle or stop that turn there.`
+          : `The worker was released after 30 min on hold. Mitzo flushes it again at ${new Date(this.now() + delay).toISOString()}.`,
         status: 'open',
       },
       'Mitzo worker rotation',
@@ -1550,6 +1611,13 @@ export class SeatRotationService {
     let rotation: SeatRotation;
     try {
       rotation = this.ports.seats.rotation(rotationId);
+      // The commit already deferred it for this cause, with its own Incident
+      // (the launch owner may wrap the throw, so its code is not compared).
+      if (
+        rotation.state === 'deferred' &&
+        rotation.lastError?.code === 'launch_predecessor_unsettled'
+      )
+        return;
       // Still planned: no start ever ran, so nothing can still commit.
       if (rotation.state === 'planned' && this.holdExpired(rotation))
         return this.deferWorker(
@@ -1612,6 +1680,14 @@ export class SeatRotationService {
         chatId,
         cause: refusal.cause,
       });
+    // Decision 7: a stuck worker is never rotated. Refused here, because the
+    // hold would also refuse the messages that could settle its turn.
+    if ((this.observe(chatId, this.now())?.stuckSince ?? null) !== null)
+      throw new SeatError(
+        'worker_rotation_conflict',
+        "This worker's turn is stuck: its outcome is unconfirmed. Settle or stop it in the chat, then rotate.",
+        { seat: seatId, chatId, cause: 'worker_stuck' },
+      );
     const blocker = this.launchBlocker(seatId, chatId);
     if (blocker)
       throw new SeatError('worker_rotation_conflict', blocker.message, {
@@ -2340,8 +2416,9 @@ export class SeatRotationService {
    */
   /**
    * Retirement's last step: the predecessor's runtime closes once every move
-   * landed, so a retired chat holds no memory. A running turn is never
-   * stopped (checked again next tick); a failed close is logged and retried.
+   * landed, so a retired chat holds no memory. A turn that has not provably
+   * ended is never stopped (checked again next tick); a failed close is logged
+   * and retried.
    */
   private closePredecessor(rotation: SeatRotation) {
     const from = rotation.fromChatId;
@@ -2359,9 +2436,8 @@ export class SeatRotationService {
         });
         return;
       }
-      // Unreadable (null) or running: never close on a guess; next tick retries.
-      const observation = this.observe(from, rotation.createdAt);
-      if (!observation || observation.busy) return;
+      // Unreadable, running or unconfirmed: never close on a guess; next tick retries.
+      if (!this.predecessorSettled(rotation)) return;
       this.ports.workers!.closePredecessor(
         from,
         `Rotated to ${rotation.newChatId} (handover ${rotation.handoverId})`,

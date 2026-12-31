@@ -3256,7 +3256,10 @@ export class SeatStore {
     return this.db
       .transaction(() => {
         const current = this.rotation(id);
-        if (current.subject !== 'worker' || !['planned', 'launching'].includes(current.state))
+        if (
+          current.subject !== 'worker' ||
+          !['flushing', 'planned', 'launching'].includes(current.state)
+        )
           throw new SeatError('seat_rotation_conflict', 'The rotation cannot be deferred now', {
             rotationId: id,
             state: current.state,
