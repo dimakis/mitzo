@@ -113,6 +113,22 @@ it('gives each row its level and the direct children that the listed view would 
     );
   expect(row('a', { view: 'archive' })).toEqual(['outcome', 2]);
 });
+it('lists a page whose rows have more children than one canonical list may hold', () => {
+  const f = fixture();
+  f.db
+    .prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5001)
+      INSERT INTO items(id,parent_id,summary,intent,rationale,acceptance_criteria,profile,priority,first_seen,last_seen,created_at,updated_at)
+      SELECT 'many-'||i,'c','Child','','','[]','manual',5,?,?,?,? FROM n`,
+    )
+    .run(f.stamp, f.stamp, f.stamp, f.stamp);
+  const { items } = f.work.listItems({ parentId: null }, f.actor);
+  expect(items.map((item) => [item.id, item.childCount])).toEqual([
+    ['a', 1],
+    ['c', 5001],
+    ['studio', 0],
+  ]);
+});
 it('searches decoded criteria containing quotes, backslashes and escaped Unicode', () => {
   const f = fixture();
   f.db

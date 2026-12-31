@@ -75,6 +75,7 @@ import {
   telosWorkLevel,
   type TelosWorkKind,
 } from './telos-work-schema.js';
+import { readTelosLifecycleVisibility } from './telos-lifecycle-facts.js';
 import { TelosMainPublicationRecords } from './telos-main-publication-records.js';
 import type { MainPublicationPins } from './telos-main-publication-contract.js';
 import { projectTelosCollection } from './telos-collection.js';
@@ -1489,7 +1490,8 @@ export class TelosWorkStore {
         ).map((child) => [child.id, child.parent_id]),
       );
       const childCounts = new Map<string, number>();
-      for (const child of this.lifecycleVisibilityForCanonicalList([...parentOf.keys()])) {
+      // Read directly: a canonical list is bounded, a page's children are not.
+      for (const child of readTelosLifecycleVisibility(this.db, [...parentOf.keys()])) {
         if (shown && child.effectiveDisposition !== shown) continue;
         const parentId = parentOf.get(child.itemId)!;
         childCounts.set(parentId, (childCounts.get(parentId) ?? 0) + 1);
