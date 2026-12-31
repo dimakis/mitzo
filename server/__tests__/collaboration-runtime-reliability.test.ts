@@ -120,18 +120,26 @@ it('separates active steering from idle ordinary delivery and preserves uncertai
   // seat is `preparing` and refuses a peer message unsent. It must settle to
   // idle, and no reading may fail or report any other state or delivery.
   const readings: unknown[] = [];
-  const listed = await settled(async () => {
+  const read = async () => {
     const capabilities = (await runtime.requestTool(2, 'AgentCommunication', {
       operation: 'list',
       offset: 0,
     })) as { success: boolean; contentItems: Array<{ text: string }> };
-    const chats = (JSON.parse(capabilities.contentItems[0].text).chats ?? []) as Array<{
+    expect(capabilities.success, JSON.stringify(capabilities)).toBe(true);
+    const chats = JSON.parse(capabilities.contentItems[0].text).chats as Array<{
       conversationId: string;
       capability: { state: string };
     }>;
-    const capability = chats.find((chat) => chat.conversationId === idle)?.capability;
-    readings.push(capabilities.success ? capability : capabilities);
-    expect(capability?.state, JSON.stringify(capabilities)).toBe('idle');
+    return { chats, capability: chats.find((chat) => chat.conversationId === idle)?.capability };
+  };
+  const listed = await settled(async () => {
+    const { chats, capability } = await read().catch((error: unknown) => {
+      // Waiting retries a thrown reading, so keep it for the check below.
+      readings.push(error);
+      throw error;
+    });
+    readings.push(capability);
+    expect(capability?.state).toBe('idle');
     return chats;
   });
   for (const reading of readings)
