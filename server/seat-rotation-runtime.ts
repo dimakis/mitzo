@@ -11,6 +11,7 @@ import type { SessionRegistry } from './session-registry.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SeatStore } from './seat-store.js';
 import { handoverSeat, type SeatSnapshotSink } from './seat-snapshot.js';
+import { resolveSeatAuthority, seatAuthorityPorts, seatOwnsTimer } from './seat-authority.js';
 import type { SeatTelosItems } from './seat-telos-item.js';
 import {
   derivedUuid,
@@ -380,6 +381,9 @@ export interface SeatRotationRuntimeDeps {
   launchPort(): Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
+  /** The operator's newest current login (`newestOperatorSession`): seat work
+   * acts under it once the seat's consent login has ended (seat-authority.ts). */
+  operatorLogin?(): AuthSession | undefined;
   changed(seatId: string): void;
   /**
    * Worker rotation (docs/features/worker-rotation.md). Off unless
@@ -391,6 +395,12 @@ export interface SeatRotationRuntimeDeps {
 /** Compose rotation, routing and the check-in gate for the running server. */
 export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   const { seats, events, registry, prompts } = deps;
+  const authorityPorts = seatAuthorityPorts({
+    seats,
+    timers: (chatId) => prompts.store.timerConsents(chatId),
+    newest: () => deps.operatorLogin?.(),
+    isCurrent: deps.isLoginCurrent,
+  });
   const service = new SeatRotationService({
     seats,
     launcher: createSeatTermLauncher({
@@ -401,16 +411,10 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
       isLoginCurrent: deps.isLoginCurrent,
     }),
     observe: (chatId, startedAt) => observeSeatTerm(events, registry, chatId, startedAt),
-    authority(seatId, chatIds) {
-      // The seat's own operator consent first, then the logins behind its
-      // check-in timers (in the old term, or the new one once they moved).
-      // Only a current login; the most durable wins.
-      const candidates = [
-        seats.rotationAuthority(seatId),
-        ...chatIds.flatMap((chatId) => prompts.store.timerAuths(chatId)),
-      ].filter((auth): auth is AuthSession => !!auth && deps.isLoginCurrent(auth));
-      return candidates.sort((a, b) => b.expiresAt - a.expiresAt)[0] ?? null;
-    },
+    // Consent: the seat's pinned operator login or the logins behind its
+    // check-in timers (in the old term, or the new one once they moved). Acts
+    // under the newest current login of the operator (seat-authority.ts).
+    authority: (seatId, chatIds) => resolveSeatAuthority(authorityPorts, seatId, chatIds).auth,
     handover: (input) =>
       handoverSeat({
         seats,
@@ -499,6 +503,14 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
+    // Only the seat's own check-ins of its current term: the chats the
+    // check-in gate covers, and timers the operator or a term chat created.
+    checkInLogin: (timer) => {
+      const role = seats.chatRole(timer.sessionId);
+      if (!role || role.role !== 'term' || !seatOwnsTimer(seats, role.seat, timer))
+        return undefined;
+      return resolveSeatAuthority(authorityPorts, role.seat, [timer.sessionId]).auth ?? undefined;
+    },
     checkIn: (delivery) =>
       seatCheckInVerdict({
         seats,
