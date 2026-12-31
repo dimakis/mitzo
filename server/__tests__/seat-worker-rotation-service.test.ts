@@ -19,6 +19,7 @@ import {
   type SeatWorkerRotationPorts,
 } from '../seat-rotation.js';
 import { seatWorkerHeld } from '../seat-rotation-runtime.js';
+import { resolveSeatAuthority, seatAuthorityPorts } from '../seat-authority.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
@@ -39,6 +40,7 @@ let workers: SeatWorkerRotationPorts & {
   cancelFlush: ReturnType<typeof vi.fn>;
 };
 let service: SeatRotationService;
+let authority: SeatRotationPorts['authority'];
 let observe: ReturnType<typeof vi.fn<SeatRotationPorts['observe']>>;
 
 const idle: SeatTermObservation = { context: 0.2, compacted: false, busy: false, stuckSince: null };
@@ -65,6 +67,8 @@ beforeEach(() => {
   observations = new Map();
   facts = new Map();
   flushStates = new Map();
+  // A current login: the successor could launch, so due workers flush.
+  authority = () => ({ id: 'login-1', expiresAt: Number.MAX_SAFE_INTEGER }) as AuthSession;
   observe = vi.fn<SeatRotationPorts['observe']>((chatId) => ({
     ...idle,
     ...observations.get(chatId),
@@ -95,8 +99,7 @@ beforeEach(() => {
       resume: vi.fn(),
     },
     observe,
-    // A current login: the successor could launch, so due workers flush.
-    authority: () => ({ id: 'login-1', expiresAt: Number.MAX_SAFE_INTEGER }) as AuthSession,
+    authority: (seatId, chatIds) => authority(seatId, chatIds),
     handover: () => {
       throw new Error('no term rotation in these tests');
     },
@@ -162,6 +165,37 @@ describe('worker rotation triggers', () => {
     await service.tick();
     expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
     expect(open('w2')).toBeNull();
+  });
+
+  it('flushes under the operator’s newest login once the seat’s pinned consent login expired, and waits with none', async () => {
+    // seat-authority.ts: worker rotation shares the seat's authority.
+    const operator: { newest?: AuthSession } = {};
+    seats.setRotationAuthority('cos', { id: 'pinned', expiresAt: clock.value - 1 });
+    authority = (seatId, chatIds) =>
+      resolveSeatAuthority(
+        seatAuthorityPorts({
+          seats,
+          timers: () => [],
+          newest: () => operator.newest,
+          isCurrent: (auth) => auth.expiresAt > clock.value,
+        }),
+        seatId,
+        chatIds,
+      ).auth;
+    observations.set('w1', { context: 0.66 });
+    await service.tick();
+    expect(open('w1')).toBeNull();
+    expect(workers.deliverFlush).not.toHaveBeenCalled();
+    expect(
+      seats.ledger('cos', 'incidents').entries.find((row) => row.key.includes('w1'))?.data,
+    ).toMatchObject({ status: 'open', cause: expect.stringContaining('login_required') });
+    operator.newest = { id: 'newer', expiresAt: clock.value + 72 * HOUR };
+    await service.tick();
+    expect(open('w1')).toMatchObject({ state: 'flushing' });
+    expect(workers.deliverFlush.mock.calls[0]![0]).toMatchObject({
+      chatId: 'w1',
+      auth: { id: 'newer' },
+    });
   });
 
   it('a manual worker policy leaves the due rotation to the operator', async () => {

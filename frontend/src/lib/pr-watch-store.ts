@@ -10,6 +10,7 @@ import {
   type PrMonitorProjectionView,
 } from '@mitzo/protocol';
 import { apiFetch, AUTH_RESTORED_EVENT } from './api-fetch';
+import { sessionAccessRoutes } from '@mitzo/client';
 
 /**
  * Shared PR Watch client state. The header badge, Links & access, the right
@@ -123,8 +124,6 @@ export function resetPrWatchStore(operations: PrWatchOperation[] = []) {
   for (const listener of listeners) listener();
 }
 
-const base = (sessionId: string) => `/api/sessions/${encodeURIComponent(sessionId)}/access-grants`;
-
 function readFailure(status: number): PrReadError {
   return status === 401 || status === 403
     ? { kind: 'permission', message: 'PR status access is unavailable. Sign in and refresh.' }
@@ -161,7 +160,11 @@ export function refreshSessionPrWatch(sessionId: string): Promise<void> {
   const run = (async () => {
     let next: PrInventoryState;
     try {
-      const response = await timedFetch(`${base(sessionId)}/pr-monitor`, {}, READ_TIMEOUT_MS);
+      const response = await timedFetch(
+        sessionAccessRoutes.prMonitor(sessionId),
+        {},
+        READ_TIMEOUT_MS,
+      );
       if (!response.ok) throw readFailure(response.status);
       const parsed = PrMonitorInventorySchema.safeParse(await response.json());
       if (
@@ -326,16 +329,17 @@ type Outcome = { state: PrWatchOperationState; message: string; result?: unknown
  * connection. Start, resume and Stop use the ordinary session only; there is
  * no passphrase, duration or per-Watch review. */
 async function send(op: PrWatchOperation): Promise<Outcome> {
+  // The server refuses (400) an operation that was saved without its subscription id.
   const path =
     op.kind === 'register'
-      ? '/pr-monitor'
-      : op.kind === 'watch'
-        ? `/pr-watch/${op.subscriptionId}`
-        : `/pr-watch/${op.subscriptionId}/revoke`;
+      ? sessionAccessRoutes.prMonitor(op.sessionId)
+      : sessionAccessRoutes.prWatch(op.sessionId, String(op.subscriptionId), {
+          revoke: op.kind !== 'watch',
+        });
   let response: Response;
   try {
     response = await timedFetch(
-      `${base(op.sessionId)}${path}`,
+      path,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Mitzo-Access-Intent': 'manage-grants' },
