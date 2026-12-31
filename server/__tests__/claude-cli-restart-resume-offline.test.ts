@@ -123,6 +123,19 @@ async function within<T>(work: Promise<T>, ms: number, stage: () => string): Pro
     clearTimeout(timer);
   }
 }
+/** Whether a saved transcript holds the assistant message that made the call. */
+function savesCall(transcript: string): boolean {
+  // The text after the last newline can be a row that is still being written.
+  const rows = transcript.split('\n').slice(0, -1).filter(Boolean);
+  return rows
+    .map((row) => JSON.parse(row) as { type?: string; message?: { content?: unknown } })
+    .some(
+      ({ type, message }) =>
+        type === 'assistant' &&
+        Array.isArray(message?.content) &&
+        message.content.some((block: { id?: string }) => block.id === 'toolu_restart'),
+    );
+}
 const user = (text: string): SDKUserMessage => ({
   type: 'user',
   session_id: '',
@@ -208,13 +221,15 @@ it.skipIf(!existsSync(executable))(
     // Claude Code resumes from the conversation it saved, and the Bash marker
     // does not order that save. Crash only once the cut call is on disk, as
     // the parity restart scenarios do; a crash before it is a different case.
+    // The CLI in SDK 0.3.354 writes a `call-started` row naming the call up to
+    // 0.1 s before the conversation, so only the assistant message itself counts.
     const projects = join(home, 'config', 'projects');
     const savedCall = () =>
       existsSync(projects) &&
       readdirSync(projects, { recursive: true })
         .map(String)
         .filter((file) => file.endsWith('.jsonl'))
-        .some((file) => readFileSync(join(projects, file), 'utf8').includes('toolu_restart'));
+        .some((file) => savesCall(readFileSync(join(projects, file), 'utf8')));
     while (!savedCall() && Date.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 100));
     expect(savedCall(), 'Claude Code saved the running tool call').toBe(true);
