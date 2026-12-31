@@ -14,6 +14,9 @@ const journey = createApplicationJourney();
 let h: Awaited<ReturnType<typeof journey.initializeReviewedJoin>>;
 let runtime: Awaited<ReturnType<typeof recordApplicationMessagingRuntime>>;
 let idle: string;
+// A turn takes about 0.5 s to reach the synthetic provider, and over 1 s (Vitest's
+// default wait) on a loaded Mac: the binding check runs before every turn.
+const settled = <T>(check: () => T | Promise<T>) => vi.waitFor(check, { timeout: 5000 });
 beforeAll(async () => {
   h = await journey.initializeReviewedJoin();
   (await import('../auth.js')).setAuthRevocationStore(h.events);
@@ -41,7 +44,7 @@ async function releaseFixtureOwners() {
     if (live) registry.abort(live.clientId);
   }
   const { getRepositoryWorkspaces } = await import('../repository-workspace-runtime.js');
-  await vi.waitFor(() => getRepositoryWorkspaces(true).closeIdle());
+  await settled(() => getRepositoryWorkspaces(true).closeIdle());
 }
 afterAll(async () => {
   await releaseFixtureOwners();
@@ -69,15 +72,15 @@ const steer = (session: string, input: Record<string, unknown>) =>
 
 it('separates active steering from idle ordinary delivery and preserves uncertainty without replay', async () => {
   const warm = await send(idle, 'Warm the idle seat');
-  await vi.waitFor(async () =>
+  await settled(async () =>
     expect((await h.api.observeSend(h.group, warm.input)).terminal).toBe(true),
   );
   runtime.holdTurn(2);
   const active = await send(h.joinedSessionId, 'Keep this exact seat active');
-  await vi.waitFor(() =>
+  await settled(() =>
     expect(runtime.requests.filter((r) => r.method === 'turn/start')).toHaveLength(2),
   );
-  await vi.waitFor(async () =>
+  await settled(async () =>
     expect((await h.api.observeSend(h.group, active.input)).message!.deliveries[0].status).toBe(
       'delivered',
     ),
@@ -103,7 +106,7 @@ it('separates active steering from idle ordinary delivery and preserves uncertai
     body: { requestId: stale.requestId, status: 'stale_target' },
   });
   const ordinary = await send(idle, 'Deliver to the idle seat through ordinary admission');
-  await vi.waitFor(async () =>
+  await settled(async () =>
     expect((await h.api.observeSend(h.group, ordinary.input)).terminal).toBe(true),
   );
   expect(ordinary.message.deliveries[0].commandId).not.toBe(activeCommand);
@@ -112,20 +115,31 @@ it('separates active steering from idle ordinary delivery and preserves uncertai
   expect(corrections[0].params).toMatchObject({ expectedTurnId: 'private-native-turn-2' });
   expect(JSON.stringify(corrections[0].params)).toContain(correction.text);
   expect(runtime.requests.filter((r) => r.method === 'turn/start')).toHaveLength(3);
-  const capabilities = (await runtime.requestTool(2, 'AgentCommunication', {
-    operation: 'list',
-    offset: 0,
-  })) as { success: boolean; contentItems: Array<{ text: string }> };
-  expect(capabilities.success, JSON.stringify(capabilities)).toBe(true);
-  const listed = JSON.parse(capabilities.contentItems[0].text).chats as Array<{
-    conversationId: string;
-    capability: unknown;
-  }>;
-  expect(listed.find((chat) => chat.conversationId === idle)?.capability).toMatchObject({
-    activeDelivery: 'steer',
-    idleDelivery: 'queue',
-    state: 'idle',
+  // A finished turn is durable before its seat's post-turn queue check ends
+  // (about 0.1-0.2 s on macOS, where the binding check is slow). Until then the
+  // seat is `preparing` and refuses a peer message unsent. It must settle to
+  // idle, and no reading may fail or report any other state or delivery.
+  const readings: unknown[] = [];
+  const listed = await settled(async () => {
+    const capabilities = (await runtime.requestTool(2, 'AgentCommunication', {
+      operation: 'list',
+      offset: 0,
+    })) as { success: boolean; contentItems: Array<{ text: string }> };
+    const chats = (JSON.parse(capabilities.contentItems[0].text).chats ?? []) as Array<{
+      conversationId: string;
+      capability: { state: string };
+    }>;
+    const capability = chats.find((chat) => chat.conversationId === idle)?.capability;
+    readings.push(capabilities.success ? capability : capabilities);
+    expect(capability?.state, JSON.stringify(capabilities)).toBe('idle');
+    return chats;
   });
+  for (const reading of readings)
+    expect(reading).toMatchObject({
+      activeDelivery: 'steer',
+      idleDelivery: 'queue',
+      state: expect.stringMatching(/^(preparing|idle)$/),
+    });
   // The observational source has no admitted owner/custody. It must not be
   // advertised or silently converted into an idle peer command.
   expect(listed.some((chat) => chat.conversationId === 'existing-chat')).toBe(false);
@@ -156,7 +170,7 @@ it('separates active steering from idle ordinary delivery and preserves uncertai
   expect(runtime.requests.filter((r) => r.method === 'turn/steer')).toHaveLength(2);
   expect(runtime.requests.filter((r) => r.method === 'turn/start')).toHaveLength(3);
   runtime.finishTurn(2, 'completed');
-  await vi.waitFor(async () =>
+  await settled(async () =>
     expect((await h.api.observeSend(h.group, active.input)).terminal).toBe(true),
   );
   const replies = (await h.api.view(h.group)).messages.filter(
@@ -172,7 +186,7 @@ it('separates active steering from idle ordinary delivery and preserves uncertai
 it('retains the originating seat and safe cause after transport retirement in the real application consumer', async () => {
   runtime.holdTurn(4);
   const active = await send(h.joinedSessionId, 'Retain this failed seat');
-  await vi.waitFor(async () =>
+  await settled(async () =>
     expect((await h.api.observeSend(h.group, active.input)).message!.deliveries[0].status).toBe(
       'delivered',
     ),
@@ -204,7 +218,7 @@ it('retains the originating seat and safe cause after transport retirement in th
   );
   expect(queue.status).toBe(200);
   expect(JSON.stringify(queue.body)).toContain(retained.diagnostic!.lifecycle!.diagnosticId);
-  await vi.waitFor(() =>
+  await settled(() =>
     expect(JSON.stringify(h.events.getSessionEvents(h.joinedSessionId))).toContain(
       retained.diagnostic!.lifecycle!.diagnosticId,
     ),
