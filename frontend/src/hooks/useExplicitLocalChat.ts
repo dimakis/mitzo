@@ -25,6 +25,7 @@ import {
   type SessionRuntimeBinding,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
+import { chatRuntimeRoutes } from '@mitzo/client';
 import { reportReadFailure, type ReadFailureStage } from '../lib/client-diagnostics';
 
 /** A settings read the hook itself refused, with the step that refused it. */
@@ -287,19 +288,16 @@ export function useExplicitLocalChat(
             (sessionId ? modelAccountRef.current : latestIntent.current.account?.accountId)
             ? requestedRefresh.accountId
             : null;
-        const capabilityUrl =
-          '/api/chat/runtime/capabilities?workspaceDefaults=1' +
-          (sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '') +
-          (forcedAccount
-            ? `&modelAccount=${encodeURIComponent(forcedAccount)}&refreshModels=1`
-            : claudeModelAccount
-              ? `&modelAccount=${encodeURIComponent(claudeModelAccount)}`
-              : '');
+        const capabilityUrl = chatRuntimeRoutes.capabilities({
+          sessionId: sessionId ?? undefined,
+          modelAccount: forcedAccount || claudeModelAccount || undefined,
+          refreshModels: !!forcedAccount,
+        });
         const response = await apiFetch(capabilityUrl, {
           signal: controller.signal,
         });
         return response.status === 404
-          ? apiFetch('/api/chat/local-codex/capabilities', { signal: controller.signal })
+          ? apiFetch(chatRuntimeRoutes.localCodexCapabilities(), { signal: controller.signal })
           : response;
       })
       .then(async (response) => {

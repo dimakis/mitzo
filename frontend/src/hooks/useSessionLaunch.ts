@@ -5,6 +5,7 @@ import {
   type SessionChatLink,
 } from '@mitzo/protocol';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
+import { sessionLaunchRoutes } from '@mitzo/client';
 import { eventBus } from '../lib/event-bus-singleton';
 
 export type SessionLaunchOriginData = { sessionId: string; title: string };
@@ -66,9 +67,7 @@ export function useSessionLaunch(sessionId: string | null | undefined, enabled =
     let retryTimer: number | undefined;
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 15000);
-    void apiFetch(`/api/session-launch/requests?sessionId=${encodeURIComponent(sessionId)}`, {
-      signal: controller.signal,
-    })
+    void apiFetch(sessionLaunchRoutes.requests(sessionId), { signal: controller.signal })
       .then(async (response) => {
         // A retired read (session change, unmount, auth loss) owns no retry state.
         if (!live || controller.signal.aborted) return;
