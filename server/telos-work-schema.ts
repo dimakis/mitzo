@@ -1,5 +1,13 @@
 import type Database from 'better-sqlite3';
 
+/** The stored classification of an item. */
+export type TelosWorkKind = 'coordinator' | 'outcome' | 'work_item';
+/** The level people see for a stored kind; null when the item is unclassified. */
+export function telosWorkLevel(kind: TelosWorkKind | null) {
+  if (kind === null) return null;
+  return ({ coordinator: 'outcome', outcome: 'feature', work_item: 'slice' } as const)[kind];
+}
+
 /** Enroll extensions in the existing Telos database. Reads never infer a kind or
  * migrate old single-session hints into assignments. Canonical parent_id guards
  * also cover writes by the Python owner after enrollment.

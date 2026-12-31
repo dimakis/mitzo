@@ -23,6 +23,8 @@ the pending mutation rather than transferring its authority.
   keeping filters unchanged, including after an empty sparse page. Pages scan at
   most 500 candidate items and return at most 100. Titles over 240 characters are
   previews with `summaryTruncated: true`; search still checks the full text.
+  Each row has its `workLevel` (null when unclassified) and `childCount`, the
+  direct children the same lifecycle view shows, whatever the search or status.
 - `TelosManageItem` with `operation: read` returns the brief, recent progress,
   children and canonical lifecycle. Oversized reads return JSON fragments with
   `nextOffset` and `snapshotHash`; concatenate `contentFragment` only while the

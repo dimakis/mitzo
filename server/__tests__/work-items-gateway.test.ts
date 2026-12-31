@@ -71,6 +71,8 @@ const answers = {
         parentId: z.string().nullable(),
         updatedAt: z.string().nullable(),
         effectiveDisposition: z.enum(['active', 'archived', 'trashed']),
+        workLevel: z.enum(['outcome', 'feature', 'slice']).nullable(),
+        childCount: z.number(),
       }),
     ),
     nextCursor: z.string().nullable(),
@@ -144,6 +146,24 @@ describe('the six operations', () => {
     expect(await ids({ limit: 1 })).toEqual([['build'], 'build']);
     expect(await ids({ limit: 1, cursor: 'build' })).toEqual([['shed'], 'shed']);
     expect(await ids({ status: 'completed' })).toEqual([[], null]);
+  });
+
+  it('gives each row the level its read gives, and its number of children', async () => {
+    fixture.db
+      .prepare('INSERT INTO telos_work_kinds(item_id,kind) VALUES(?,?)')
+      .run('shed', 'coordinator');
+    const server = await serve();
+    const { items } = await answer(server, 'items/list', {});
+    expect(items.map((row) => [row.id, row.childCount])).toEqual([
+      ['build', 0],
+      ['shed', 0],
+      ['studio', 1],
+    ]);
+    expect(items.find((row) => row.id === 'shed')?.workLevel).toBe('outcome');
+    for (const row of items) {
+      const read = await answer(server, 'items/get', { itemId: row.id });
+      expect(row.workLevel, row.id).toBe(read.item.workLevel);
+    }
   });
 
   it('reads an item, edits its brief, and records updates on it', async () => {

@@ -23,6 +23,8 @@ export const TelosListItemsResultSchema = z.strictObject({
         parentId: id.nullable(),
         updatedAt: z.string().nullable(),
         effectiveDisposition: z.enum(['active', 'archived', 'trashed']),
+        workLevel: z.enum(['outcome', 'feature', 'slice']).nullable(),
+        childCount: z.number().int().nonnegative(),
       }),
     )
     .max(100),

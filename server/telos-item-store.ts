@@ -9,7 +9,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, existsSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { initializeTelosSchema } from './telos-schema.js';
-import { initializeTelosWorkKinds } from './telos-work-schema.js';
+import {
+  initializeTelosWorkKinds,
+  telosWorkLevel,
+  type TelosWorkKind,
+} from './telos-work-schema.js';
 import { assertTelosItemActive, readTelosLifecycleVisibility } from './telos-lifecycle-facts.js';
 import { drainRejectedTelosAuthority } from './telos-authority-diagnostic.js';
 import { retainCallbackOutcome, retainedCallbackOutcome } from './turn-callbacks.js';
@@ -103,7 +107,7 @@ export class TelosItemStore {
       .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='telos_item_updates'")
       .get();
   }
-  private workKind(itemId: string): 'coordinator' | 'outcome' | 'work_item' | null {
+  private workKind(itemId: string): TelosWorkKind | null {
     if (
       !this.db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='telos_work_kinds'")
@@ -113,7 +117,7 @@ export class TelosItemStore {
     return (
       (
         this.db.prepare('SELECT kind FROM telos_work_kinds WHERE item_id=?').get(itemId) as
-          { kind: 'coordinator' | 'outcome' | 'work_item' } | undefined
+          { kind: TelosWorkKind } | undefined
       )?.kind ?? null
     );
   }
@@ -134,14 +138,7 @@ export class TelosItemStore {
     const kind = this.workKind(itemId);
     return {
       id: row.id,
-      workLevel:
-        kind === 'coordinator'
-          ? 'outcome'
-          : kind === 'outcome'
-            ? 'feature'
-            : kind === 'work_item'
-              ? 'slice'
-              : null,
+      workLevel: telosWorkLevel(kind),
       summary: row.summary,
       status: row.status,
       parentId: row.parent_id,

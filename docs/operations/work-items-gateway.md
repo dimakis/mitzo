@@ -124,6 +124,7 @@ import json, os, sys
 path, url, token = sys.argv[1:]
 with open(path) as f:
     config = json.load(f)
+listen = config["listen"]
 config["work_items"] = {"url": url, "credential_file": token}
 new = path + ".new"
 fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -131,7 +132,7 @@ with os.fdopen(fd, "w") as f:
     json.dump(config, f, indent=2)
     f.write("\n")
 os.replace(new, path)
-print(config["listen"])
+print(listen)
 PY
 )"
 launchctl kickstart -k "$AGENT"
