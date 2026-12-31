@@ -2,6 +2,17 @@ import { Router, type Request } from 'express';
 import { TelosItemStore } from './telos-item-store.js';
 import { TelosGetItemInput, TelosUpdateItemInput } from './telos-item-tools.js';
 
+/** The item store's own refusals as HTTP answers; undefined is an unavailable store. */
+export function telosItemRefusal(error: unknown): { status: 404 | 409; error: string } | undefined {
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'Telos item not found') return { status: 404, error: message };
+  return ['Telos item changed;', 'Unfinished milestones;', 'Update request identity reused'].some(
+    (prefix) => message.startsWith(prefix),
+  )
+    ? { status: 409, error: message }
+    : undefined;
+}
+
 export function createTelosItemRouter(options: {
   dbPath(): string;
   verifyInternal(req: Request): boolean;
@@ -37,20 +48,10 @@ export function createTelosItemRouter(options: {
             ...store.update(TelosUpdateItemInput.parse(parsed.data), sessionId),
           });
       } catch (error) {
-        const message = error instanceof Error ? error.message : '';
-        const status =
-          message === 'Telos item not found'
-            ? 404
-            : [
-                  'Telos item changed;',
-                  'Unfinished milestones;',
-                  'Update request identity reused',
-                ].some((prefix) => message.startsWith(prefix))
-              ? 409
-              : 503;
+        const refusal = telosItemRefusal(error);
         res
-          .status(status)
-          .json({ ok: false, error: status === 503 ? 'Telos item service unavailable' : message });
+          .status(refusal?.status ?? 503)
+          .json({ ok: false, error: refusal?.error ?? 'Telos item service unavailable' });
       } finally {
         store?.close();
       }

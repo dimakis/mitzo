@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { isDeepStrictEqual } from 'node:util';
 import { createLogger } from './logger.js';
 import {
   describeTelosOperationFailure,
@@ -12,7 +11,6 @@ import {
   TelosArtifactStore,
   MAX_TELOS_ARTIFACT_BYTES,
   describeTelosArtifactDocument,
-  type TelosArtifactMetadata,
 } from './telos-artifact-store.js';
 import {
   TelosSaveArtifactInput,
@@ -80,22 +78,6 @@ export function createTelosArtifactRouter(options: {
     } catch (error) {
       reportFailure(error, 'close_storage');
     }
-  };
-  const readResponseArtifact = (store: TelosArtifactStore, expected: TelosArtifactMetadata) => {
-    store.assertResponseEligibility(expected);
-    const current = store.readBoundedRevision(
-      expected.id,
-      expected.revision,
-      MAX_TELOS_ARTIFACT_BYTES,
-    );
-    const { bytes, ...metadata } = current;
-    if (
-      !isDeepStrictEqual(metadata, expected) ||
-      createHash('sha256').update(bytes).digest('hex') !== expected.sha256
-    )
-      throw new Error('Saved artifact custody changed');
-    store.assertResponseEligibility(metadata);
-    return current;
   };
   const authorizeSourceRead = async (req: Request, res: Response) => {
     let authorized = false;
@@ -185,7 +167,7 @@ export function createTelosArtifactRouter(options: {
       store.assertResponseEligibility(metadata);
       if (metadata.sourceKind === 'source_capture' && !(await authorizeSourceRead(req, res)))
         return;
-      const artifact = readResponseArtifact(store, metadata);
+      const artifact = store.readResponseArtifact(metadata);
       const document = describeTelosArtifactDocument(
         artifact,
         artifact.sourceKind !== 'source_capture' && store.userUploadAllowed(artifact.itemId),
@@ -314,7 +296,7 @@ export function createTelosArtifactRouter(options: {
               .json({ ok: false, error: 'Reviewed source requires scoped host authority' });
             return;
           }
-          const { bytes, ...artifact } = readResponseArtifact(store, metadata);
+          const { bytes, ...artifact } = store.readResponseArtifact(metadata);
           const text = bytes.toString('utf8');
           const encoding = Buffer.from(text, 'utf8').equals(bytes) ? 'utf8' : 'base64';
           res.json({
@@ -447,7 +429,7 @@ export function createTelosArtifactRouter(options: {
       store.assertResponseEligibility(metadata);
       if (metadata.sourceKind === 'source_capture' && !(await authorizeSourceRead(req, res)))
         return;
-      const artifact = readResponseArtifact(store, metadata);
+      const artifact = store.readResponseArtifact(metadata);
       res.setHeader('Content-Type', 'application/octet-stream');
       res.setHeader(
         'Content-Disposition',
