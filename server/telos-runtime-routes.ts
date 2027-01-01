@@ -1,7 +1,8 @@
+import { telosStores } from './telos-stores.js';
 import { Router, type Response } from 'express';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { TelosRuntimeStore } from './telos-runtime-store.js';
+import type { TelosRuntimeStore } from './telos-runtime-store.js';
 import { TelosWorkError } from './telos-work-store.js';
 
 function failure(res: Response, error: unknown) {
@@ -26,7 +27,7 @@ function withStore(
   action: (store: TelosRuntimeStore) => void,
   assertCurrentSync: () => void,
 ) {
-  const store = new TelosRuntimeStore(path, { assertCurrentSync });
+  const store = telosStores.runtime(path, { assertCurrentSync });
   try {
     action(store);
   } finally {

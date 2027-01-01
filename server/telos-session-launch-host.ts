@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   TelosCreateSessionInputSchema,
@@ -14,8 +15,7 @@ import {
   telosAdoptionTransition,
   type TelosAdoptionRuntime,
 } from './telos-existing-chat-adoption.js';
-import { TelosWorkError, TelosWorkStore } from './telos-work-store.js';
-import { TelosItemStore } from './telos-item-store.js';
+import { TelosWorkError, type TelosWorkStore } from './telos-work-store.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import type { createTelosWorkRoleHost } from './telos-work-role-host.js';
 import {
@@ -59,7 +59,7 @@ export function createTelosSessionLaunchHost(deps: TelosSessionLaunchDependencie
   const usingWork = <T>(action: (work: TelosWorkStore) => T): T => {
     // These are denial/read fences, including inside the role owner's writer
     // transaction. Never acquire a second schema writer from its callback.
-    const work = TelosWorkStore.openReadOnly(deps.dbPath(), {
+    const work = telosStores.workReadOnly(deps.dbPath(), {
       ordinaryConversation: deps.ordinaryConversation,
       sourceConversation: deps.sourceConversation,
     });
@@ -269,7 +269,7 @@ export function createTelosSessionLaunchHost(deps: TelosSessionLaunchDependencie
         !deps.workspaces
       )
         throw new SessionLaunchError('Original create-only review and allocation owners required.');
-      const work = new TelosWorkStore(deps.dbPath(), {
+      const work = telosStores.work(deps.dbPath(), {
         ordinaryConversation: deps.ordinaryConversation,
         sourceConversation: deps.sourceConversation,
       });
@@ -474,7 +474,7 @@ export function createTelosSessionLaunchHost(deps: TelosSessionLaunchDependencie
     },
   };
   function canonicalRevision(itemId: string, authority: SessionLaunchAuthority) {
-    const items = new TelosItemStore(deps.dbPath(), { readOnly: true });
+    const items = telosStores.items(deps.dbPath(), { readOnly: true });
     try {
       return items.readGuarded(itemId, () => current(authority)).revision;
     } finally {

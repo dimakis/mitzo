@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { TelosCollectionWakeupRequired } from './telos-snooze.js';
 import { createHash } from 'node:crypto';
 import { Router, type Request, type RequestHandler, type Response } from 'express';
@@ -18,7 +19,7 @@ import {
   TelosRecordsInputSchema,
   TelosTeamCommandSchema,
 } from '@mitzo/protocol';
-import { TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
+import { type TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
 import { isAuthSessionCurrent, registerAuthSession, type AuthSession } from './auth.js';
 import { requireSameOriginJson } from './connections-router.js';
 import { createLogger } from './logger.js';
@@ -111,12 +112,12 @@ export function createTelosWorkRouter(options: {
       };
       store =
         mode === 'team'
-          ? TelosWorkStore.openForTeamRead(options.dbPath(), policy)
+          ? telosStores.workForTeamRead(options.dbPath(), policy)
           : mode === 'record'
-            ? TelosWorkStore.openForRecordRead(options.dbPath(), policy)
+            ? telosStores.workForRecordRead(options.dbPath(), policy)
             : mode === 'lifecycle' || mode === 'collection'
-              ? TelosWorkStore.openForLifecycleListRead(options.dbPath(), policy)
-              : new TelosWorkStore(options.dbPath(), policy);
+              ? telosStores.workForLifecycleListRead(options.dbPath(), policy)
+              : telosStores.work(options.dbPath(), policy);
       phase = 'execute_operation';
       let result: unknown;
       try {
@@ -126,7 +127,7 @@ export function createTelosWorkRouter(options: {
         store.close();
         store = undefined;
         if (!lifecycleActor(res)) return;
-        store = new TelosWorkStore(options.dbPath(), policy);
+        store = telosStores.work(options.dbPath(), policy);
         result = action(store);
       }
       res.json(result);

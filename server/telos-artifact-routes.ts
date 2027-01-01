@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { createLogger } from './logger.js';
@@ -8,7 +9,7 @@ import {
 import { TelosUserUploadInput, validateUserUpload } from './telos-user-upload.js';
 import { Router, json, type Request, type RequestHandler, type Response } from 'express';
 import {
-  TelosArtifactStore,
+  type TelosArtifactStore,
   MAX_TELOS_ARTIFACT_BYTES,
   describeTelosArtifactDocument,
 } from './telos-artifact-store.js';
@@ -125,7 +126,7 @@ export function createTelosArtifactRouter(options: {
       }
       let store: TelosArtifactStore | undefined;
       try {
-        store = new TelosArtifactStore(options.dbPath());
+        store = telosStores.artifacts(options.dbPath());
         const page = store.revisionPage(id.data, query.data);
         // Authentication may have awaited; current item policy also remains a final local fence.
         if (
@@ -160,7 +161,7 @@ export function createTelosArtifactRouter(options: {
     }
     let store: TelosArtifactStore | undefined;
     try {
-      store = new TelosArtifactStore(options.dbPath());
+      store = telosStores.artifacts(options.dbPath());
       const metadata = revision
         ? store.metadataForRevision(id.data, revision.data!)
         : store.latestMetadata(id.data);
@@ -206,7 +207,7 @@ export function createTelosArtifactRouter(options: {
       }
       let store: TelosArtifactStore | undefined;
       try {
-        store = new TelosArtifactStore(options.dbPath());
+        store = telosStores.artifacts(options.dbPath());
         const artifact = store.editDocument({ ...input.data, id: id.data, operatorId });
         res.setHeader('Cache-Control', 'private, no-store');
         res.json({ ok: true, artifact });
@@ -250,7 +251,7 @@ export function createTelosArtifactRouter(options: {
       let store: TelosArtifactStore | undefined;
       let phase = 'open_storage';
       try {
-        store = new TelosArtifactStore(options.dbPath());
+        store = telosStores.artifacts(options.dbPath());
         if (operation === 'save') {
           const input = TelosSaveArtifactInput.parse(parsed.data);
           const requestInputHash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -352,7 +353,7 @@ export function createTelosArtifactRouter(options: {
       }
       let store: TelosArtifactStore | undefined;
       try {
-        store = new TelosArtifactStore(options.dbPath());
+        store = telosStores.artifacts(options.dbPath());
         if (!store.userUploadAllowed(item.data.itemId!)) {
           res.status(403).json({
             error:
@@ -396,7 +397,7 @@ export function createTelosArtifactRouter(options: {
     }
     let store: TelosArtifactStore | undefined;
     try {
-      store = new TelosArtifactStore(options.dbPath());
+      store = telosStores.artifacts(options.dbPath());
       res.setHeader('Cache-Control', 'private, no-store');
       res.json({
         artifacts: store.list({ ...input.data, excludeSourceCaptures: true }),
@@ -421,7 +422,7 @@ export function createTelosArtifactRouter(options: {
     }
     let store: TelosArtifactStore | undefined;
     try {
-      store = new TelosArtifactStore(options.dbPath());
+      store = telosStores.artifacts(options.dbPath());
       const metadata =
         input.data.revision === undefined
           ? store.latestMetadata(input.data.id)

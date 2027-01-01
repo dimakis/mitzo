@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { createLogger } from './logger.js';
 import { drainRejectedTelosAuthority } from './telos-authority-diagnostic.js';
 import { constants, openSync, closeSync, fstatSync, readSync } from 'node:fs';
@@ -15,15 +16,15 @@ import {
 } from './github-main-merge-selection.js';
 import type { NativeHostToolContext } from './native-host-tool-context.js';
 import type { TelosBacklogContext } from './telos-backlog-tools.js';
-import { TelosArtifactStore, type TelosArtifactMetadata } from './telos-artifact-store.js';
-import { TelosItemStore } from './telos-item-store.js';
+import type { TelosArtifactStore, TelosArtifactMetadata } from './telos-artifact-store.js';
+import type { TelosItemStore } from './telos-item-store.js';
 import { TelosSourceCapture } from './telos-source-capture.js';
-import { TelosSourceApprovalStore } from './telos-source-approval-store.js';
+import type { TelosSourceApprovalStore } from './telos-source-approval-store.js';
 import type { NativeMainPublicationCall } from './telos-main-publication-host.js';
 import { createTelosMainPublicationHost } from './telos-main-publication-host.js';
 import { TelosMainPublication } from './telos-main-publication.js';
 import { RequestGithubMainPublicationSchema } from './telos-main-publication-contract.js';
-import { TelosWorkStore } from './telos-work-store.js';
+import type { TelosWorkStore } from './telos-work-store.js';
 import {
   isAvailableTelosWorkConversation,
   isAvailableTelosSourceConversation,
@@ -151,7 +152,7 @@ export class TelosMainPublicationRuntime {
   async request(context: NativeMainPublicationCall, raw: unknown) {
     const scoped = this.bindContext(context);
     const input = RequestGithubMainPublicationSchema.parse(raw);
-    const work = new TelosWorkStore(this.database, {
+    const work = telosStores.work(this.database, {
       ordinaryConversation: (id) => isAvailableTelosWorkConversation(this.events.getSession(id)),
       sourceConversation: (id) => isAvailableTelosSourceConversation(this.events.getSession(id)),
     });
@@ -193,7 +194,7 @@ export class TelosMainPublicationRuntime {
       }
     };
     current();
-    const items = new TelosItemStore(this.database);
+    const items = telosStores.items(this.database);
     try {
       return items.observeUpdateReceipt(itemId, sessionId, requestId, current);
     } finally {
@@ -214,7 +215,7 @@ export class TelosMainPublicationRuntime {
       drainRejectedTelosAuthority(result, 'artifact-authority');
       throw unavailable();
     }
-    const artifacts = TelosArtifactStore.openReadOnly(this.database);
+    const artifacts = telosStores.artifactsReadOnly(this.database);
     let failure: { cause: unknown } | undefined;
     try {
       const metadata = artifacts.metadataForRevision(expected.id, expected.revision);
@@ -245,12 +246,12 @@ export class TelosMainPublicationRuntime {
     }) => Promise<T>,
   ): Promise<T> {
     const scoped = this.bindNativeContext(context);
-    const work = new TelosWorkStore(this.database, {
+    const work = telosStores.work(this.database, {
       ordinaryConversation: (id) => isAvailableTelosWorkConversation(this.events.getSession(id)),
     });
     let items: TelosItemStore | undefined;
     try {
-      items = new TelosItemStore(this.database);
+      items = telosStores.items(this.database);
       scoped.assertCurrentSync();
       return await operation({ context: scoped, items, work });
     } finally {
@@ -307,7 +308,7 @@ export class TelosMainPublicationRuntime {
         get items() {
           if (!items) {
             current();
-            items = new TelosItemStore(database);
+            items = telosStores.items(database);
           }
           return items;
         },
@@ -315,8 +316,8 @@ export class TelosMainPublicationRuntime {
           if (!work) {
             current();
             work = readOnly
-              ? TelosWorkStore.openForLifecycleListRead(database, policy)
-              : new TelosWorkStore(database, policy);
+              ? telosStores.workForLifecycleListRead(database, policy)
+              : telosStores.work(database, policy);
           }
           return work;
         },
@@ -348,7 +349,7 @@ export class TelosMainPublicationRuntime {
     }) => Promise<T>,
   ): Promise<T> {
     const scoped = this.bindNativeContext(context);
-    const work = new TelosWorkStore(this.database, {
+    const work = telosStores.work(this.database, {
       ordinaryConversation: (id) => isAvailableTelosWorkConversation(this.events.getSession(id)),
       sourceConversation: (id) => isAvailableTelosSourceConversation(this.events.getSession(id)),
     });
@@ -356,8 +357,8 @@ export class TelosMainPublicationRuntime {
     let approvals: TelosSourceApprovalStore | undefined;
     try {
       // Own the actual outer SQLite commit; no borrowed transaction is admitted.
-      artifacts = new TelosArtifactStore(this.database);
-      approvals = new TelosSourceApprovalStore(this.database);
+      artifacts = telosStores.artifacts(this.database);
+      approvals = telosStores.sourceApprovals(this.database);
       const sources = new TelosSourceCapture({
         events: this.events,
         work,

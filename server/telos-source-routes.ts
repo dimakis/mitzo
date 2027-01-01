@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { Router, type RequestHandler, type Response } from 'express';
 import {
   TelosSourcePreviewRequestSchema,
@@ -7,15 +8,15 @@ import {
   TelosSourceCreateRequestSchema,
   type TelosOutcomeCreation,
 } from '@mitzo/protocol';
-import { TelosArtifactStore } from './telos-artifact-store.js';
-import { TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
+import type { TelosArtifactStore } from './telos-artifact-store.js';
+import { type TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
 import { TelosSourceCapture } from './telos-source-capture.js';
 import { requireSameOriginJson } from './connections-router.js';
 import type { EventStore } from './event-store.js';
 import type { TaskStore } from './task-store.js';
 import type { NativeTelosWorkerMaterialOwners } from './native-telos-worker-materials.js';
 import { TelosSourceApproval, TelosSourceSaveUncertainError } from './telos-source-approval.js';
-import { TelosSourceApprovalStore } from './telos-source-approval-store.js';
+import type { TelosSourceApprovalStore } from './telos-source-approval-store.js';
 import { z } from 'zod';
 import { createLogger } from './logger.js';
 import {
@@ -104,12 +105,12 @@ export function createTelosSourceRouter(options: {
       assertAuthorized?.();
       phase = 'open_work';
       const path = options.dbPath();
-      work = new TelosWorkStore(path, {
+      work = telosStores.work(path, {
         ordinaryConversation: options.ordinaryConversation,
         sourceConversation: options.sourceConversation,
       });
       phase = 'open_artifacts';
-      artifacts = new TelosArtifactStore(path);
+      artifacts = telosStores.artifacts(path);
       const capture = new TelosSourceCapture({
         events: options.events,
         work,
@@ -121,7 +122,7 @@ export function createTelosSourceRouter(options: {
           who.kind === 'operator' && who.id === actor.id && artifacts!.userUploadAllowed(itemId),
       });
       phase = 'open_approvals';
-      approvalStore = new TelosSourceApprovalStore(path);
+      approvalStore = telosStores.sourceApprovals(path);
       const approval = new TelosSourceApproval({
         events: options.events,
         tasks: options.tasks,

@@ -1,7 +1,8 @@
+import { telosStores } from './telos-stores.js';
 import { Router, type RequestHandler, type Request, type Response } from 'express';
 import type { z } from 'zod';
 import { TodoCreateBody, TodoOutcomeCreateBody, TodoActionBody } from './api-schemas.js';
-import { MitzoTelosStore } from './telos-native-store.js';
+import type { MitzoTelosStore } from './telos-native-store.js';
 import { TelosWorkError } from './telos-work-store.js';
 import { TelosWorkLifecycleListSchema } from '@mitzo/protocol';
 import { TelosCollectionWakeupRequired } from './telos-snooze.js';
@@ -27,7 +28,7 @@ export function createTelosCrudRouter(options: {
     for (let attempt = 0; attempt < 2; attempt++) {
       let store: MitzoTelosStore | undefined;
       try {
-        store = new MitzoTelosStore(options.databasePath(), { readOnly, assertCurrentSync });
+        store = telosStores.runtime(options.databasePath(), { readOnly, assertCurrentSync });
         operation(store);
         return;
       } catch (error) {

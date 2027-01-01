@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -13,17 +14,12 @@ import express, {
 import { z } from 'zod';
 import { TelosEditItemInputSchema, TelosListItemsInputSchema } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
-import {
-  TelosArtifactNotFoundError,
-  TelosArtifactStore,
-  type TelosArtifactMetadata,
-} from './telos-artifact-store.js';
+import { TelosArtifactNotFoundError, type TelosArtifactMetadata } from './telos-artifact-store.js';
 import { telosFindArtifactsShape, telosReadArtifactShape } from './telos-artifact-tools.js';
 import { telosItemRefusal } from './telos-item-routes.js';
-import { TelosItemStore } from './telos-item-store.js';
 import { TelosGetItemInput, TelosUpdateItemInput, telosGetItemShape } from './telos-item-tools.js';
 import { describeTelosOperationFailure } from './telos-operation-failure.js';
-import { TelosWorkError, TelosWorkStore } from './telos-work-store.js';
+import { TelosWorkError } from './telos-work-store.js';
 
 /**
  * The owner's Work tab in the new application, served to that application's
@@ -93,7 +89,7 @@ const artifactMeta = (row: TelosArtifactMetadata) => ({
 });
 
 function readRange(path: string, input: z.output<typeof ReadInput>) {
-  return withStore(new TelosArtifactStore(path), (store) => {
+  return withStore(telosStores.artifacts(path), (store) => {
     const metadata =
       input.revision === undefined
         ? store.latestMetadata(input.id)
@@ -147,19 +143,19 @@ const artifact = { invalid: 'Invalid artifact input' };
 const operations: Readonly<Record<string, Operation>> = {
   'items/list': operation(TelosListItemsInputSchema, (path, input) =>
     withStore(
-      TelosWorkStore.openForLifecycleListRead(path, { ordinaryConversation: () => false }),
+      telosStores.workForLifecycleListRead(path, { ordinaryConversation: () => false }),
       (work) => work.listItems(input, { kind: 'operator', id: WORK_ITEMS_WRITER }),
     ),
   ),
   'items/get': operation(TelosGetItemInput, (path, { itemId }) =>
-    withStore(new TelosItemStore(path, { readOnly: true }), (items) => ({
+    withStore(telosStores.items(path, { readOnly: true }), (items) => ({
       item: items.read(itemId),
     })),
   ),
   'items/edit': operation(
     EditInput,
     (path, input) =>
-      withStore(new TelosItemStore(path), (items) =>
+      withStore(telosStores.items(path), (items) =>
         items.editGuarded(input, WORK_ITEMS_WRITER, authorized, () =>
           items.assertLifecycleActive(input.itemId),
         ),
@@ -169,7 +165,7 @@ const operations: Readonly<Record<string, Operation>> = {
   'items/update': operation(
     TelosUpdateItemInput,
     (path, input) =>
-      withStore(new TelosItemStore(path), (items) =>
+      withStore(telosStores.items(path), (items) =>
         items.updateGuarded(input, WORK_ITEMS_WRITER, authorized, () =>
           items.assertLifecycleActive(input.itemId),
         ),
@@ -179,7 +175,7 @@ const operations: Readonly<Record<string, Operation>> = {
   'artifacts/find': operation(
     FindInput,
     (path, input) =>
-      withStore(new TelosArtifactStore(path), (store) => {
+      withStore(telosStores.artifacts(path), (store) => {
         // Refuses an unknown item, which must not read as one with no documents.
         store.userUploadAllowed(input.itemId);
         return {

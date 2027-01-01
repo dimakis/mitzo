@@ -1,4 +1,5 @@
-import { TelosArtifactStore } from './telos-artifact-store.js';
+import { telosStores } from './telos-stores.js';
+import type { TelosArtifactStore } from './telos-artifact-store.js';
 import { createRetainedCollaborationArtifactSource } from './collaboration-retained-artifact-source.js';
 import type { CollaborationRetainedArtifactPort } from './collaboration-application-forwarding.js';
 
@@ -17,7 +18,7 @@ export function createCollaborationRetainedArtifactPort(
           assertAuthorized();
           if (closed) throw Error('Collaboration artifact reader is closed');
           // Context without a retained artifact does not open or require Telos.
-          store ??= TelosArtifactStore.openReadOnly(dbPath());
+          store ??= telosStores.artifactsReadOnly(dbPath());
           const owner = store;
           owner.assertCurrentRead();
           const saved = await createRetainedCollaborationArtifactSource({

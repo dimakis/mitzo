@@ -1,8 +1,9 @@
+import { telosStores } from './telos-stores.js';
 import type { z } from 'zod';
 import { TelosWorkLifecycleListSchema } from '@mitzo/protocol';
 import type { TodoListResponse } from './api-schemas.js';
 import { isAuthSessionCurrent, type AuthSession } from './auth.js';
-import { TelosWorkError, TelosWorkStore } from './telos-work-store.js';
+import { TelosWorkError, type TelosWorkStore } from './telos-work-store.js';
 import { collectTelosCanonicalItemIds, projectTelosLifecycleTree } from './telos-lifecycle-tree.js';
 
 /** Compose the existing authenticated canonical read with its selected database.
@@ -27,7 +28,7 @@ export function projectCanonicalTelosLifecycleList(input: {
   const ids = collectTelosCanonicalItemIds(input.canonical);
   // Read committed initialized authority without contending with its writer.
   // The first list still initializes genuinely missing additive schema.
-  const work = TelosWorkStore.openForLifecycleListRead(input.databasePath, input.policy);
+  const work = telosStores.workForLifecycleListRead(input.databasePath, input.policy);
   try {
     if (view === 'active')
       return projectTelosLifecycleTree(

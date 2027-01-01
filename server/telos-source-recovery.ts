@@ -1,8 +1,8 @@
+import { telosStores } from './telos-stores.js';
 import { dismissReviewedTelosSourcePermission } from '@mitzo/harness';
 import type { PermissionRequest, TelosReviewedSaveReconciliation } from '@mitzo/protocol';
-import { TelosSourceApprovalStore } from './telos-source-approval-store.js';
 import { reconcileReviewedSave } from './telos-source-approval.js';
-import { TelosWorkStore } from './telos-work-store.js';
+import type { TelosWorkStore } from './telos-work-store.js';
 import { createLogger } from './logger.js';
 import { describeTelosOperationFailure } from './telos-operation-failure.js';
 
@@ -13,7 +13,7 @@ const log = createLogger('telos-source-recovery');
 export function createTelosSourcePermissionRecovery(dbPath: () => string) {
   return {
     list(sessionId: string, actorId: string): PermissionRequest[] {
-      const store = new TelosSourceApprovalStore(dbPath());
+      const store = telosStores.sourceApprovals(dbPath());
       try {
         return store.recoveries(sessionId, 'operator:' + actorId).map((record) => ({
           permId: record.proof.permId,
@@ -36,7 +36,7 @@ export function createTelosSourcePermissionRecovery(dbPath: () => string) {
      * save through its owners, so the waiting agent learns the saved item ID or
      * a proven not_created result instead of an unusable unconfirmed status. */
     dismiss(permId: string, sessionId: string, actorId: string) {
-      const store = new TelosSourceApprovalStore(dbPath());
+      const store = telosStores.sourceApprovals(dbPath());
       try {
         const record = store.lookup(permId, sessionId, 'operator:' + actorId);
         if (!record || !store.dismiss(permId, sessionId, 'operator:' + actorId)) return false;
@@ -44,7 +44,7 @@ export function createTelosSourcePermissionRecovery(dbPath: () => string) {
         let work: TelosWorkStore | undefined;
         try {
           // Read-only: no write lock or schema initialization after the fence.
-          work = TelosWorkStore.openReadOnly(dbPath(), { ordinaryConversation: () => false });
+          work = telosStores.workReadOnly(dbPath(), { ordinaryConversation: () => false });
           reconciliation = reconcileReviewedSave(
             record,
             { store, work },

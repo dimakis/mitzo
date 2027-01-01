@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import {
   ordinarySdkConnectionHelperTools,
   ordinarySdkTelosTools,
@@ -74,7 +75,7 @@ import {
   resolveTelosWorkCommandScope,
   assertTelosWorkCommandAdmission,
 } from './telos-work-command-scope.js';
-import { TelosWorkStore } from './telos-work-store.js';
+import type { TelosWorkStore } from './telos-work-store.js';
 import { telosDatabasePath } from './telos-database.js';
 import { isAvailableTelosWorkConversation } from './telos-work-conversation.js';
 import {
@@ -365,8 +366,8 @@ export function resolveOwnedTelosWorkCommandScope(sessionId: string, forNewComma
         // New-command admission can retain control-denial evidence. Running-turn
         // scope checks only read authority and may run inside artifact COMMIT.
         return (work = forNewCommand
-          ? new TelosWorkStore(path, policy)
-          : TelosWorkStore.openReadOnly(path, policy));
+          ? telosStores.work(path, policy)
+          : telosStores.workReadOnly(path, policy));
       },
     };
     if (forNewCommand)

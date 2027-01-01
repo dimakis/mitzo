@@ -1,5 +1,5 @@
+import { telosStores } from './telos-stores.js';
 import { TelosCanonicalOutcomeReceiptSchema } from '@mitzo/protocol';
-import { TelosRuntimeStore } from './telos-runtime-store.js';
 import type { z } from 'zod';
 
 export type CanonicalTelosOutcomeResult = {
@@ -14,7 +14,7 @@ export async function createCanonicalTelosOutcome(
   raw: unknown,
   assertCurrentSync: () => void,
 ): Promise<CanonicalTelosOutcomeResult> {
-  const store = new TelosRuntimeStore(options.dbPath());
+  const store = telosStores.runtime(options.dbPath());
   try {
     const receipt = TelosCanonicalOutcomeReceiptSchema.parse(
       store.createOutcome(raw, assertCurrentSync),
