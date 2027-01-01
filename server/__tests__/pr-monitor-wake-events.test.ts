@@ -47,6 +47,7 @@ afterEach(() => stores.splice(0).forEach((s) => s.close()));
 
 type State = {
   state: 'open' | 'closed' | 'merged';
+  landed?: { mergeCommit: string; batched: boolean };
   mergeable?: boolean | null;
   conflict?: boolean;
   ci: unknown[];
@@ -114,6 +115,7 @@ function fixture(options: { published?: (view: PrMonitorObservation) => void } =
             state: github.state,
             mergeable: github.mergeable,
             conflict: github.conflict ?? false,
+            ...github.landed,
             ...(github.createdAt !== undefined ? { createdAt: github.createdAt } : {}),
           }
         : {
@@ -282,6 +284,18 @@ it('keeps only the merged milestone deliverable once the PR merges', async () =>
   expect(f.view().subscription.nextRefreshAt).toBeNull();
   expect(f.outbox().map((e) => e.kind)).toEqual(['pr_merged']);
   expect(f.outbox()[0]!.summary).toBe('The pull request was merged.');
+});
+
+it('wakes a PR that landed inside a batch as merged, naming its commit', async () => {
+  const f = fixture();
+  await f.observe(); // baseline
+  f.github.state = 'merged';
+  f.github.landed = { mergeCommit: 'c'.repeat(40), batched: true };
+  await f.observe();
+  expect(f.view().subscription.lifecycle).toBe('merged');
+  expect(f.view().snapshot).toMatchObject({ state: 'merged', mergeCommit: 'c'.repeat(40) });
+  expect(f.outbox().map((e) => e.kind)).toEqual(['pr_merged']);
+  expect(f.outbox()[0]!.summary).toContain(`as ${'c'.repeat(40)}, in a batch`);
 });
 
 it('chooses the refresh interval from CI, verdict and mergeability', () => {

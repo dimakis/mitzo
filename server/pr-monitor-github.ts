@@ -21,9 +21,11 @@ export const githubMonitorPullSchema = z.object({
   mergeable: z.boolean().nullable().optional(),
   mergeable_state: z.string().max(40).optional(),
   created_at: z.iso.datetime().optional(),
+  closed_at: z.iso.datetime().nullable().optional(),
   head: z.object({ sha }),
   base: z.object({
     sha,
+    ref: z.string().min(1).max(255).optional(),
     repo: z.object({ node_id: reference, name: reference, owner: z.object({ login: reference }) }),
   }),
 });
@@ -46,6 +48,23 @@ const commitStatus = z.object({
   updated_at: z.string(),
   creator: z.object({ login: reference }).nullable().optional(),
 });
+const landedCommit = z.object({ sha, commit: z.object({ message: z.string() }) });
+/** Base-branch commits searched for a closed PR's batch landing. Its members are
+ * closed just after their batch merges, so the commit is among the newest. */
+const BATCH_COMMITS = 50;
+/** The base-branch commit that landed exactly this PR at exactly this head, when
+ * it landed inside a batch: GitHub then shows the PR as closed, not merged. Only
+ * commits already on the base count; a comment or a PR body proves nothing. */
+function batchLanding(commits: unknown, pr: number, headSha: string) {
+  return z
+    .array(landedCommit)
+    .max(BATCH_COMMITS)
+    .parse(commits)
+    .find(({ commit }) => {
+      const lines = commit.message.split(/\r?\n/).map((line) => line.trim());
+      return lines.includes(`Pull-request: #${pr}`) && lines.includes(`Approved-head: ${headSha}`);
+    })?.sha;
+}
 /** The commit status the repository's Centaur merge gate publishes. */
 export const CENTAUR_GATE_CONTEXT = 'Centaur final LGTM';
 /** Status history read per head (newest first, 100 per page). */
@@ -167,6 +186,17 @@ export function createPrMonitorGitHubReader(options: {
       const response = await get(`${root}/pulls/${g.pr}`);
       if (response.status !== 200) return response;
       const p = githubMonitorPullSchema.parse(response.data);
+      let batchCommit: string | undefined;
+      if (p.state === 'closed' && !p.merged && p.base.ref && p.closed_at) {
+        const query = new URLSearchParams({
+          sha: p.base.ref,
+          until: p.closed_at,
+          per_page: String(BATCH_COMMITS),
+        });
+        const commits = await get(`${root}/commits?${query}`);
+        if (commits.status !== 200) return commits;
+        batchCommit = batchLanding(commits.data, p.number, p.head.sha);
+      }
       return {
         ...response,
         data: {
@@ -178,7 +208,7 @@ export function createPrMonitorGitHubReader(options: {
           headSha: p.head.sha,
           baseSha: p.base.sha,
           title: p.title,
-          state: p.merged ? 'merged' : p.state,
+          state: p.merged || batchCommit ? 'merged' : p.state,
           mergeable: p.mergeable ?? null,
           conflict: p.state === 'open' && p.mergeable === false && p.mergeable_state === 'dirty',
           ...(p.created_at ? { createdAt: Date.parse(p.created_at) } : {}),
@@ -186,7 +216,9 @@ export function createPrMonitorGitHubReader(options: {
           // GitHub's test merge, which moves with the base.
           ...(p.merged && p.merge_commit_sha && /^[a-f0-9]{40}$/.test(p.merge_commit_sha)
             ? { mergeCommit: p.merge_commit_sha }
-            : {}),
+            : batchCommit
+              ? { mergeCommit: batchCommit, batched: true }
+              : {}),
         },
       };
     }

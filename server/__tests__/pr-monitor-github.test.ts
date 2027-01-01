@@ -88,6 +88,75 @@ it('verifies authenticated principal and canonical opening PR without trusting r
   transport.mockResolvedValue({ status: 200, headers: {}, data: { id: 43 } });
   await expect(reader(request('pr'))).rejects.toThrow('connection_unavailable');
 });
+it('reports a PR that landed inside a batch as merged, from the base branch alone', async () => {
+  const landed = 'c'.repeat(40);
+  const closed = {
+    node_id: 'pr-node',
+    number: 7,
+    title: 'Example',
+    state: 'closed',
+    merged: false,
+    merge_commit_sha: 'd'.repeat(40),
+    closed_at: '2027-01-01T17:08:20Z',
+    head: { sha: head },
+    base: {
+      sha: base,
+      ref: 'main',
+      repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+    },
+  };
+  const message = (pr: number, sha: string) =>
+    `feat: example (#${pr})\n\nPull-request: #${pr}\nApproved-head: ${sha}`;
+  const read = async (messages: string[], pull: object = closed, status = 200) => {
+    const transport = vi.fn(async (endpoint: string) => ({
+      status: endpoint.includes('/commits?') ? status : 200,
+      headers: {},
+      data: endpoint.includes('/commits?')
+        ? messages.map((m) => ({ sha: landed, commit: { message: m } }))
+        : endpoint === '/user'
+          ? { id: 42 }
+          : pull,
+    }));
+    const reserve = vi.fn();
+    const reader = createPrMonitorGitHubReader({
+      transport,
+      assertConnection: () => undefined,
+      observeQuota: () => undefined,
+    });
+    const result = await reader({ ...request('pr'), reserveAdditional: reserve });
+    return { result, endpoints: transport.mock.calls.map((c) => c[0]), reserve };
+  };
+  const batched = await read([message(8, 'e'.repeat(40)), message(7, head)]);
+  expect(batched.result.data).toMatchObject({
+    state: 'merged',
+    mergeCommit: landed,
+    batched: true,
+  });
+  expect(batched.endpoints).toEqual([
+    '/user',
+    '/repos/owner/repo/pulls/7',
+    '/repos/owner/repo/commits?sha=main&until=2027-01-01T17%3A08%3A20Z&per_page=50',
+  ]);
+  expect(batched.reserve).toHaveBeenCalledTimes(2);
+  // Another head of this PR, this head under another number, or a mention in text.
+  for (const other of [
+    message(7, 'e'.repeat(40)),
+    message(77, head),
+    `fix: see Pull-request: #7 and Approved-head: ${head}`,
+  ]) {
+    const { data } = (await read([other])).result;
+    expect(data).toMatchObject({ state: 'closed' });
+    expect(data).not.toHaveProperty('mergeCommit');
+  }
+  // An unread base branch is not evidence that the PR was dropped.
+  expect((await read([], closed, 502)).result.status).toBe(502);
+  // An open or an ordinarily merged PR costs no further read.
+  for (const pull of [
+    { ...closed, state: 'open', closed_at: null },
+    { ...closed, merged: true },
+  ])
+    expect((await read([], pull)).endpoints).toHaveLength(2);
+});
 const checkRun = (overrides: Record<string, unknown> = {}) => ({
   id: 10,
   name: 'test (linux)',
