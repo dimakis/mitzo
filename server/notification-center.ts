@@ -511,6 +511,8 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.inboxReconciler?.()) this.changed();
     if (this.store.reconcilePermissions(hasPending)) this.changed();
+    // Dismissals that hide nothing any more (row left Needs you, old derived).
+    if (this.store.pruneNeedsYouDismissals()) this.changed();
     this.retireStale();
   }
   /** A chat-state read failure never fails the feed: the rows stay listed
