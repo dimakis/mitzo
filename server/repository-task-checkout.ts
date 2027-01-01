@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { readOnlyGitExecutable } from './read-only-git.js';
 import { parseReadOnlyGitConfig } from './read-only-git-config.js';
 import { SessionRuntimeError } from './session-runtime-error.js';
+import { currentIdentity } from './volume-identity.js';
 import {
   inspectLocalRepositoryWorktree,
   type LocalRepositorySource,
@@ -196,12 +197,41 @@ export async function snapshotRepositoryTaskCheckout(
   };
 }
 
+/** The recorded task on its volumes' current device numbers. The claim ledger
+ * keeps the original record; a replaced file keeps its recorded number here. */
+export function currentRepositoryTask(recorded: RepositoryTaskCheckout): RepositoryTaskCheckout {
+  const { directory, localSource, linkedGit } = recorded;
+  return {
+    ...structuredClone(recorded),
+    root: currentIdentity(directory, recorded.root),
+    git: currentIdentity(join(directory, '.git'), recorded.git),
+    ...(localSource
+      ? {
+          localSource: {
+            ...localSource,
+            root: currentIdentity(localSource.path, localSource.root),
+            commonRoot: currentIdentity(localSource.commonDirectory, localSource.commonRoot),
+          },
+        }
+      : {}),
+    ...(linkedGit
+      ? {
+          linkedGit: {
+            ...linkedGit,
+            identity: currentIdentity(linkedGit.directory, linkedGit.identity),
+          },
+        }
+      : {}),
+  };
+}
+
 export async function validateRepositoryTaskCheckout(
   directory: string,
-  expected: RepositoryTaskCheckout | undefined,
+  recorded: RepositoryTaskCheckout | undefined,
 ): Promise<RepositoryTaskCheckout> {
-  if (!expected || expected.directory !== directory)
+  if (!recorded || recorded.directory !== directory)
     throw new Error('Standalone commits and resumes require a verified repository task');
+  const expected = currentRepositoryTask(recorded);
   const current = await snapshotRepositoryTaskCheckout(
     directory,
     expected.featureBranch,

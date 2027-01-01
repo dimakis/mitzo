@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { ManagedSession } from '@mitzo/harness';
 import { readRepositoryWorkspaceForConversation } from './repository-workspace-runtime.js';
+import { currentIdentity } from './volume-identity.js';
 
 /** The private claim ledger supplies repository membership. Mutable Git config,
  * matching remotes and names supplied by an agent cannot enroll a workspace. */
@@ -12,11 +13,14 @@ export function repositoryCapabilityIdentity(session: ManagedSession): string | 
     // A primary repository grant cannot silently cover secondary repositories.
     if ([...session.worktreePaths.values()].some((entry) => entry.path !== session.cwd)) return;
     const record = readRepositoryWorkspaceForConversation(session.sessionId);
-    const physical = (path: string) => {
+    const same = (path: string, recorded: { dev: number; ino: number }) => {
       if (realpathSync(path) !== path) throw Error('Noncanonical repository');
       const stat = lstatSync(path);
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Repository unavailable');
-      return { dev: stat.dev, ino: stat.ino };
+      return isDeepStrictEqual(
+        { dev: stat.dev, ino: stat.ino },
+        currentIdentity(path, { dev: recorded.dev, ino: recorded.ino }),
+      );
     };
     if (
       !record ||
@@ -24,16 +28,16 @@ export function repositoryCapabilityIdentity(session: ManagedSession): string | 
       record.directory !== session.cwd ||
       !record.taskIdentity ||
       !isDeepStrictEqual(record.binding, session.accountBinding) ||
-      !isDeepStrictEqual(physical(session.cwd!), record.taskIdentity.root)
+      !same(session.cwd!, record.taskIdentity.root)
     )
       return;
     const source = record.localSource;
     if (
       source &&
-      (!isDeepStrictEqual(physical(source.path), source.root) ||
-        !isDeepStrictEqual(physical(source.commonDirectory), source.commonRoot))
+      (!same(source.path, source.root) || !same(source.commonDirectory, source.commonRoot))
     )
       return;
+    // The digest keeps the recorded identity, so a grant outlives a restart.
     return createHash('sha256')
       .update(
         JSON.stringify([

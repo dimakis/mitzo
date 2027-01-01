@@ -230,29 +230,34 @@ export async function ownedVertexRuntimeFixture(
   const ordinaryAuthority = options.ordinaryPreparation
     ? await import('../../ordinary-repository-preparation-authority.js')
     : undefined;
-  const workspace = new RepositoryWorkspaces(join(root, 'repositories'), {
-    localRepositories: () => ({ primary: source }),
-    ...(ordinaryAuthority
-      ? {
-          ordinaryPreparation: {
-            capture: ordinaryAuthority.captureOrdinaryRepositoryPreparation,
-            assert: ordinaryAuthority.assertOrdinaryRepositoryPreparation,
-          },
-        }
-      : {}),
-    authorize: async (selected) => {
-      loadAccountProfiles().resumeRouting(selected);
-      return { revision: 1, allowedBaseBranches: ['main'] };
-    },
-    inspect,
-    prepare: async (_preview, directory, branch) => {
-      await cp(source, directory, { recursive: true });
-      git(directory, 'checkout', '-qb', branch);
-      return { ...(await inspect()), directory, featureBranch: branch };
-    },
-    verify: async () => {},
-  });
-  cleanups.push(() => workspace.close());
+  /** A restarted server opens the same stored workspaces with its own modules. */
+  const openWorkspace = (Workspaces = RepositoryWorkspaces, authority = ordinaryAuthority) => {
+    const opened = new Workspaces(join(root, 'repositories'), {
+      localRepositories: () => ({ primary: source }),
+      ...(authority
+        ? {
+            ordinaryPreparation: {
+              capture: authority.captureOrdinaryRepositoryPreparation,
+              assert: authority.assertOrdinaryRepositoryPreparation,
+            },
+          }
+        : {}),
+      authorize: async (selected) => {
+        loadAccountProfiles().resumeRouting(selected);
+        return { revision: 1, allowedBaseBranches: ['main'] };
+      },
+      inspect,
+      prepare: async (_preview, directory, branch) => {
+        await cp(source, directory, { recursive: true });
+        git(directory, 'checkout', '-qb', branch);
+        return { ...(await inspect()), directory, featureBranch: branch };
+      },
+      verify: async () => {},
+    });
+    cleanups.push(() => opened.close());
+    return opened;
+  };
+  const workspace = openWorkspace();
   const signal = new AbortController();
   const prepared = options.localRepository
     ? await workspace.selectLocalRepository(
@@ -338,6 +343,7 @@ export async function ownedVertexRuntimeFixture(
     events,
     library,
     workspace,
+    openWorkspace,
     reservation,
     reserved,
     agentProfile,

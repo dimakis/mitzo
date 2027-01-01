@@ -17,6 +17,7 @@ import {
   type GithubLogRead,
 } from './github-log-read.js';
 import {
+  currentRepositoryTask,
   validateRepositoryTaskCheckout,
   type RepositoryTaskCheckout,
 } from './repository-task-checkout.js';
@@ -573,7 +574,8 @@ async function validateRefUpdatePaths(common: string, branch: string) {
   ]);
 }
 
-async function linkedMetadata(cwd: string, task?: RepositoryTaskCheckout) {
+async function linkedMetadata(cwd: string, recorded?: RepositoryTaskCheckout) {
+  const task = recorded && currentRepositoryTask(recorded);
   const marker = join(cwd, '.git');
   const markerInfo = await lstat(marker, { bigint: true });
   let admin: string, common: string;

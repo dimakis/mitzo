@@ -27,6 +27,8 @@ import {
   ownedOpenShellCodexContinuationTarget,
 } from './ordinary-openshell-codex-entry.js';
 import { loadAccountProfiles } from './account-profiles.js';
+import { refuseResume, resumeRefusalReason } from './resume-refusal.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import {
   loadOrdinaryLocalCodexTarget,
   OrdinaryLocalCodexCapabilityCatalog,
@@ -236,12 +238,9 @@ export function ordinaryCodexContinuationStatus(
             ? canResumeOwnedLocalResponsesDriver(sessionId, authSessionId)
             : canResumeOwnedLocalCodexDriver(sessionId, authSessionId)
         : canResumeOwnedOpenShellCodexDriver(sessionId, authSessionId);
-    return resumable
-      ? { available: true }
-      : blocked(
-          'The original runtime custody is unavailable. The saved conversation and workspace are retained.',
-        );
-  } catch {
+    return resumable ? { available: true } : blocked(resumeRefusalReason(sessionId));
+  } catch (error) {
+    refuseResume(sessionId, annotateAuthorityFailure(error, 'resume.status'));
     return blocked('The original execution route is unavailable. Retry to check again.');
   }
 }

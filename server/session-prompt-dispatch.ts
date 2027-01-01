@@ -22,6 +22,7 @@ import { effectiveCommandPayload } from './event-store.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { assertOrdinaryContributorControlAllowed } from './ordinary-contributor-execution.js';
 import { createLogger } from './logger.js';
+import { resumeRefusalReason } from './resume-refusal.js';
 import { isOperatorCommandId } from './operator-command-id.js';
 
 const log = createLogger('session-prompts');
@@ -314,7 +315,7 @@ export function createSessionPromptPort(
               : chat.canResumeOwnedLocalResponsesDriver(meta.sessionId, prompt.auth.id);
       if (!mayResume)
         throw new SessionPromptError(
-          'The session needs attention before it can resume. Open the session, then resume its timer.',
+          `The session needs attention before it can resume. ${resumeRefusalReason(meta.sessionId)} Open the session, then resume its timer.`,
           422,
           true,
         );

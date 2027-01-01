@@ -11,6 +11,7 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { readBoundedFile } from './bounded-file-read.js';
+import { currentIdentity } from './volume-identity.js';
 const unavailable = () => Error('Host Codex login unavailable');
 const Auth = z.object({
   auth_mode: z.literal('chatgpt').optional(),
@@ -53,6 +54,16 @@ export function directory(path: string): Identity {
 }
 export function sameIdentity(actual: Identity, expected: Identity): void {
   if (actual.dev !== expected.dev || actual.ino !== expected.ino) throw unavailable();
+}
+/** Durable custody, across a restart that renumbered its volume. */
+export function sameRetainedIdentity(path: string, actual: Identity, retained: Identity): void {
+  sameIdentity(actual, currentIdentity(path, retained));
+}
+export function sameLoginRoot(path: string, retained: Identity): void {
+  sameRetainedIdentity(path, directory(path), retained);
+}
+export function sameLoginAuth(root: string, actual: Identity, retained: Identity): void {
+  sameRetainedIdentity(join(root, 'auth.json'), actual, retained);
 }
 export function readAuth(root: string): {
   bytes: Buffer;

@@ -14,7 +14,6 @@ import {
 import {
   retireOwnedGitWorkspace,
   retireOwnedWorkspace,
-  currentRootIdentity,
   isSameRootAcrossRestart,
   restoreOwnedGitSnapshot,
   restoreWorkspaceArchive,
@@ -100,6 +99,7 @@ import {
   validateRepositoryTaskCheckout,
   type RepositoryTaskCheckout,
 } from './repository-task-checkout.js';
+import { currentIdentity } from './volume-identity.js';
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -1304,10 +1304,13 @@ export class RepositoryWorkspaces {
           const source = record.taskIdentity!.localSource;
           if (
             !source ||
-            !isDeepStrictEqual(await this.hostRootIdentity(source.path), source.root) ||
+            !isDeepStrictEqual(
+              await this.hostRootIdentity(source.path),
+              currentIdentity(source.path, source.root),
+            ) ||
             !isDeepStrictEqual(
               await this.hostRootIdentity(source.commonDirectory),
-              source.commonRoot,
+              currentIdentity(source.commonDirectory, source.commonRoot),
             )
           )
             throw Error('Retained linked repository source identity changed');
@@ -1749,7 +1752,7 @@ export class RepositoryWorkspaces {
       // its identity may follow a restart's device renumbering like a fresh one.
       const info =
         !previous || (previous.state === 'archiving' && !previous.archiveAttempts?.length)
-          ? await currentRootIdentity(path, recorded)
+          ? currentIdentity(path, { dev: recorded.dev, ino: recorded.ino })
           : recorded;
       if (
         kind === 'unused' &&
@@ -2424,7 +2427,8 @@ export class RepositoryWorkspaces {
       !['claimed', 'discarded', 'failed'].includes(record.state)
     ) {
       const info = await lstat(this.source(record));
-      if (info.dev !== proof.sourceIdentity.dev || info.ino !== proof.sourceIdentity.ino)
+      const expected = currentIdentity(this.source(record), proof.sourceIdentity);
+      if (info.dev !== expected.dev || info.ino !== expected.ino)
         throw new Error('Prepared source physical identity changed');
     }
     signal.throwIfAborted();
@@ -3489,7 +3493,12 @@ export class RepositoryWorkspaces {
     return rootIdentitySchema.parse({ dev: info.dev, ino: info.ino });
   }
   private async assertHostRoot(marker: HostTaskReservationMarker) {
-    if (!isDeepStrictEqual(await this.hostRootIdentity(marker.taskRoot), marker.rootIdentity))
+    if (
+      !isDeepStrictEqual(
+        await this.hostRootIdentity(marker.taskRoot),
+        currentIdentity(marker.taskRoot, marker.rootIdentity),
+      )
+    )
       throw new Error('Task workspace root identity changed');
   }
   private async authorizeHostRecord(

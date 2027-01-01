@@ -10,6 +10,8 @@ import {
 import { createHash } from 'node:crypto';
 import { isAbsolute, dirname } from 'node:path';
 import { VertexAdcCustodySchema, type VertexAdcCustodySnapshot } from '@mitzo/protocol';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
+import { currentIdentity } from './volume-identity.js';
 export { VertexAdcCustodySchema, type VertexAdcCustodySnapshot };
 const unavailable = () => new Error('Original Vertex credential authority unavailable');
 function observe(
@@ -130,14 +132,27 @@ export class VertexAdcCustody {
   snapshot() {
     return structuredClone(this.retained);
   }
+  private matches(observed: VertexAdcCustodySnapshot) {
+    const { adc } = this.retained;
+    const parent = { dev: adc.parentDev, ino: adc.parentIno };
+    return (
+      JSON.stringify(observed) ===
+      JSON.stringify({
+        ...this.retained,
+        adc: {
+          ...currentIdentity(adc.path, adc),
+          parentDev: currentIdentity(dirname(adc.path), parent).dev,
+        },
+      })
+    );
+  }
   credentials(env: Readonly<Record<string, string | undefined>>): Record<string, unknown> {
     try {
       let credentials: Record<string, unknown> | undefined;
       const observed = observe(env, (value) => {
         credentials = value;
       });
-      if (JSON.stringify(observed) !== JSON.stringify(this.retained) || !credentials)
-        throw unavailable();
+      if (!this.matches(observed) || !credentials) throw unavailable();
       return structuredClone(credentials);
     } catch {
       throw unavailable();
@@ -145,9 +160,9 @@ export class VertexAdcCustody {
   }
   assertCurrent(env: Readonly<Record<string, string | undefined>>) {
     try {
-      if (JSON.stringify(observe(env)) !== JSON.stringify(this.retained)) throw unavailable();
+      if (!this.matches(observe(env))) throw unavailable();
     } catch {
-      throw unavailable();
+      throw annotateAuthorityFailure(unavailable(), 'vertex.credential_identity');
     }
   }
 }

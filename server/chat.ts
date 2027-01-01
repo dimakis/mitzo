@@ -567,6 +567,7 @@ import {
 } from './session-index.js';
 import { DiskSpaceFloorError, subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
+import { refuseResume } from './resume-refusal.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
   annotateAuthorityFailure,
@@ -4818,8 +4819,8 @@ export function canResumeOwnedLocalCodexDriver(sessionId: string, authSessionId:
       Boolean(native.read(sessionId, meta.accountBinding).threadId) &&
       !native.hasRunningCommand(sessionId, meta.accountBinding)
     );
-  } catch {
-    return false;
+  } catch (error) {
+    return refuseResume(sessionId, error);
   }
 }
 
@@ -7970,8 +7971,8 @@ export function canResumeOwnedLocalResponsesDriver(
         );
       })()
     );
-  } catch {
-    return false;
+  } catch (error) {
+    return refuseResume(sessionId, error);
   }
 }
 export async function continueOwnedLocalResponsesQueue(
