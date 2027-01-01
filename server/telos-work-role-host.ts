@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import type { TelosOrdinaryWorkRoleSetup } from './telos-ordinary-work-role-setup.js';
 import {
   TelosWorkRoleSetupIntentSchema,
@@ -26,8 +27,8 @@ import {
   renderTelosWorkRoleContext,
   type TelosWorkRoleContextSelection,
 } from './telos-work-role-context.js';
-import { TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
-import { TelosArtifactStore } from './telos-artifact-store.js';
+import { type TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
+import type { TelosArtifactStore } from './telos-artifact-store.js';
 import { reviewTelosWorkRoleContext } from './telos-work-role-review.js';
 import { TelosSourceCapture } from './telos-source-capture.js';
 import {
@@ -71,13 +72,13 @@ export function createTelosWorkRoleHost(deps: TelosWorkRoleHostDependencies): {
     if (request.actor.kind !== 'operator' || !request.actor.id.trim())
       throw new TelosWorkError('unauthorized', 'Interactive operator authority required');
     const path = deps.dbPath();
-    const work = new TelosWorkStore(path, {
+    const work = telosStores.work(path, {
       ordinaryConversation: deps.ordinaryConversation,
       sourceConversation: deps.sourceConversation,
     });
     let artifacts: TelosArtifactStore | undefined;
     try {
-      artifacts = new TelosArtifactStore(path);
+      artifacts = telosStores.artifacts(path);
       return await action(work, artifacts);
     } finally {
       artifacts?.close();

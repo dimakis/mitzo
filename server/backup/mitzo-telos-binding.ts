@@ -1,5 +1,6 @@
+import { telosStores } from '../telos-stores.js';
 import type { SQLiteBackupOwner } from '@mitzo/protocol/database-backup';
-import { TelosArtifactStore } from '../telos-artifact-store.js';
+import type { TelosArtifactStore } from '../telos-artifact-store.js';
 import { captureMitzoTelosCore } from './mitzo-telos.js';
 
 /** Trusted host binding only. Constructing it opens no additional database and
@@ -19,7 +20,7 @@ export function bindMitzoTelosCoreCapture(options: {
       const knowledge = await options.knowledge?.();
       // Same canonical owner and configured path as Telos artifact operations.
       // fileMustExist prevents inventing an empty database as successful coverage.
-      telos = new TelosArtifactStore(options.telosPath());
+      telos = telosStores.artifacts(options.telosPath());
       await captureMitzoTelosCore({
         destination,
         owners: { events: options.events, tasks: options.tasks, telos, knowledge },

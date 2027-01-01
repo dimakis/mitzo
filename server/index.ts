@@ -174,7 +174,8 @@ import { WorkflowTemplateStore, seedBuiltInTemplates } from './workflow-template
 import { SignalProcessor } from './signal-processor.js';
 import { TaskOrchestrator } from './task-orchestrator.js';
 import { assertTelosWorkExecutionAuthority } from './telos-work-execution-authority.js';
-import { TelosWorkStore } from './telos-work-store.js';
+import { telosStores } from './telos-stores.js';
+import type { TelosWorkStore } from './telos-work-store.js';
 import { telosDatabasePath } from './telos-database.js';
 import { isValidInternalToken } from './internal-token.js';
 import { startWorkItemsGateway } from './work-items-gateway.js';
@@ -551,7 +552,7 @@ const orchestrator = new TaskOrchestrator({
           events: eventStore,
           tasks: taskStore,
           work: () =>
-            (work ??= new TelosWorkStore(telosDatabasePath(BASE_REPO), {
+            (work ??= telosStores.work(telosDatabasePath(BASE_REPO), {
               ordinaryConversation: (conversationId) =>
                 isAvailableTelosWorkConversation(eventStore.getSession(conversationId)),
             })),

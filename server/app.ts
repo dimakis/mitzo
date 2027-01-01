@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
 import { EVENT_STREAM_RETRY_MS } from './constants.js';
 import { agentMessageRuntime } from './agent-message-runtime.js';
@@ -255,11 +256,11 @@ import type { TelosWorkDelegationScope } from './telos-work-delegation.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import { resolveTelosWorkRolePresentation } from './telos-work-role-presentation.js';
 import { captureTaskToolExecution, type TaskToolExecution } from './task-worker-authority.js';
-import { TelosWorkError, TelosWorkStore } from './telos-work-store.js';
-import { TelosItemStore } from './telos-item-store.js';
+import { TelosWorkError, type TelosWorkStore } from './telos-work-store.js';
+import type { TelosItemStore } from './telos-item-store.js';
 import { sessionRuntimeIdentity } from './telos-work-observation.js';
 import { TelosWorkAdvisorDraft } from './telos-work-advisor-draft.js';
-import { TelosArtifactStore } from './telos-artifact-store.js';
+import type { TelosArtifactStore } from './telos-artifact-store.js';
 import { resolveOrdinaryCodexAgentProfile } from './ordinary-codex-agent-profile.js';
 import { OrdinarySilentPreparationSelectionSchema } from './ordinary-repository-preparation.js';
 import { assertOrdinarySilentPreparationAuthority } from './ordinary-repository-preparation-authority.js';
@@ -2431,7 +2432,7 @@ function resolveTaskContext(req: express.Request): TaskToolExecution | null {
         events: eventStore,
         tasks: taskStore,
         work: () =>
-          (work ??= new TelosWorkStore(telosDatabasePath(), {
+          (work ??= telosStores.work(telosDatabasePath(), {
             ordinaryConversation: (id) =>
               isAvailableTelosWorkConversation(eventStore.getSession(id)),
           })),
@@ -2941,13 +2942,13 @@ async function delegateTelosSlice(request: TelosWorkRoleRequest, explicitOrdinar
 }
 async function saveTelosAdvisorDraft(operation: 'preview' | 'save', request: TelosWorkRoleRequest) {
   request.assertAuthorized();
-  const work = new TelosWorkStore(telosDatabasePath(), {
+  const work = telosStores.work(telosDatabasePath(), {
     ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
     sourceConversation: (id) => isAvailableTelosSourceConversation(eventStore.getSession(id)),
   });
   let artifacts: TelosArtifactStore | undefined;
   try {
-    artifacts = new TelosArtifactStore(telosDatabasePath());
+    artifacts = telosStores.artifacts(telosDatabasePath());
     const owner = new TelosWorkAdvisorDraft({
       events: eventStore,
       work,
@@ -3938,14 +3939,10 @@ app.get('/api/sessions', async (req, res) => {
       if (!operatorId) throw Error('Authenticated conversation navigation required');
       const cached = snapshots.get(id);
       if (cached) return cached;
-      work ??= new TelosWorkStore(
-        telosDatabasePath(),
-        {
-          ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
-        },
-        true,
-      );
-      items ??= new TelosItemStore(telosDatabasePath(), { readOnly: true });
+      work ??= telosStores.workReadOnly(telosDatabasePath(), {
+        ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
+      });
+      items ??= telosStores.items(telosDatabasePath(), { readOnly: true });
       const snapshot = {
         work: work.read(id, { kind: 'operator', id: operatorId }),
         item: items.read(id),
@@ -4761,7 +4758,7 @@ async function readSessionMetadata(req: express.Request<{ id: string }>, res: ex
             events: eventStore,
             tasks: taskStore,
             work: () =>
-              (preparedWork ??= new TelosWorkStore(telosDatabasePath(), {
+              (preparedWork ??= telosStores.work(telosDatabasePath(), {
                 ordinaryConversation: (id) =>
                   isAvailableTelosWorkConversation(eventStore.getSession(id)),
               })),
@@ -6554,7 +6551,7 @@ const seatLedgerView = seatRuntimeViews.ledgerView;
 const seatRetirementPorts = seatRuntimeViews.retirementPorts;
 const seatNeedsYou = seatRuntimeViews.needsYou;
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
-  const artifacts = new TelosArtifactStore(telosDatabasePath());
+  const artifacts = telosStores.artifacts(telosDatabasePath());
   try {
     return artifacts.save(input);
   } finally {

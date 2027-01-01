@@ -1,8 +1,8 @@
+import { telosStores } from './telos-stores.js';
 import { createHash } from 'node:crypto';
 import type { SeatClass, SeatRecord, SeatSnapshotItem } from '@mitzo/protocol';
 import type { TelosCreateFeatureInput } from '@mitzo/protocol';
 import { SeatError, type SeatStore } from './seat-store.js';
-import { TelosItemStore } from './telos-item-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-telos-item');
@@ -148,7 +148,7 @@ export function ensureSeatTelosItem(
 
 /** The host binding: the canonical Telos database at `path`. */
 export function telosSeatItems(path: () => string): SeatTelosItems {
-  const open = (readOnly: boolean) => new TelosItemStore(path(), readOnly ? { readOnly } : {});
+  const open = (readOnly: boolean) => telosStores.items(path(), readOnly ? { readOnly } : {});
   return {
     provision({ sessionId, requestId, profile, feature }) {
       const items = open(false);

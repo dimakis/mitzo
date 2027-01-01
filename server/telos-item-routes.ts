@@ -1,5 +1,6 @@
+import { telosStores } from './telos-stores.js';
 import { Router, type Request } from 'express';
-import { TelosItemStore } from './telos-item-store.js';
+import type { TelosItemStore } from './telos-item-store.js';
 import { TelosGetItemInput, TelosUpdateItemInput } from './telos-item-tools.js';
 
 /** The item store's own refusals as HTTP answers; undefined is an unavailable store. */
@@ -40,7 +41,7 @@ export function createTelosItemRouter(options: {
       }
       let store: TelosItemStore | undefined;
       try {
-        store = new TelosItemStore(options.dbPath());
+        store = telosStores.items(options.dbPath());
         if (operation === 'get') res.json({ ok: true, item: store.read(parsed.data.itemId) });
         else
           res.json({

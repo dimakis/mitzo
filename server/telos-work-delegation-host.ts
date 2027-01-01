@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   TelosStartSliceInputSchema,
@@ -12,8 +13,8 @@ import {
   type TelosWorkDelegationReceipt,
 } from '@mitzo/protocol';
 import { TelosWorkDelegation, type TelosWorkDelegationScope } from './telos-work-delegation.js';
-import { TelosWorkStore, TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
-import { TelosArtifactStore } from './telos-artifact-store.js';
+import { TelosWorkError, type TelosWorkActor } from './telos-work-store.js';
+import type { TelosArtifactStore } from './telos-artifact-store.js';
 import { TelosSourceCapture } from './telos-source-capture.js';
 import { reviewTelosWorkRoleContext } from './telos-work-role-review.js';
 import { captureTelosWorkRolePresentation } from './telos-work-role-presentation.js';
@@ -85,13 +86,13 @@ export function createTelosWorkDelegationHost(deps: TelosWorkDelegationHostDepen
     request.signal.throwIfAborted();
     request.assertAuthorized();
     const actor = structuredClone(request.actor);
-    const work = new TelosWorkStore(deps.dbPath(), {
+    const work = telosStores.work(deps.dbPath(), {
       ordinaryConversation: deps.ordinaryConversation,
       sourceConversation: deps.sourceConversation,
     });
     let artifacts: TelosArtifactStore | undefined;
     try {
-      artifacts = new TelosArtifactStore(deps.dbPath());
+      artifacts = telosStores.artifacts(deps.dbPath());
       const capture = new TelosSourceCapture({
         events: deps.events,
         work,

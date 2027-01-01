@@ -1,5 +1,6 @@
+import { telosStores } from './telos-stores.js';
 import type { EventStore } from './event-store.js';
-import { TelosWorkStore } from './telos-work-store.js';
+import type { TelosWorkStore } from './telos-work-store.js';
 import { telosDatabasePath } from './telos-database.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import { observeWorkAssignment } from './telos-work-observation.js';
@@ -31,11 +32,9 @@ export function observeTelosSessionCoordination(
     selectedRole = selected.role;
     const reader =
       owner ??
-      (work = new TelosWorkStore(
-        telosDatabasePath(),
-        { ordinaryConversation: (id) => isAvailableTelosWorkConversation(events.getSession(id)) },
-        true,
-      ));
+      (work = telosStores.workReadOnly(telosDatabasePath(), {
+        ordinaryConversation: (id) => isAvailableTelosWorkConversation(events.getSession(id)),
+      }));
     const scope = reader.readConversationCoordination(selected.itemId, conversationId);
     const assignment = scope.item.assignments.find((a) => a.role === selected.role);
     const current = assignment?.conversation.conversationId === conversationId;

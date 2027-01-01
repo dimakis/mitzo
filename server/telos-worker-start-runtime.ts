@@ -1,3 +1,4 @@
+import { telosStores } from './telos-stores.js';
 import { isDeepStrictEqual } from 'node:util';
 import { checkSkillPolicy } from '@mitzo/harness';
 import type {
@@ -12,7 +13,6 @@ import {
 } from './native-host-tool-operator.js';
 import { agentToolAllowed, agentToolPolicyName } from './agent-tool-selection.js';
 import { createTelosWorkerStarter, type TelosWorkerStartAuthority } from './telos-worker-start.js';
-import { TelosWorkStore } from './telos-work-store.js';
 import { isAvailableTelosWorkConversation } from './telos-work-conversation.js';
 import type { TelosWorkRoleRequest } from './telos-work-routes.js';
 import type { TaskStore } from './task-store.js';
@@ -92,7 +92,7 @@ export async function startAllocatedTelosWorker(
   };
   authority.assertCurrent();
   const tasks = deps.tasks;
-  const work = new TelosWorkStore(deps.dbPath(), {
+  const work = telosStores.work(deps.dbPath(), {
     ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
   });
   try {

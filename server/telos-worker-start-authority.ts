@@ -1,9 +1,9 @@
+import { telosStores } from './telos-stores.js';
 import { isDeepStrictEqual } from 'node:util';
 import { TelosWorkDelegationReceiptSchema, type TelosWorkDelegationReceipt } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import type { OrdinaryFirstCommandAuthority } from './ordinary-first-command-authority.js';
 import { assertOrdinarySynchronousFence } from './ordinary-turn-lifecycle.js';
-import { TelosWorkStore } from './telos-work-store.js';
 import { isAvailableTelosWorkConversation } from './telos-work-conversation.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import { createLogger } from './logger.js';
@@ -33,7 +33,7 @@ export function captureTelosWorkerFirstCommandAuthority(deps: {
         source?.accountBinding ?? undefined,
       );
       if (role?.role !== 'lead') throw Error('Original retained lead role required');
-      const work = TelosWorkStore.openReadOnly(deps.databasePath(), {
+      const work = telosStores.workReadOnly(deps.databasePath(), {
         ordinaryConversation: (id) => isAvailableTelosWorkConversation(deps.events.getSession(id)),
       });
       let failure: { cause: unknown } | undefined;
