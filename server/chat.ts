@@ -567,7 +567,7 @@ import {
 } from './session-index.js';
 import { DiskSpaceFloorError, subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
-import { refuseResume } from './resume-refusal.js';
+import { checkResume } from './resume-refusal.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
   annotateAuthorityFailure,
@@ -4792,7 +4792,7 @@ export function hasOwnedLocalCodexDriver(sessionId: string): boolean {
 
 /** Capability to request a guarded resume, never a provider readiness claim. */
 export function canResumeOwnedLocalCodexDriver(sessionId: string, authSessionId: string): boolean {
-  try {
+  return checkResume(sessionId, () => {
     if (eventStore.getLatestEvent(sessionId, 'adviser_task_scope')) return false;
     if (
       !hasPersistentRevocationAuthority() ||
@@ -4819,9 +4819,7 @@ export function canResumeOwnedLocalCodexDriver(sessionId: string, authSessionId:
       Boolean(native.read(sessionId, meta.accountBinding).threadId) &&
       !native.hasRunningCommand(sessionId, meta.accountBinding)
     );
-  } catch (error) {
-    return refuseResume(sessionId, error);
-  }
+  });
 }
 
 /** Existing live owner only. The middleware-retained operator binding supplies
@@ -7917,7 +7915,7 @@ export function canResumeOwnedLocalResponsesDriver(
   sessionId: string,
   authSessionId: string,
 ): boolean {
-  try {
+  return checkResume(sessionId, () => {
     if (!hasPersistentRevocationAuthority()) return false;
     const meta = eventStore.getSession(sessionId),
       runtime = eventStore.getSessionRuntimeBinding(sessionId);
@@ -7971,9 +7969,7 @@ export function canResumeOwnedLocalResponsesDriver(
         );
       })()
     );
-  } catch (error) {
-    return refuseResume(sessionId, error);
-  }
+  });
 }
 export async function continueOwnedLocalResponsesQueue(
   sessionId: string,

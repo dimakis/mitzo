@@ -93,15 +93,24 @@ async function offlineSignIn() {
 }
 type Peer = { events: AsyncQueue<Record<string, unknown>>; inputs: SDKUserMessage[] };
 /** A chat whose first turn completed while the volume had its earlier number. */
-async function chatBeforeRestart({ personal, linked }: { personal: boolean; linked: boolean }) {
+async function chatBeforeRestart({
+  personal,
+  linked,
+  prepared = linked,
+}: {
+  personal: boolean;
+  linked: boolean;
+  prepared?: boolean;
+}) {
   setDeviceShift(() => 0);
   await offlineSignIn();
   const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
   const f = await ownedVertexRuntimeFixture(cleanups, {
     personal,
     chatRoute: true,
+    localRepository: linked,
     // The prepared proof digests the credential identity, device included.
-    ...(linked ? { localRepository: true, ordinaryPreparation: true } : {}),
+    ordinaryPreparation: prepared,
   });
   vi.stubEnv('WORKTREE_ENABLED', 'false');
   vi.stubGlobal(
@@ -233,7 +242,7 @@ async function chatBeforeRestart({ personal, linked }: { personal: boolean; link
       const installation = await offlineSignIn();
       vi.spyOn(installation, 'executable').mockReturnValue(f.personalExecutable);
       const { RepositoryWorkspaces } = await import('../repository-workspaces.js');
-      const authority = linked
+      const authority = prepared
         ? await import('../ordinary-repository-preparation-authority.js')
         : undefined;
       const { bindAgentLibraryTransport } = await import('../agent-library-transport.js');
@@ -249,6 +258,8 @@ async function chatBeforeRestart({ personal, linked }: { personal: boolean; link
 it.each([
   ['Personal Claude in a linked worktree', { personal: true, linked: true }],
   ['Personal Claude in a self-contained checkout', { personal: true, linked: false }],
+  ['Personal Claude in a prepared GitHub clone', { personal: true, linked: false, prepared: true }],
+  ['Vertex Claude in a prepared GitHub clone', { personal: false, linked: false, prepared: true }],
   ['Vertex Claude in a linked worktree', { personal: false, linked: true }],
   ['Vertex Claude in a self-contained checkout', { personal: false, linked: false }],
 ] as const)(

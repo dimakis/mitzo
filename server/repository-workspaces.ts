@@ -2408,6 +2408,8 @@ export class RepositoryWorkspaces {
       )
     )
       throw new Error('Ordinary preparation account changed');
+    // Cloned and linked sources both saved `sourceIdentity` before they became
+    // ready (required above), so its device number renumbers the credential proof.
     await this.deps.ordinaryPreparation.assert(
       proof,
       binding,

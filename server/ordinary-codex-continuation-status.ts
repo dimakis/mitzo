@@ -27,7 +27,7 @@ import {
   ownedOpenShellCodexContinuationTarget,
 } from './ordinary-openshell-codex-entry.js';
 import { loadAccountProfiles } from './account-profiles.js';
-import { refuseResume, resumeRefusalReason } from './resume-refusal.js';
+import { acceptResume, refuseResume, resumeRefusalReason } from './resume-refusal.js';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import {
   loadOrdinaryLocalCodexTarget,
@@ -50,6 +50,7 @@ export function ordinaryCodexContinuationStatus(
   authSessionId?: string,
 ): { available: boolean; reason?: string } {
   const blocked = (reason: string) => ({ available: false, reason });
+  const available = () => ({ available: acceptResume(sessionId) });
   try {
     const meta = eventStore.getSession(sessionId);
     const binding = eventStore.getSessionRuntimeBinding(sessionId);
@@ -127,7 +128,7 @@ export function ordinaryCodexContinuationStatus(
     // and the same login continues. The chat may read this only once per
     // command, so a startup-only refusal would persist for the whole turn.
     // Every later command is still requalified at its own admission.
-    if (startupInFlight) return { available: true };
+    if (startupInFlight) return available();
     const profiles = loadAccountProfiles();
     let resolved;
     const request = {
@@ -215,7 +216,7 @@ export function ordinaryCodexContinuationStatus(
         ? ordinaryOperatorOwnsConversation(live.ordinaryRuntimeOwner?.authSessionId, authSessionId)
         : live.ordinaryRuntimeOwner?.authSessionId === authSessionId) &&
         live.ordinaryRuntimeOwner?.location === location
-        ? { available: true }
+        ? available()
         : blocked('This conversation belongs to another login.');
     const executionPhase =
       binding.harness.implementation === 'claude-sdk' &&
@@ -238,7 +239,7 @@ export function ordinaryCodexContinuationStatus(
             ? canResumeOwnedLocalResponsesDriver(sessionId, authSessionId)
             : canResumeOwnedLocalCodexDriver(sessionId, authSessionId)
         : canResumeOwnedOpenShellCodexDriver(sessionId, authSessionId);
-    return resumable ? { available: true } : blocked(resumeRefusalReason(sessionId));
+    return resumable ? available() : blocked(resumeRefusalReason(sessionId));
   } catch (error) {
     refuseResume(sessionId, annotateAuthorityFailure(error, 'resume.status'));
     return blocked('The original execution route is unavailable. Retry to check again.');

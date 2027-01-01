@@ -60,7 +60,7 @@ export async function ownedVertexRuntimeFixture(
     runtimeContractRevision: ordinaryLocalVertexContractRevision(),
   };
   await writeFile(targetPath, JSON.stringify(target), { mode: 0o600 });
-  if (options.localRepository) {
+  if (options.localRepository || options.ordinaryPreparation) {
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_ENABLED', '1');
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_TARGET_FILE', targetPath);
   }
@@ -259,32 +259,41 @@ export async function ownedVertexRuntimeFixture(
   };
   const workspace = openWorkspace();
   const signal = new AbortController();
+  const runtimeSelection = {
+    runOn: 'local' as const,
+    runtime: {
+      account: {
+        accountId: binding.accountId,
+        provider: options.anthropicApi
+          ? ('anthropic-api' as const)
+          : options.personal
+            ? ('anthropic-claude' as const)
+            : ('anthropic-vertex' as const),
+        profileRevision: binding.profileRevision,
+      },
+      harness: 'claude-sdk' as const,
+      targetId: 'local-mac',
+    },
+  };
   const prepared = options.localRepository
     ? await workspace.selectLocalRepository(
         binding,
         'primary',
-        {
-          runOn: 'local',
-          runtime: {
-            account: {
-              accountId: binding.accountId,
-              provider: options.anthropicApi
-                ? 'anthropic-api'
-                : options.personal
-                  ? 'anthropic-claude'
-                  : 'anthropic-vertex',
-              profileRevision: binding.profileRevision,
-            },
-            harness: 'claude-sdk',
-            targetId: 'local-mac',
-          },
-        },
+        runtimeSelection,
         signal.signal,
         randomUUID(),
         'HEAD',
       )
     : await workspace.prepare(
-        (await workspace.preview(binding, 'fixture-github', 'example/repo', signal.signal)).id,
+        (
+          await workspace.preview(
+            binding,
+            'fixture-github',
+            'example/repo',
+            signal.signal,
+            options.ordinaryPreparation ? runtimeSelection : undefined,
+          )
+        ).id,
         binding,
         signal.signal,
       );
