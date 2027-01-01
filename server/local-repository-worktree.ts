@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { detectDefaultBranch, fetchWorktreeBase } from './worktree.js';
 import { readOnlyGitExecutable, readOnlyGitExecutableAsync } from './read-only-git.js';
 import { SessionRuntimeError } from './session-runtime-error.js';
+import { currentIdentity } from './volume-identity.js';
 
 const unavailable = () => Error('Original local repository is unavailable');
 const gitArgs = (cwd: string, args: string[]) => [
@@ -188,8 +189,11 @@ export function assertLocalRepository(
 ) {
   if (
     configured !== source.path ||
-    !isDeepStrictEqual(directory(source.path), source.root) ||
-    !isDeepStrictEqual(directory(source.commonDirectory), source.commonRoot)
+    !isDeepStrictEqual(directory(source.path), currentIdentity(source.path, source.root)) ||
+    !isDeepStrictEqual(
+      directory(source.commonDirectory),
+      currentIdentity(source.commonDirectory, source.commonRoot),
+    )
   )
     throw unavailable();
   const output = git(

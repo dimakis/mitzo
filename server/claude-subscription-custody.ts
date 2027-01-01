@@ -6,6 +6,8 @@ import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { createLogger } from './logger.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
+import { currentIdentity } from './volume-identity.js';
 import { z } from 'zod';
 import {
   ClaudeSubscriptionCustodySchema,
@@ -229,6 +231,13 @@ async function signedInAccount(path: string): Promise<string | null> {
     return neverMatches('unreadable');
   }
 }
+function configIdentity(path: string) {
+  try {
+    return identity(path, true);
+  } catch (error) {
+    throw annotateAuthorityFailure(error, 'claude.config_identity');
+  }
+}
 function configured(env: Readonly<NodeJS.ProcessEnv>) {
   if (
     !env.CLAUDE_CONFIG_DIR ||
@@ -244,7 +253,7 @@ function configured(env: Readonly<NodeJS.ProcessEnv>) {
   return {
     email: env.MITZO_CLAUDE_EXPECTED_EMAIL,
     planType: env.MITZO_CLAUDE_EXPECTED_PLAN,
-    config: identity(env.CLAUDE_CONFIG_DIR, true),
+    config: configIdentity(env.CLAUDE_CONFIG_DIR),
   };
 }
 const Status = z.object({
@@ -301,18 +310,21 @@ export class ClaudeSubscriptionCustody {
     return structuredClone(this.retained);
   }
   assertCurrent(env: Readonly<NodeJS.ProcessEnv>) {
-    const selected = configured(env);
-    if (
-      JSON.stringify(selected) !==
-        JSON.stringify({
-          email: this.retained.email,
-          planType: this.retained.planType,
-          config: this.retained.config,
-        }) ||
-      JSON.stringify(identity(this.retained.executable.path, false)) !==
-        JSON.stringify(this.retained.executable)
-    )
-      throw unavailable();
+    const { email, planType, config, executable } = this.retained;
+    let check = 'claude.account_identity';
+    const same = (current: unknown, retained: unknown) => {
+      if (JSON.stringify(current) !== JSON.stringify(retained)) throw unavailable();
+    };
+    try {
+      const selected = configured(env);
+      same([selected.email, selected.planType], [email, planType]);
+      check = 'claude.config_identity';
+      same(selected.config, currentIdentity(config.path, config));
+      check = 'claude.executable_identity';
+      same(identity(executable.path, false), currentIdentity(executable.path, executable));
+    } catch (error) {
+      throw annotateAuthorityFailure(error, check);
+    }
   }
   /** A cheap stamp of the sign-in state Claude keeps in the config directory:
    * the signed-in account recorded in `.claude.json` (`oauthAccount`), and

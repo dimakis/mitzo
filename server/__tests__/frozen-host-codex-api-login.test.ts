@@ -190,6 +190,34 @@ it('retains a private API login and resumes its exact billing account and physic
   await expect(resumed.assertCurrent()).rejects.toThrow('API Codex login unavailable');
   expect(f.rpc.close).toHaveBeenCalled();
 });
+it('reopens a private API login recorded under its volume’s earlier device number', async () => {
+  const f = fixture(),
+    signal = new AbortController().signal;
+  const login = await FrozenHostCodexApiLogin.capture(binding, {
+    privateRoot: f.root,
+    bootstrapId: 'a'.repeat(64),
+    authority: f.authority,
+    signal,
+  });
+  const lease = await login.connect(f.launch);
+  const { homeRoot, homeAuth, ...saved } = login.custodySnapshot();
+  lease.close();
+  const recorded = {
+    ...saved,
+    homeRoot: { ...homeRoot, dev: homeRoot.dev + 1 },
+    homeAuth: { ...homeAuth, dev: homeAuth.dev + 1 },
+  };
+  const reopened = await FrozenHostCodexApiLogin.reopen(binding, recorded, f.authority, signal);
+  expect(reopened.custodySnapshot()).toEqual(recorded);
+  await expect(
+    FrozenHostCodexApiLogin.reopen(
+      binding,
+      { ...recorded, homeAuth: { ...recorded.homeAuth, ino: homeAuth.ino + 1 } },
+      f.authority,
+      signal,
+    ),
+  ).rejects.toThrow('API Codex login unavailable');
+});
 it('refuses account substitution, replaced private auth and loss of the original key authority', async () => {
   const f = fixture(),
     controller = new AbortController();

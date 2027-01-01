@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import type { RepositoryTaskCheckout } from './repository-task-checkout.js';
+import { currentIdentity } from './volume-identity.js';
 import type { LocalRepositoryReadAccess } from './local-repository-read-access.js';
 import { inspectLocalRepositoryGitMetadata } from './local-repository-git-inspection.js';
 import { freezePendingHostTaskData } from './pending-host-task.js';
@@ -13,6 +14,24 @@ const unavailable = () => Error('Qualified repository task custody unavailable')
 const equal = (actual: { dev: string; ino: string }, expected: { dev: number; ino: number }) =>
   actual.dev === String(expected.dev) && actual.ino === String(expected.ino);
 
+/** The task on its volume's current device number, proved by the task root
+ * alone. The source and shared Git paths recorded on that volume follow it here
+ * without a host probe; the authorized reader still compares what it observes. */
+function currentPreparedTask(recorded: Readonly<RepositoryTaskCheckout>): RepositoryTaskCheckout {
+  const task = structuredClone(recorded);
+  const { dev } = currentIdentity(task.directory, task.root);
+  const { localSource, linkedGit } = task;
+  for (const identity of [
+    task.git,
+    localSource?.root,
+    localSource?.commonRoot,
+    linkedGit?.identity,
+    task.root,
+  ])
+    if (identity?.dev === recorded.root.dev) identity.dev = dev;
+  return task;
+}
+
 /** Mechanism only, never custody or read authority. The actual native owner
  * supplies a fresh anchored access and independently asserts persisted adoption.
  * Validate stable topology, not creation index/ref/log identities or hashes, so
@@ -22,7 +41,7 @@ export async function assertPreparedRepositoryTaskTopology(
   input: Readonly<RepositoryTaskCheckout>,
   sourceGitDirectory: string,
 ): Promise<void> {
-  const task = structuredClone(input),
+  const task = currentPreparedTask(input),
     source = task.localSource,
     linked = task.linkedGit;
   if (access.canAssertPreparedTaskTopology) {
@@ -229,7 +248,7 @@ export class PreparedRepositoryWorkspaceOwner {
   }
   private currentTask(cwd: string) {
     const record = this.get(),
-      task = record.taskIdentity!,
+      task = currentPreparedTask(record.taskIdentity!),
       source = task.localSource,
       linked = task.linkedGit;
     if (cwd !== record.directory || !source) throw unavailable();

@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, chmodSync, rmSync, renameSync, realpathSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VertexAdcCustody } from '../ordinary-local-vertex-custody.js';
+import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
 function fixture() {
@@ -128,4 +129,29 @@ it('pins selected ADC quota bytes across reopen and refuses quota-only billing c
     }),
   );
   expect(() => VertexAdcCustody.reopen(custody.snapshot(), env)).toThrow();
+});
+
+it('names changed settings and a changed credential file as different failed checks', () => {
+  const { adc, env } = fixture();
+  const custody = VertexAdcCustody.capture(env);
+  const failedCheck = (current: Record<string, string | undefined>) => {
+    try {
+      custody.assertCurrent(current);
+    } catch (error) {
+      return runtimeFailureDiagnostics(error).failedCheck;
+    }
+  };
+  expect(failedCheck(env)).toBeUndefined();
+  for (const changed of [
+    { ANTHROPIC_VERTEX_PROJECT_ID: 'different' },
+    { CLOUD_ML_REGION: 'different' },
+    { CLOUD_ML_REGION: undefined },
+    { GOOGLE_CLOUD_PROJECT: 'different' },
+    { GOOGLE_APPLICATION_CREDENTIALS: `${adc}.other` },
+  ])
+    expect(failedCheck({ ...env, ...changed })).toBe('vertex.configuration');
+  chmodSync(adc, 0o644);
+  expect(failedCheck(env)).toBe('vertex.credential_identity');
+  rmSync(adc);
+  expect(failedCheck(env)).toBe('vertex.credential_identity');
 });
