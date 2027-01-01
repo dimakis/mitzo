@@ -333,12 +333,16 @@ it('completes only an exact zero-delivery idle handoff while legacy native recov
     /persistent maintenance identity/,
   );
 
-  // A later release may add a column. Its unset value is not a changed command;
-  // a value in it, or any change to a captured field, still refuses startup.
+  // A later release may add columns. Their defaults are not a changed command;
+  // another value, or any change to a captured field, still refuses startup.
   db.exec('ALTER TABLE send_commands ADD COLUMN added_by_later_release TEXT');
+  db.exec('ALTER TABLE send_commands ADD COLUMN added_flag INTEGER NOT NULL DEFAULT 0');
+  db.exec("ALTER TABLE send_commands ADD COLUMN added_label TEXT NOT NULL DEFAULT 'none'");
   expect(validateMaintenanceBootstrap(volumes)).toEqual(plan);
   for (const [column, original] of [
     ['added_by_later_release', null],
+    ['added_flag', 0],
+    ['added_label', 'none'],
     ['payload', 'original'],
   ] as const) {
     const write = db.prepare(

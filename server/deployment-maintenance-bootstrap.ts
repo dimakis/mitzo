@@ -30,18 +30,37 @@ import {
 } from './deployment-maintenance-identity.js';
 
 /** Captured commands hash every column their release had. A later release may add
- * columns, so each captured field must be unchanged and each added one unset. */
-function retainsCapturedCommand(captured: object, current: Record<string, unknown> | undefined) {
+ * columns, so each captured field must be unchanged and each added one must still
+ * hold its schema default, which is what existing rows receive. */
+function retainsCapturedCommand(
+  db: Database.Database,
+  captured: { client_msg_id: string },
+): boolean {
+  const current = db
+    .prepare('SELECT * FROM send_commands WHERE client_msg_id=?')
+    .get(captured.client_msg_id) as Record<string, unknown> | undefined;
   if (!current) return false;
-  const fields = Object.entries(captured);
-  return (
-    fields.every(
+  if (
+    !Object.entries(captured).every(
       ([column, value]) => Object.hasOwn(current, column) && current[column] === value,
-    ) &&
-    Object.entries(current).every(
-      ([column, value]) => Object.hasOwn(captured, column) || value === null,
     )
-  );
+  )
+    return false;
+  const columns = db.pragma('table_info(send_commands)') as Array<{
+    name: string;
+    dflt_value: string | null;
+  }>;
+  return columns
+    .filter((column) => !Object.hasOwn(captured, column.name))
+    .every(
+      // SQLite reports a default as the SQL expression text from our own schema.
+      ({ name, dflt_value }) =>
+        current[name] ===
+        db
+          .prepare(`SELECT ${dflt_value ?? 'NULL'}`)
+          .pluck()
+          .get(),
+    );
 }
 
 /** Historical acceptance evidence, never a renewal of the captured actor or a
@@ -158,12 +177,7 @@ export function assertMaintenanceBootstrap(
         command.session_id !== item.session_id ||
         !hash ||
         maintenanceFingerprint(command) !== hash ||
-        !retainsCapturedCommand(
-          command,
-          db
-            .prepare('SELECT * FROM send_commands WHERE client_msg_id=?')
-            .get(command.client_msg_id) as Record<string, unknown> | undefined,
-        )
+        !retainsCapturedCommand(db, command)
       )
         deny();
       expected.delete(command.client_msg_id);
