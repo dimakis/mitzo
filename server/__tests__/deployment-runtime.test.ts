@@ -333,6 +333,23 @@ it('completes only an exact zero-delivery idle handoff while legacy native recov
     /persistent maintenance identity/,
   );
 
+  // A later release may add a column. Its unset value is not a changed command;
+  // a value in it, or any change to a captured field, still refuses startup.
+  db.exec('ALTER TABLE send_commands ADD COLUMN added_by_later_release TEXT');
+  expect(validateMaintenanceBootstrap(volumes)).toEqual(plan);
+  for (const [column, original] of [
+    ['added_by_later_release', null],
+    ['payload', 'original'],
+  ] as const) {
+    const write = db.prepare(
+      `UPDATE send_commands SET ${column}=? WHERE client_msg_id='uncertain'`,
+    );
+    write.run('changed');
+    expect(() => validateMaintenanceBootstrap(volumes)).toThrow(/Reviewed maintenance adoption/);
+    write.run(original);
+  }
+  expect(validateMaintenanceBootstrap(volumes)).toEqual(plan);
+
   // Even if macOS later reuses the original dev number, losing the bound
   // record must fail closed. The original requirement bytes remain retained.
   const marker = join(privateRoot, 'deployment/required-handoff.json');

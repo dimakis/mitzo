@@ -29,6 +29,21 @@ import {
   readMaintenanceVolumeUuids,
 } from './deployment-maintenance-identity.js';
 
+/** Captured commands hash every column their release had. A later release may add
+ * columns, so each captured field must be unchanged and each added one unset. */
+function retainsCapturedCommand(captured: object, current: Record<string, unknown> | undefined) {
+  if (!current) return false;
+  const fields = Object.entries(captured);
+  return (
+    fields.every(
+      ([column, value]) => Object.hasOwn(current, column) && current[column] === value,
+    ) &&
+    Object.entries(current).every(
+      ([column, value]) => Object.hasOwn(captured, column) || value === null,
+    )
+  );
+}
+
 /** Historical acceptance evidence, never a renewal of the captured actor or a
  * grant to resume. The normal deployment API must still authorize delivery. */
 export function assertMaintenanceBootstrap(
@@ -143,11 +158,12 @@ export function assertMaintenanceBootstrap(
         command.session_id !== item.session_id ||
         !hash ||
         maintenanceFingerprint(command) !== hash ||
-        maintenanceFingerprint(
+        !retainsCapturedCommand(
+          command,
           db
             .prepare('SELECT * FROM send_commands WHERE client_msg_id=?')
-            .get(command.client_msg_id),
-        ) !== hash
+            .get(command.client_msg_id) as Record<string, unknown> | undefined,
+        )
       )
         deny();
       expected.delete(command.client_msg_id);
