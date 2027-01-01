@@ -22,6 +22,7 @@ import {
 } from './native-notification-action.js';
 import type { NotificationResponseReceipt } from './notification-response-receipts.js';
 import { ROW_FINGERPRINT_PREFIX, rowFingerprint } from './notification-store.js';
+import { SEAT_AUTHORITY_ITEM_PREFIX } from './seat-authority.js';
 import { createLogger } from './logger.js';
 const log = createLogger('notification-response');
 const responseBody = z
@@ -130,9 +131,13 @@ export function notificationRouter(center: NotificationCenter): Router {
     const parsed = dismissBody.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid dismissal' });
     const { itemId, fingerprint } = parsed.data;
-    // Disk items (low, then below the floor) show live state, carry no
-    // fingerprint and clear by themselves.
-    if (itemId === DISK_FLOOR_ITEM_ID || itemId === DISK_LOW_ITEM_ID)
+    // Disk items (low, then below the floor) and the seat sign-in item show
+    // live state, carry no fingerprint and clear by themselves.
+    if (
+      itemId === DISK_FLOOR_ITEM_ID ||
+      itemId === DISK_LOW_ITEM_ID ||
+      itemId.startsWith(SEAT_AUTHORITY_ITEM_PREFIX)
+    )
       return res
         .status(400)
         .json({ error: 'This item cannot be dismissed', code: 'not_dismissable' });

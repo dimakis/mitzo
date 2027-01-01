@@ -115,6 +115,9 @@ export function seatAuthorityTimeLeft(ms: number): string {
   return `${Math.floor(minutes / 60)} h`;
 }
 
+/** Needs you id prefix of the item below; the dismiss route refuses it. */
+export const SEAT_AUTHORITY_ITEM_PREFIX = 'seat-authority:';
+
 /**
  * Needs you: one item when seat automation (rotation and check-ins) is about
  * to stop, or has stopped, because no newer operator login exists. Derived at
@@ -138,7 +141,7 @@ export function seatAuthorityItems(input: {
     href: `/chat/${encodeURIComponent(term.chatId)}`,
   };
   const base = {
-    id: `seat-authority:${seatId}`,
+    id: `${SEAT_AUTHORITY_ITEM_PREFIX}${seatId}`,
     kind: 'seat_authority' as const,
     relation: 'seat' as const,
     chat,

@@ -691,7 +691,7 @@ export interface NeedsYouItem {
   detail: string;
   /** Dismiss identity: a digest of what the item says (`row:` prefixed for a
    * notification row), so a dismissed item shows again when it changes.
-   * Absent for the disk item, which cannot be dismissed. */
+   * Absent for disk and seat_authority items, which cannot be dismissed. */
   fingerprint?: string;
   /** seat: a seat term chat; worker: a chat in the Workers ledger; unlinked: anything else. */
   relation: 'seat' | 'worker' | 'unlinked';

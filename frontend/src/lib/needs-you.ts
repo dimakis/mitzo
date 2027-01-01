@@ -36,7 +36,7 @@ export interface NeedsYouEntry {
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
-  /** Dismiss identity (NeedsYouItem.fingerprint); absent when it cannot be dismissed (disk). */
+  /** Dismiss identity (NeedsYouItem.fingerprint); absent when it cannot be dismissed. */
   fingerprint?: string;
 }
 

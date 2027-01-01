@@ -346,7 +346,13 @@ export function needsYouView(input: {
         now,
       ),
     )
-    .concat(seatItems.map((item) => ({ ...item, fingerprint: derivedFingerprint(item) })))
+    .concat(
+      // The seat sign-in item shows live state (its time left) and clears by
+      // itself, so like the disk item it has no dismiss identity.
+      seatItems.map((item) =>
+        item.kind === 'seat_authority' ? item : { ...item, fingerprint: derivedFingerprint(item) },
+      ),
+    )
     .filter((item) => {
       const stored = dismissed.get(item.id);
       if (stored === undefined) return true;

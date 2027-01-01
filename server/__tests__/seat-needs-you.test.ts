@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { PermissionRequest } from '@mitzo/protocol';
 import { NotificationStore } from '../notification-store.js';
 import { SeatStore } from '../seat-store.js';
+import { seatAuthorityItems } from '../seat-authority.js';
 import { needsYouView } from '../seat-needs-you.js';
 
 let dir: string;
@@ -457,6 +458,25 @@ it('hides dismissed items until a derived item changes; the disk item has no dis
   });
   detail = '#102 Fix the lane, #103 Docs.';
   expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
+});
+
+// Its time left (or, once stopped, its start) changes between reads, so a
+// dismissal could never hold: it offers none and clears on the next sign-in.
+it.each([
+  ['stopped', null],
+  ['ending in 90 minutes', { id: 'login-1', expiresAt: NOW + 90 * 60_000 }],
+])('offers no dismissal for seat sign-in %s', (_state, auth) => {
+  const { items } = needsYouView({
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => undefined, store: notifications },
+    sessionTitle: () => undefined,
+    authorityItems: (now) =>
+      seatAuthorityItems({ seats, seatId: 'cos', now, resolve: () => ({ consented: true, auth }) }),
+    now: NOW,
+  });
+  expect(items.map((item) => item.id)).toEqual(['seat-authority:cos']);
+  expect(items[0]!.fingerprint).toBeUndefined();
 });
 
 // 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.

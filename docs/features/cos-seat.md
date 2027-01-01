@@ -446,9 +446,10 @@ request shows again; a rewrite that only moves the file's date does not. For a
 derived item (orphaned or merge-ready PRs, held worker, timers) it is a digest
 of kind, title, detail and occurrence start (`createdAt`), so it shows again
 when it changes or recurs. A disk item (low, or below the floor) has none
-and is refused: it shows live state and clears by itself. Dismissing a
-row that changed after it was shown is refused (409 `item_changed`), so a stale
-tab never hides text it did not show.
+and is refused: it shows live state and clears by itself. The seat sign-in item
+(`seat_authority`) is the same: its time left changes on every read, and signing
+in clears it. Dismissing a row that changed after it was shown is refused (409
+`item_changed`), so a stale tab never hides text it did not show.
 
 A dismissal lives only while it hides something. A row's is dropped when the
 row leaves Needs you (resolved, archived, deleted), changes, or is renewed (reopened,
