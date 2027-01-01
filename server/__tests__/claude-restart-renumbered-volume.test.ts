@@ -111,6 +111,7 @@ async function chatBeforeRestart({
     localRepository: linked,
     // The prepared proof digests the credential identity, device included.
     ordinaryPreparation: prepared,
+    preparedClone: prepared && !linked,
   });
   vi.stubEnv('WORKTREE_ENABLED', 'false');
   vi.stubGlobal(

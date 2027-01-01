@@ -28,6 +28,8 @@ export async function ownedVertexRuntimeFixture(
     dual?: boolean;
     ordinaryPreparation?: boolean;
     localRepository?: boolean;
+    /** Prepare the cloned repository for its runtime, as GitHub chats do. */
+    preparedClone?: boolean;
     personal?: boolean;
     anthropicApi?: boolean;
     modelIds?: readonly [string, string];
@@ -60,7 +62,7 @@ export async function ownedVertexRuntimeFixture(
     runtimeContractRevision: ordinaryLocalVertexContractRevision(),
   };
   await writeFile(targetPath, JSON.stringify(target), { mode: 0o600 });
-  if (options.localRepository || options.ordinaryPreparation) {
+  if (options.localRepository || options.preparedClone) {
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_ENABLED', '1');
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_TARGET_FILE', targetPath);
   }
@@ -291,7 +293,7 @@ export async function ownedVertexRuntimeFixture(
             'fixture-github',
             'example/repo',
             signal.signal,
-            options.ordinaryPreparation ? runtimeSelection : undefined,
+            options.preparedClone ? runtimeSelection : undefined,
           )
         ).id,
         binding,
