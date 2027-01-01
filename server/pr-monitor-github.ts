@@ -194,8 +194,9 @@ export function createPrMonitorGitHubReader(options: {
           per_page: String(BATCH_COMMITS),
         });
         const commits = await get(`${root}/commits?${query}`);
-        if (commits.status !== 200) return commits;
-        batchCommit = batchLanding(commits.data, p.number, p.head.sha);
+        // The PR itself was just readable, so 404 means its base branch is gone.
+        if (commits.status !== 200 && commits.status !== 404) return commits;
+        if (commits.status === 200) batchCommit = batchLanding(commits.data, p.number, p.head.sha);
       }
       return {
         ...response,

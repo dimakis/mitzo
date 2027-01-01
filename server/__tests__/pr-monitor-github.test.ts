@@ -150,6 +150,11 @@ it('reports a PR that landed inside a batch as merged, from the base branch alon
   }
   // An unread base branch is not evidence that the PR was dropped.
   expect((await read([], closed, 502)).result.status).toBe(502);
+  // A deleted base branch is: the PR was readable a moment ago.
+  expect((await read([], closed, 404)).result).toMatchObject({
+    status: 200,
+    data: { state: 'closed' },
+  });
   // An open or an ordinarily merged PR costs no further read.
   for (const pull of [
     { ...closed, state: 'open', closed_at: null },
