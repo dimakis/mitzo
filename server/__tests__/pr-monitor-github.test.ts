@@ -23,6 +23,7 @@ const request = (resource: PrMonitorReadRequest['resource']): PrMonitorReadReque
   page: 1,
   headSha: head,
   verifyPrincipal: resource === 'pr',
+  wakeWaiting: false,
   maxItems: 100,
   maxBytes: 1048576,
   signal: new AbortController().signal,

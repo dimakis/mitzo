@@ -325,7 +325,16 @@ export type PrMonitorSharedObservation = {
   observations: number;
   /** The Watch whose read produced the current snapshot. */
   readerSubscriptionId: string | null;
+  /** When the evidence last differed from the previous read (an unchanged PR is
+   * read less often). Absent on rows stored before this was recorded. */
+  changedAt?: number;
+  /** Since when a recorded wake has been held back by delayed evidence. The PR
+   * is read before every other one until a complete read clears this. */
+  wakeWaitingAt?: number | null;
 };
+/** A finding as read. `occurredAt` is GitHub's own time for it, when GitHub
+ * states one. It is never stored and is not part of the finding's identity. */
+export type PrMonitorReadFinding = PrMonitorFinding & { occurredAt?: number };
 /** Durable wake receipt, keyed to canonical event identities on one head
  * generation. Owned by the ordinary prompt queue, not by observation. */
 export const PrMonitorDeliveryStateSchema = z.enum([

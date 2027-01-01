@@ -541,7 +541,13 @@ describe('one shared observation per pull request', () => {
     startWatch(s, 'chat2', second);
     return s;
   };
-  const publishAs = (s: EventStore, conversationId: string, subscriptionId: string, at: number) =>
+  const publishAs = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    at: number,
+    headSha = sha,
+  ) =>
     publishClaimed(s, {
       operatorId: 'ordinary:user',
       conversationId,
@@ -550,7 +556,7 @@ describe('one shared observation per pull request', () => {
         .subscription.revision,
       expectedSnapshotRevision: s.prMonitor.read('ordinary:user', conversationId, subscriptionId)
         .subscription.snapshotRevision,
-      snapshot: { ...snapshot, observedAt: at },
+      snapshot: { ...snapshot, headSha, observedAt: at },
       findings: [failure],
       baseline: false,
       assertCurrent: () => undefined,
@@ -611,20 +617,20 @@ describe('one shared observation per pull request', () => {
     const s = twoWatches();
     publishAs(s, 'chat', id, 1000);
     failAs(s, 'chat2', second, 70_000, {
-      code: 'quota_delayed',
+      code: 'rate_limited',
       stage: 'read',
       nextRefreshAt: 70_000 + 60_000,
     });
     const delayed = both(s);
-    expect(delayed.map((v) => v.refreshState)).toEqual(['quota_delayed', 'quota_delayed']);
-    expect(delayed.map((v) => v.diagnostic?.code)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed.map((v) => v.refreshState)).toEqual(['backoff', 'backoff']);
+    expect(delayed.map((v) => v.diagnostic?.code)).toEqual(['rate_limited', 'rate_limited']);
     expect(delayed[0].diagnostic?.nextRefreshAt).toBe(delayed[1].diagnostic?.nextRefreshAt);
     expect(delayed.every((v) => v.outbox === null)).toBe(true);
     expect(s.prMonitor.due(129_000)).toEqual([]);
     // Renewing a Watch confirms at once and adds no read inside the backoff.
     startWatch(s, 'chat', id);
     expect(s.prMonitor.due(129_000)).toEqual([]);
-    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe('quota_delayed');
+    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe('rate_limited');
     // A Watch-owned failure stays with that Watch only.
     failAs(s, 'chat2', second, 200_000, {
       code: 'authority_unavailable',
@@ -635,7 +641,7 @@ describe('one shared observation per pull request', () => {
     expect(blocked.subscription.lifecycle).toBe('unavailable');
     expect(blocked.diagnostic?.code).toBe('authority_unavailable');
     expect(own.subscription.lifecycle).toBe('watching');
-    expect(own.diagnostic?.code).toBe('quota_delayed');
+    expect(own.diagnostic?.code).toBe('rate_limited');
     // The PR stays due through the Watch that can still read it.
     expect(s.prMonitor.due(9_999_999).map((sub) => sub.id)).toEqual([id]);
   });
@@ -649,9 +655,9 @@ describe('one shared observation per pull request', () => {
       stage: 'read',
       nextRefreshAt: null,
     });
-    // Then the PR's shared read backs off for quota.
+    // Then the PR's shared read backs off for GitHub's rate limit.
     failAs(s, 'chat2', second, 3000, {
-      code: 'quota_delayed',
+      code: 'rate_limited',
       stage: 'read',
       nextRefreshAt: 3000 + 60_000,
     });
@@ -662,10 +668,74 @@ describe('one shared observation per pull request', () => {
     startWatch(s, 'chat', id);
     const renewed = s.prMonitor.read('ordinary:user', 'chat', id);
     expect(renewed.subscription.lifecycle).toBe('watching');
-    expect(renewed.diagnostic?.code).toBe('quota_delayed');
-    expect(renewed.refreshState).toBe('quota_delayed');
+    expect(renewed.diagnostic?.code).toBe('rate_limited');
+    expect(renewed.refreshState).toBe('backoff');
     expect(renewed.failureCount).toBe(1);
     expect(s.prMonitor.due(62_000)).toEqual([]);
+  });
+
+  it('keeps evidence, wakes and schedule of a PR that only waits for quota', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    const before = both(s);
+    for (const at of [70_000, 75_000, 80_000])
+      failAs(s, 'chat', id, at, {
+        code: 'quota_delayed',
+        stage: 'read',
+        nextRefreshAt: at + 15_000,
+        cause: 'background_share',
+      });
+    const delayed = both(s);
+    expect(delayed.map((v) => v.refreshState)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed.map((v) => v.outbox)).toEqual(before.map((v) => v.outbox));
+    expect(delayed[0].outbox?.eventIds).toHaveLength(1);
+    // Refusals never add up to a longer wait: the PR stays due throughout.
+    expect(delayed.map((v) => v.failureCount)).toEqual([0, 0]);
+    expect(s.prMonitor.due(80_001)).toHaveLength(1);
+    expect(delayed[1].diagnostic).toMatchObject({
+      cause: 'background_share',
+      nextRefreshAt: 95_000,
+    });
+  });
+
+  it('reads a PR with a waiting wake first, then first reads, then live owners', () => {
+    const s = open();
+    const at = (name: string, pr: number, started = true) => {
+      const sub = { ...input(), id: randomUUID(), conversationId: name };
+      sub.github = { ...sub.github, pr, prNodeId: `pr-${pr}` };
+      s.prMonitor.create(`create-${pr}`, sub);
+      if (started) startWatch(s, name, sub.id);
+      return sub.id;
+    };
+    const idle = at('idle', 1);
+    const live = at('live', 2);
+    const waiting = at('waiting', 3);
+    publishAs(s, 'idle', idle, 1000);
+    publishAs(s, 'live', live, 2000);
+    publishAs(s, 'waiting', waiting, 3000);
+    const first = at('new', 4);
+    expect(s.prMonitor.expediteWake('ordinary:user', 'waiting', waiting, 3500)).toBe(true);
+    expect(s.prMonitor.expediteWake('ordinary:user', 'waiting', waiting, 3600)).toBe(false);
+    const order = (now: number) => s.prMonitor.due(now, new Set(['live'])).map((d) => d.id);
+    // The waiting wake brought its refresh forward; nothing else was due yet.
+    expect(order(4000)).toEqual([waiting, first]);
+    expect(order(100_000)).toEqual([waiting, first, live, idle]);
+    // A complete read answers the request.
+    publishAs(s, 'waiting', waiting, 100_000);
+    expect(order(100_001)).toEqual([first, live, idle]);
+  });
+
+  it('reads an unchanged PR less often, and a changed one at its normal pace again', () => {
+    const s = twoWatches();
+    const next = () => s.prMonitor.read('ordinary:user', 'chat', id).subscription.nextRefreshAt!;
+    publishAs(s, 'chat', id, 1000);
+    expect(next() - 1000).toBe(60_000);
+    publishAs(s, 'chat', id, 2_401_000);
+    expect(next() - 2_401_000).toBe(120_000); // a twentieth of 40 quiet minutes
+    publishAs(s, 'chat', id, 99_001_000);
+    expect(next() - 99_001_000).toBe(600_000);
+    publishAs(s, 'chat', id, 99_700_000, 'd'.repeat(40));
+    expect(next() - 99_700_000).toBe(60_000);
   });
 
   it('keeps a failure applying evidence to one Watch on that Watch', () => {

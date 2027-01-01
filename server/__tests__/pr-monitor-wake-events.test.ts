@@ -35,6 +35,7 @@ const repoRequest = (resource: PrMonitorReadRequest['resource']): PrMonitorReadR
   page: 1,
   headSha: head,
   verifyPrincipal: false,
+  wakeWaiting: false,
   maxItems: 100,
   maxBytes: 1048576,
   signal: new AbortController().signal,

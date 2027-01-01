@@ -219,6 +219,12 @@ export function createApplicationPrMonitor(options: {
 }) {
   const execution = (id: string) =>
     readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id);
+  const liveChats = () =>
+    typeof options.registry.getActiveSessions === 'function'
+      ? options.registry
+          .getActiveSessions()
+          .flatMap((s) => (s.sessionId ? [{ conversationId: s.sessionId, cwd: s.cwd }] : []))
+      : [];
   const controller = createPrMonitorController({
     ...options,
     // The chat's own operator login: the live ordinary runtime owner, else the
@@ -235,6 +241,7 @@ export function createApplicationPrMonitor(options: {
         ?.store.list('operator')
         .filter((c) => c.templateId === 'github-readonly' && c.archivedAt === null)
         .map((c) => c.id) ?? [],
+    liveOwners: () => new Set(liveChats().map((chat) => chat.conversationId)),
     connectionUnfenced: (id) => options.connections()?.store.get(id) ?? undefined,
     conversationAccountId: (id) =>
       options.eventStore.getSessionRuntimeBinding(id)?.account.accountId,
@@ -277,12 +284,7 @@ export function createApplicationPrMonitor(options: {
   // Route-agnostic auto-Watch for branches the chat pushed natively (git/gh,
   // TaskExecution) as well as through the managed publisher.
   const discovery = createPrBranchDiscovery({
-    liveChats: () =>
-      typeof options.registry.getActiveSessions === 'function'
-        ? options.registry
-            .getActiveSessions()
-            .flatMap((s) => (s.sessionId ? [{ conversationId: s.sessionId, cwd: s.cwd }] : []))
-        : [],
+    liveChats,
     eligible: (id) => {
       const meta = options.eventStore.getSession(id);
       return Boolean(

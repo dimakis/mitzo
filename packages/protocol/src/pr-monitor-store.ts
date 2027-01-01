@@ -15,6 +15,7 @@ import {
   type PrMonitorObservation,
   type PrMonitorSnapshot,
   type PrMonitorFinding,
+  type PrMonitorReadFinding,
   type PrMonitorDiagnostic,
   type PrMonitorEvent,
   type PrMonitorProjection,
@@ -35,6 +36,15 @@ const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 /** Bounds on the observer-chosen interval between observations of an open PR. */
 export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
 export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** An open PR whose evidence has not changed for a while is read less often:
+ * every twentieth of the time since its last change, up to this interval. A change
+ * is then seen at most 5% later than the PR has already been quiet. */
+export const PR_MONITOR_QUIET_REFRESH_MS = 600_000;
+/** When reads are scarce, a PR whose owner chat has no live session yields this
+ * long to PRs that have one. It still ages, so it is never starved. */
+export const PR_MONITOR_IDLE_OWNER_YIELD_MS = 300_000;
+/** Evidence this far past its scheduled refresh no longer proves the head. */
+export const PR_MONITOR_OVERDUE_MS = 60_000;
 /** Consecutive failed observations after which a Watch parked on its
  * connection is no longer resumed automatically (each resume costs a GitHub
  * read). The operator's Renew or the chat's agent pushing the PR again still
@@ -544,36 +554,97 @@ export class PrMonitorStore {
     })();
   }
   /**
-   * Bounded oldest-attempt rotation; caller invokes from the existing
-   * scheduler. One reader per due PR: the PR's shared observation is due and
+   * Due PRs, most urgent first; caller invokes from the existing scheduler.
+   * PRs with a recorded wake held back by delayed evidence come first, then
+   * first reads of a new Watch, then the longest overdue, where a PR without a
+   * live owner chat yields PR_MONITOR_IDLE_OWNER_YIELD_MS to the others.
+   * One reader per due PR: the PR's shared observation is due and
    * the reader is a watching Watch past its own backoff. Every other Watch of
    * that PR takes the result (publish fan-out), so a PR is read once.
    */
-  due(now: number): PrMonitorSubscription[] {
-    const selected: PrMonitorSubscription[] = [];
-    const prs = new Set<string>();
-    for (const r of this.db
+  due(
+    now: number,
+    liveOwners?: ReadonlySet<string>,
+  ): Array<PrMonitorSubscription & { wakeWaiting: boolean }> {
+    const rows = this.db
       .prepare(
-        `SELECT s.data FROM pr_monitor_subscriptions s
+        `SELECT json_extract(s.data,'$.subscription') subscription,
+           json_extract(s.data,'$.baselinePending') baseline,
+           json_extract(o.data,'$.wakeWaitingAt') waking,
+           max(json_extract(s.data,'$.subscription.nextRefreshAt'),
+             COALESCE(json_extract(o.data,'$.nextRefreshAt'),0)) due_at
+         FROM pr_monitor_subscriptions s
          LEFT JOIN pr_monitor_observations o ON o.operator_id=s.operator_id
            AND o.repository_id=s.repository_id AND o.pr_node_id=s.pr_node_id
          WHERE json_extract(s.data,'$.subscription.lifecycle')='watching'
            AND json_extract(s.data,'$.subscription.nextRefreshAt')<=?
            AND (o.data IS NULL OR json_extract(o.data,'$.nextRefreshAt') IS NULL
-             OR json_extract(o.data,'$.nextRefreshAt')<=?)
-         ORDER BY COALESCE(json_extract(s.data,'$.subscription.lastAttemptAt'),0), s.id LIMIT 20`,
+             OR json_extract(o.data,'$.nextRefreshAt')<=?)`,
       )
-      .all(now, now) as { data: string }[]) {
-      const s = PrMonitorSubscriptionSchema.parse(
-        (JSON.parse(r.data) as PrMonitorObservation).subscription,
+      .all(now, now) as {
+      subscription: string;
+      baseline: number | null;
+      waking: number | null;
+      due_at: number;
+    }[];
+    const candidates = rows
+      .map((r) => {
+        const s = PrMonitorSubscriptionSchema.parse(JSON.parse(r.subscription));
+        return {
+          s,
+          wakeWaiting: r.waking !== null,
+          urgency: r.waking !== null ? 0 : r.baseline ? 1 : 2,
+          at:
+            r.due_at +
+            (!liveOwners || liveOwners.has(s.conversationId) ? 0 : PR_MONITOR_IDLE_OWNER_YIELD_MS),
+        };
+      })
+      .sort(
+        (a, b) =>
+          a.urgency - b.urgency ||
+          a.at - b.at ||
+          (a.s.lastAttemptAt ?? 0) - (b.s.lastAttemptAt ?? 0) ||
+          (a.s.id < b.s.id ? -1 : 1),
       );
+    const prs = new Set<string>();
+    return candidates.flatMap(({ s, wakeWaiting }) => {
       const pr = JSON.stringify([s.operatorId, s.github.repositoryId, s.github.prNodeId]);
-      if (prs.has(pr)) continue;
+      if (prs.has(pr)) return [];
       prs.add(pr);
-      selected.push(s);
-      if (selected.length >= 2) break;
-    }
-    return selected;
+      return [{ ...s, wakeWaiting }];
+    });
+  }
+  /** Whether a Watch's evidence still proves its PR's head: complete, and not
+   * past its scheduled refresh. A finished PR is never read again. */
+  evidenceCurrent(view: PrMonitorObservation, now: number): boolean {
+    if (view.refreshState !== 'current') return false;
+    const next = view.subscription.nextRefreshAt;
+    return next === null || now <= next + PR_MONITOR_OVERDUE_MS;
+  }
+  /** A recorded wake is ready except that its evidence waits for quota or is
+   * overdue: read this PR next. Returns whether that was newly requested. Any
+   * other failed read (incomplete evidence, GitHub's own rate limit) and a
+   * Watch's own blocker (a busy chat) keep their schedule. Grants nothing and
+   * changes no revision. */
+  expediteWake(operatorId: string, conversationId: string, id: string, now: number): boolean {
+    return this.db.transaction(() => {
+      const view = this.rawFind(operatorId, conversationId, id);
+      if (!view || view.subscription.lifecycle !== 'watching' || ownBlocked(view)) return false;
+      const shared = this.shared(view.subscription);
+      if (
+        typeof shared.wakeWaitingAt === 'number' ||
+        (shared.refreshState !== 'quota_delayed' && shared.refreshState !== 'current')
+      )
+        return false;
+      shared.wakeWaitingAt = now;
+      shared.nextRefreshAt = Math.min(shared.nextRefreshAt ?? now, now);
+      this.saveShared(shared);
+      if ((view.subscription.nextRefreshAt ?? Infinity) > now) {
+        view.subscription.nextRefreshAt = now;
+        this.save(view);
+      }
+      return true;
+    })();
   }
   /** Bounded read of current outboxes whose settle delay has elapsed. Delivery
    * owns every authority/head fence; this grants nothing and never mutates. */
@@ -772,9 +843,10 @@ export class PrMonitorStore {
         view.subscription.eligibilityDigest = prMonitorDigest([]);
         // An explicit start or Stop replaces any earlier retirement.
         view.supersededBy = null;
-        // Starting reads the PR now unless its shared read is backing off for
-        // quota or a rate limit: the subscription change never waits on, or
-        // adds, a GitHub read the shared schedule would refuse.
+        // Starting makes the PR due now unless its shared read is backing off for
+        // GitHub's rate limit: the subscription change never waits on, or adds, a
+        // GitHub read the shared schedule would refuse. (A PR waiting for quota
+        // is due anyway; the observer asks once the quota owner admits reads.)
         if (authority.revokedAt === null && !terminal) {
           // A started Watch no longer carries a blocker it owned before (a
           // Stop, a lapsed login, a lost connection, retention): the shared
@@ -783,7 +855,7 @@ export class PrMonitorStore {
           view.diagnostic = null;
           view.failureCount = 0;
           const shared = this.shared(view.subscription);
-          if (shared.refreshState !== 'quota_delayed' && shared.refreshState !== 'backoff') {
+          if (shared.refreshState !== 'backoff') {
             shared.nextRefreshAt = 0;
             this.saveShared(shared);
           }
@@ -812,10 +884,11 @@ export class PrMonitorStore {
     expectedRevision: number;
     expectedSnapshotRevision: number;
     snapshot: PrMonitorSnapshot;
-    findings: PrMonitorFinding[];
+    findings: PrMonitorReadFinding[];
     baseline: boolean;
     /** Delay until the next observation of an open PR (default one minute). The
-     * observer shortens it while CI runs and lengthens it once the head settles. */
+     * observer shortens it while CI runs and lengthens it once the head settles;
+     * the store lengthens it further while the evidence stays unchanged. */
     refreshAfterMs?: number;
     assertCurrent(): void;
   }): PrMonitorObservation {
@@ -836,7 +909,10 @@ export class PrMonitorStore {
   } {
     const snapshot = PrMonitorSnapshotSchema.parse(input.snapshot);
     if (!snapshot.complete || input.findings.length > 1000) throw Error('incomplete_observation');
-    const findings = input.findings.map((f) => PrMonitorFindingSchema.parse(f));
+    const findings = input.findings.map(({ occurredAt, ...f }) => ({
+      finding: PrMonitorFindingSchema.parse(f),
+      occurredAt,
+    }));
     return this.leases.withClaim(input, () => {
       input.assertCurrent();
       const view = this.raw(input.operatorId, input.conversationId, input.subscriptionId);
@@ -848,14 +924,23 @@ export class PrMonitorStore {
         throw Error('revision_conflict');
       if (s.lifecycle === 'removed') throw Error('subscription_unavailable');
       const now = snapshot.observedAt;
+      const shared = this.shared(s);
+      // The base branch moving is not a change of this PR's own evidence.
+      const evidence = (v: PrMonitorSnapshot | null) =>
+        v && prMonitorDigest({ ...v, observedAt: 0, baseSha: '' });
+      const changedAt =
+        evidence(shared.snapshot) === evidence(snapshot) ? (shared.changedAt ?? now) : now;
       const refreshAfterMs = Math.min(
         PR_MONITOR_MAX_REFRESH_MS,
-        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
+        Math.max(
+          PR_MONITOR_MIN_REFRESH_MS,
+          input.refreshAfterMs ?? 60000,
+          Math.min(PR_MONITOR_QUIET_REFRESH_MS, Math.floor((now - changedAt) / 20)),
+        ),
       );
       const next = snapshot.state === 'open' ? now + refreshAfterMs : null;
       this.applyObservation(view, snapshot, findings, input.baseline, next);
       s.lastAttemptAt = now;
-      const shared = this.shared(s);
       Object.assign(shared, {
         snapshot,
         refreshState: 'current',
@@ -866,6 +951,8 @@ export class PrMonitorStore {
         nextRefreshAt: next,
         observations: shared.observations + 1,
         readerSubscriptionId: s.id,
+        changedAt,
+        wakeWaitingAt: null,
       } satisfies Partial<PrMonitorSharedObservation>);
       const updated: PrMonitorObservation[] = [];
       const failures: PrMonitorFanout['failures'] = [];
@@ -917,20 +1004,26 @@ export class PrMonitorStore {
   private applyObservation(
     view: PrMonitorObservation,
     snapshot: PrMonitorSnapshot,
-    findings: PrMonitorFinding[],
+    findings: Array<{ finding: PrMonitorFinding; occurredAt?: number }>,
     baseline: boolean,
     nextRefreshAt: number | null,
   ) {
     const s = view.subscription;
+    // A first read is a silent baseline: what was already there when the Watch
+    // started never wakes. What GitHub dates after that start is news, however
+    // late the first read was (it can wait for quota for a long time).
+    const issuer = baseline ? this.authority(s.id, 'pr-watch')?.issuer : undefined;
+    const startedAt = issuer?.realm === 'standing' ? issuer.grantedAt : Infinity;
     {
       const changed = s.head?.sha !== snapshot.headSha;
       const generation = (s.head?.generation ?? 0) + (changed ? 1 : 0);
       s.head = { sha: snapshot.headSha, baseSha: snapshot.baseSha, generation };
       const selected = new Set<string>();
       // A finished PR keeps only its own terminal milestone (merged/closed).
-      for (const finding of snapshot.state === 'open'
+      for (const { finding, occurredAt } of snapshot.state === 'open'
         ? findings
-        : findings.filter((f) => PR_MONITOR_TERMINAL_KINDS.includes(f.kind))) {
+        : findings.filter((f) => PR_MONITOR_TERMINAL_KINDS.includes(f.finding.kind))) {
+        const silent = baseline && !(occurredAt !== undefined && occurredAt > startedAt);
         const sourceIds = [...new Set(finding.sourceIds)].sort();
         const eventId = prMonitorDigest([
           1,
@@ -945,7 +1038,7 @@ export class PrMonitorStore {
         const evidenceDigest = prMonitorDigest({ ...finding, sourceIds });
         if (prior) {
           if (prior.evidenceDigest !== evidenceDigest) throw Error('event_conflict');
-          if (baseline) prior.disposition = 'status_only';
+          if (silent) prior.disposition = 'status_only';
           else if (prior.disposition === 'recovered') prior.disposition = 'actionable';
         } else {
           view.events.push({
@@ -958,7 +1051,7 @@ export class PrMonitorStore {
             headSha: snapshot.headSha,
             generation,
             observedAt: snapshot.observedAt,
-            disposition: baseline ? 'status_only' : 'actionable',
+            disposition: silent ? 'status_only' : 'actionable',
           });
           view.counters.distinctEvents++;
         }
@@ -1058,6 +1151,21 @@ export class PrMonitorStore {
         target.subscription.eligibilityDigest = emptyDigest;
         target.outbox = null;
       };
+      // Waiting for quota says nothing about the PR: nothing was read, and its
+      // retained evidence and wakes are as they were (delivery holds a wake
+      // until its evidence is current again). The PR stays due, so the observer
+      // resumes it, in order, once the quota owner admits reads again.
+      if (diagnostic.code === 'quota_delayed' && isSharedPrMonitorDiagnostic(diagnostic)) {
+        const shared = this.shared(view.subscription);
+        shared.lastAttemptAt = now;
+        shared.refreshState = 'quota_delayed';
+        shared.diagnostic = diagnostic;
+        this.saveShared(shared);
+        view.subscription.lastAttemptAt = now;
+        if (view.diagnostic && isSharedPrMonitorDiagnostic(view.diagnostic)) view.diagnostic = null;
+        this.save(view);
+        return this.compose(view);
+      }
       // A failed read of the PR itself is the PR's: it backs off once for
       // every Watch of it, and each watching Watch's wake state is invalidated.
       if (isSharedPrMonitorDiagnostic(diagnostic)) {

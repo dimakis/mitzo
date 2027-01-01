@@ -9,6 +9,9 @@ import { PR_MONITOR_EVENT_LABELS, PR_MONITOR_TERMINAL_KINDS } from '@mitzo/proto
 import type { EventStore } from './event-store.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SessionPromptDelivery, SessionPromptPrWakeIntent } from './session-prompt-store.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('pr-monitor');
 
 export type PrWakeVerdict = 'ready' | 'defer' | { cancel: PrMonitorDeliveryReason };
 /** Event-to-command source for the existing ordinary prompt queue. It owns no
@@ -175,7 +178,9 @@ export function createPrMonitorDelivery(options: {
           : { availableAt: last.outbox.availableAt, id: last.subscription.id };
       for (const view of page) {
         const s = view.subscription;
-        if (view.refreshState !== 'current' || !view.outbox) continue;
+        // A PR waiting for quota keeps its outbox: record the wake now, so that
+        // check() can ask for the one read that confirms its head.
+        if (!['current', 'quota_delayed'].includes(view.refreshState) || !view.outbox) continue;
         const outboxIds = view.outbox.eventIds;
         // A finished PR is never observed again: once its outbox cannot (or no
         // longer needs to) wake anyone, retire it so it is not re-read forever.
@@ -262,20 +267,34 @@ export function createPrMonitorDelivery(options: {
           );
         return verdict;
       };
-      // A transient read failure or busy chat keeps the wake queued, not lost.
-      if (view.refreshState !== 'current') return 'defer';
       const runtime = execution(view.subscription, terminal);
-      if (runtime === 'busy') return 'defer';
-      if (runtime !== 'ready') return decided({ cancel: runtime });
       // Without the queue's count a standing wake cannot prove the cap: hold it.
       // A merged/closed milestone happens at most once per PR and is exempt.
-      if (
+      const capped =
         granted.standing &&
         !terminal &&
         (!recentWakes ||
-          recentWakes(delivery.recipientSessionId, now - 3_600_000) >= PR_WAKE_STANDING_HOURLY_CAP)
-      )
+          recentWakes(delivery.recipientSessionId, now - 3_600_000) >= PR_WAKE_STANDING_HOURLY_CAP);
+      // A transient read failure or busy chat keeps the wake queued, not lost.
+      // Evidence that is only late must not hold a deliverable wake: its PR is
+      // read next. The same head then delivers it; a new one cancels it above.
+      if (!options.store.evidenceCurrent(view, now)) {
+        if (runtime === 'ready' && !capped) {
+          const s = view.subscription;
+          if (options.store.expediteWake(s.operatorId, s.conversationId, s.id, now))
+            log.info('PR Watch wake is waiting for a refresh of its PR', {
+              stage: 'deliver',
+              code: 'pr_wake_refresh_requested',
+              cause: view.diagnostic?.cause ?? view.diagnostic?.code ?? 'refresh_overdue',
+              subscriptionId: s.id,
+              conversationId: s.conversationId,
+            });
+        }
         return 'defer';
+      }
+      if (runtime === 'busy') return 'defer';
+      if (runtime !== 'ready') return decided({ cancel: runtime });
+      if (capped) return 'defer';
       return decided('ready' as const);
     },
   };

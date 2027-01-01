@@ -333,20 +333,27 @@ export async function executeTrustedGitHubReadResponse(
   endpoint: string,
   signal: AbortSignal,
   assertCurrent: () => void,
+  /** Validator of a representation the caller holds: 304 when it is unchanged. */
+  etag?: string,
 ) {
   const home = process.env.HOME;
   if (!home) throw Error('connection_unavailable');
+  if (etag !== undefined && !isGitHubEtag(etag)) throw Error('github_response_invalid');
   const request = trustedGitHubReadRequest(endpoint, 'full');
-  const raw = await run(request.file, [...request.args, '--include'], {
-    signal,
-    timeoutMs: 20000,
-    maxOutputBytes: 1048576,
-    env: { HOME: home, GH_HOST: 'github.com' },
-    readOnly: true,
-    preserveWhitespace: true,
-    acceptHttpErrorResponse: true,
-    assertRuntimeCurrent: assertCurrent,
-  });
+  const raw = await run(
+    request.file,
+    [...request.args, '--include', ...(etag ? ['--header', `If-None-Match: ${etag}`] : [])],
+    {
+      signal,
+      timeoutMs: 20000,
+      maxOutputBytes: 1048576,
+      env: { HOME: home, GH_HOST: 'github.com' },
+      readOnly: true,
+      preserveWhitespace: true,
+      acceptHttpErrorResponse: true,
+      assertRuntimeCurrent: assertCurrent,
+    },
+  );
   assertCurrent();
   signal.throwIfAborted();
   return parseGitHubReadResponse(raw);

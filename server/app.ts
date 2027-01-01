@@ -4282,8 +4282,8 @@ export const prMonitorController = createApplicationPrMonitor({
     isLoginCurrent: (session) => isAuthSessionCurrent(session),
     isInteractive: (sessionId) => isAuthenticatedOperatorSessionId(sessionId),
   },
-  read: (endpoint, signal, assertCurrent) =>
-    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
+  read: (endpoint, signal, assertCurrent, etag) =>
+    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent, etag),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
   // The repository's dedicated status App (same name as its Actions variable).
   centaurStatusLogin: () => process.env.CENTAUR_STATUS_APP_LOGIN?.trim() || undefined,

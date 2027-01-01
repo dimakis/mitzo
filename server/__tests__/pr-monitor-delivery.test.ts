@@ -194,6 +194,7 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
         },
         findings,
         baseline,
+        refreshAfterMs: 600_000,
         assertCurrent: () => undefined,
       });
     });
@@ -798,6 +799,10 @@ describe('standing (auto) Watch wakes', () => {
     const states = () => ids.map((sid) => f.prompts.prReceipt(sid).delivery?.state).sort();
     expect(states()).toEqual(['delivered', 'delivered', 'delivered', 'queued']);
     now += 3_600_001;
+    // The cap frees, but hour-old evidence no longer proves the head.
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(3);
+    for (const sid of ids) f.publish([failure()], HEAD, false, sid);
     await f.service.tick();
     expect(f.port.deliver).toHaveBeenCalledTimes(4);
     expect(states()).toEqual(['delivered', 'delivered', 'delivered', 'delivered']);
