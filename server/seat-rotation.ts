@@ -32,6 +32,7 @@ import {
 } from './seat-store.js';
 import {
   buildWorkerFlushPrompt,
+  WORKER_ROTATION_DUE_ITEM_PREFIX,
   workerEligibility,
   workerHoldDeferral,
 } from './worker-rotation.js';
@@ -1830,7 +1831,7 @@ export class SeatRotationService {
     const due = statuses
       .filter((worker) => worker.waiting === 'manual' && !hasOpenRotation(worker))
       .map((worker): NeedsYouItem => ({
-        id: `worker-rotation-due:${seatId}:${worker.chatId}`,
+        id: `${WORKER_ROTATION_DUE_ITEM_PREFIX}${seatId}:${worker.chatId}`,
         kind: 'worker_rotation_due',
         title: 'Worker due to rotate',
         detail: `${worker.reason ?? 'Due'}. The seat's worker rotation is manual: Rotate now hands its PRs, Watches and timers to a fresh successor.`,

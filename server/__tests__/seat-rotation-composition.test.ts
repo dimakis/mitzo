@@ -319,6 +319,25 @@ describe('the composed seat rotation runtime', () => {
     expect(store.timerConsents('w1').map((timer) => timer.auth.id)).toEqual(['consent']);
   });
 
+  it('offers no dismissal for a worker due to rotate: its context use changes between reads', () => {
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'manual', contextPercent: 65 },
+      expectedRevision: seats.seat('cos').revision,
+    });
+    const read = () =>
+      views()
+        .needsYou('cos', 'seat')
+        .items.find((item) => item.kind === 'worker_rotation_due')!;
+    due('w1');
+    const first = read();
+    chats.get('w1')!.tokens = Math.ceil(COMPACTS_AT * 0.7);
+    advance(MIN);
+    const second = read();
+    expect(second.id).toBe(first.id);
+    expect(second.detail).not.toBe(first.detail);
+    expect([first.fingerprint, second.fingerprint]).toEqual([undefined, undefined]);
+  });
+
   it('shows the sign-in and worker rotation items side by side; one failing source keeps the other', () => {
     seats.updateSeat('cos', {
       workerRotation: { mode: 'manual', contextPercent: 65 },

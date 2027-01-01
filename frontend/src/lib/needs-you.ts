@@ -38,6 +38,8 @@ export interface NeedsYouEntry {
   rotate?: { path: string };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
+  /** Dismiss identity (NeedsYouItem.fingerprint); absent when it cannot be dismissed. */
+  fingerprint?: string;
 }
 
 type NeedsYouSource = NonNullable<NeedsYouView['unavailable']>[number];
@@ -173,6 +175,7 @@ export function entryFromSeatItem(
       ? { rotate: { path: item.rotate.path } }
       : {}),
     ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
+    ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
   };
 }
 
@@ -264,6 +267,7 @@ export function entryFromNotification(
         : `/inbox?notice=${encodeURIComponent(item.id)}`,
       targetLabel: 'Open in Inbox',
       respond: null,
+      ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
     };
   const request = item.request;
   const question = item.kind === 'question' || !!request?.questions?.length;
@@ -301,6 +305,7 @@ export function entryFromNotification(
       : `/inbox?notice=${encodeURIComponent(item.id)}`,
     targetLabel: item.sessionId ? 'Open chat' : 'Open in Inbox',
     respond: answerable ? { sessionId: item.sessionId!, decisions: [...DECISIONS] } : null,
+    ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
   };
 }
 

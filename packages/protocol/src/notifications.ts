@@ -36,6 +36,9 @@ export interface MitzoNotification {
    * Needs you, pointing at its chat, until the operator dismisses (archives) it.
    */
   unanswered?: true;
+  /** Needs-you reads only: what a Dismiss of this row refers to (a digest of
+   * its content, not of its timestamps). Send it back unchanged. */
+  fingerprint?: string;
   inbox?: {
     agent: string;
     tags: string[];

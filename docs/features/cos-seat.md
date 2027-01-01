@@ -434,6 +434,35 @@ Each `NeedsYouItem`:
 | `respond`                  | In-place answer when the existing authority model allows it, else null   |
 | `inboxHref`                | `/inbox?item=<file>` for Inbox-file items                                |
 
+**Dismiss** (operator only) hides one item from Needs you, the Inbox Needs view
+and the badge: `POST /api/notifications/needs-you/dismiss {itemId, fingerprint,
+title}`, reversed by `POST .../restore {itemId}`, with `GET .../dismissed`
+listing dismissed rows for the Inbox fallback. It answers, approves, resolves
+and archives nothing: a pending request stays answerable in its chat. Each item
+carries a `fingerprint`, and a dismissal hides it only while that matches. For a
+notification row it is `row:` and a digest of what the row asks: title, body,
+request, and the Inbox file's text, category, severity and status. An edited
+request shows again; a rewrite that only moves the file's date does not. For a
+derived item (orphaned or merge-ready PRs, held worker, timers) it is a digest
+of kind, title, detail and occurrence start (`createdAt`), so it shows again
+when it changes or recurs. A disk item (low, or below the floor) has none
+and is refused: it shows live state and clears by itself. The seat sign-in item
+(`seat_authority`) is the same: its time left changes on every read, and signing
+in clears it. So is a worker due to rotate (`worker_rotation_due`): its context
+use changes, and Rotate now or a lower reading clears it. Dismissing a row that changed after it was shown is refused (409
+`item_changed`), so a stale tab never hides text it did not show.
+
+A dismissal lives only while it hides something. A row's is dropped when the
+row leaves Needs you (resolved, archived, deleted), changes, or is renewed (reopened,
+escalated to critical, fresh critical content); a derived item's when an
+all-scope read sees it changed or recurred, and after 14 days. The seat view
+returns what its dismissals hide now as `dismissed` (same scope as `items`),
+and the Inbox list reads the rows themselves under the current Inbox read
+policy; the stored title is an audit copy only. Every dismissal, restore,
+renewal and expiry is appended to `needs_you_dismissal_log` (item, action,
+fingerprint, actor, time); operator actions also log `needs_you_dismissed` /
+`needs_you_restored`.
+
 Items are ordered by soonest expiry, then oldest first. `scope=seat` keeps only
 `seat` and `worker` items. The default `all` is intentional: approvals sit in
 worker chats that may not be registered in `workers` yet.

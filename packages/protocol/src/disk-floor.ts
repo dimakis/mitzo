@@ -27,6 +27,8 @@ export const DISK_FLOOR_DETAIL =
 /** The page that shows what can be reclaimed. */
 export const DISK_PAGE_PATH = '/disk';
 
+/** Needs you item ID while free space is below the floor. */
+export const DISK_FLOOR_ITEM_ID = 'disk:below-floor';
 /** Needs you item ID while space is low but nothing is refused yet. */
 export const DISK_LOW_ITEM_ID = 'disk:low';
 
@@ -36,7 +38,7 @@ export function diskNotice(
   reading: DiskFloorReading,
 ): { id: string; title: string; detail: string } | null {
   if (reading.belowFloor)
-    return { id: 'disk:below-floor', title: diskFloorTitle(reading), detail: DISK_FLOOR_DETAIL };
+    return { id: DISK_FLOOR_ITEM_ID, title: diskFloorTitle(reading), detail: DISK_FLOOR_DETAIL };
   if (reading.warnBytes === undefined || reading.freeBytes >= reading.warnBytes) return null;
   return {
     id: DISK_LOW_ITEM_ID,
