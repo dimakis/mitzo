@@ -41,6 +41,9 @@ const refreshStateName = 'login-refresh.json';
 import {
   directory,
   sameIdentity,
+  sameLoginAuth,
+  sameLoginRoot,
+  sameRetainedIdentity,
   readAuth,
   fileStamp,
   sameFileStamp,
@@ -103,7 +106,7 @@ export class FrozenHostCodexLogin {
     this.#profile = structuredClone(profile);
     this.#sourceRoot = sourceRoot;
     this.#sourceAuth = sourceAuth;
-    this.#homeRoot = directory(privateHome);
+    this.#homeRoot = retained?.homeRoot ?? directory(privateHome);
     const initialHome = retained ? undefined : readAuth(privateHome);
     this.#homeAuth = retained?.homeAuth ?? initialHome!.identity;
     this.#signal = signal;
@@ -217,12 +220,12 @@ export class FrozenHostCodexLogin {
         profile.sandboxGrantId
       )
         throw unavailable();
-      sameIdentity(directory(snapshot.privateHome), snapshot.homeRoot);
-      sameIdentity(directory(snapshot.sourcePath), snapshot.sourceRoot);
+      sameLoginRoot(snapshot.privateHome, snapshot.homeRoot);
+      sameLoginRoot(snapshot.sourcePath, snapshot.sourceRoot);
       const source = readAuth(snapshot.sourcePath).identity;
       const home = readAuth(snapshot.privateHome).identity;
-      sameIdentity(source, snapshot.sourceAuth);
-      sameIdentity(home, snapshot.homeAuth);
+      sameLoginAuth(snapshot.sourcePath, source, snapshot.sourceAuth);
+      sameLoginAuth(snapshot.privateHome, home, snapshot.homeAuth);
       if (
         !snapshot.refreshProof &&
         (source.sha256 !== snapshot.sourceAuth.sha256 || home.sha256 !== snapshot.homeAuth.sha256)
@@ -266,12 +269,12 @@ export class FrozenHostCodexLogin {
   private assertFilesCurrent(allowPendingRefresh = false): void {
     if (this.#closed) throw unavailable();
     this.#signal?.throwIfAborted();
-    sameIdentity(directory(this.#profile.credentialRef!), this.#sourceRoot);
+    sameLoginRoot(this.#profile.credentialRef!, this.#sourceRoot);
     const source = readAuth(this.#profile.credentialRef!);
-    sameIdentity(source.identity, this.#sourceAuth);
-    sameIdentity(directory(this.privateHome), this.#homeRoot);
+    sameLoginAuth(this.#profile.credentialRef!, source.identity, this.#sourceAuth);
+    sameLoginRoot(this.privateHome, this.#homeRoot);
     const home = readAuth(this.privateHome);
-    sameIdentity(home.identity, this.#homeAuth);
+    sameLoginAuth(this.privateHome, home.identity, this.#homeAuth);
     if (!this.#refreshProof) {
       if (
         source.identity.sha256 !== this.#sourceAuth.sha256 ||
@@ -299,7 +302,7 @@ export class FrozenHostCodexLogin {
   ) {
     const path = join(this.privateHome, this.#refreshProof?.ledger.name ?? refreshStateName);
     const assertLedgerFile = (entry: Stats) => {
-      sameIdentity(entry, this.#refreshProof!.ledger);
+      sameRetainedIdentity(path, entry, this.#refreshProof!.ledger);
       if (
         !entry.isFile() ||
         entry.nlink !== 1 ||
@@ -324,7 +327,7 @@ export class FrozenHostCodexLogin {
       const before = fstatSync(fd);
       const current = () => {
         this.#signal?.throwIfAborted();
-        sameIdentity(directory(this.privateHome), this.#homeRoot);
+        sameLoginRoot(this.privateHome, this.#homeRoot);
         for (const entry of [fstatSync(fd!), lstatSync(path)]) assertLedgerFile(entry);
       };
       current();
@@ -391,12 +394,12 @@ export class FrozenHostCodexLogin {
       })
     )
       return;
-    sameIdentity(directory(this.#profile.credentialRef!), this.#sourceRoot);
-    sameIdentity(directory(this.privateHome), this.#homeRoot);
+    sameLoginRoot(this.#profile.credentialRef!, this.#sourceRoot);
+    sameLoginRoot(this.privateHome, this.#homeRoot);
     const source = readAuth(this.#profile.credentialRef!),
       home = readAuth(this.privateHome);
-    sameIdentity(source.identity, this.#sourceAuth);
-    sameIdentity(home.identity, this.#homeAuth);
+    sameLoginAuth(this.#profile.credentialRef!, source.identity, this.#sourceAuth);
+    sameLoginAuth(this.privateHome, home.identity, this.#homeAuth);
     return this.#refreshVerifier.qualifyUnknownSigningKey([source.bytes, home.bytes], signal);
   }
   async connect<T extends FrozenHostCodexClient>(

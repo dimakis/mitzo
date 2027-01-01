@@ -9,6 +9,7 @@ import type {
 } from './repository-workspaces.js';
 import type { OrdinaryWorkspaceRecord } from './ordinary-workspace-custody.js';
 import { tallyPhysicalWorkspaceCheck } from './workspace-check-tally.js';
+import { currentIdentity } from './volume-identity.js';
 import { reuseWorkspaceCheck } from './workspace-check-scope.js';
 
 export type LocalWorkspaceKind = 'repository' | 'ordinary';
@@ -56,7 +57,8 @@ function assertTaskRootIdentity(
   if (canonical !== taskRoot) return refuse('path_changed');
   if (privateRoot && root.uid !== process.getuid?.()) return refuse('owner');
   if (privateRoot && (root.mode & 0o077) !== 0) return refuse('permissions');
-  if (root.dev !== expected.dev || root.ino !== expected.ino) return refuse('replaced');
+  const current = currentIdentity(taskRoot, expected);
+  if (root.dev !== current.dev || root.ino !== current.ino) return refuse('replaced');
 }
 
 /** Private policy adapter over the existing allocation owner. Kind originates in
@@ -152,14 +154,15 @@ export class OrdinaryLocalWorkspaceOwner<K extends LocalWorkspaceKind = 'reposit
           check =
             path === identity.directory ? 'workspace.checkout_identity' : 'workspace.git_identity';
           const current = lstatSync(path);
+          const expected = currentIdentity(path, retained);
           if (
             (path === join(identity.directory, '.git') && identity.linkedGit
               ? !current.isFile()
               : !current.isDirectory()) ||
             current.isSymbolicLink() ||
             realpathSync(path) !== path ||
-            current.dev !== retained.dev ||
-            current.ino !== retained.ino
+            current.dev !== expected.dev ||
+            current.ino !== expected.ino
           )
             throw unavailable();
         }
@@ -181,12 +184,13 @@ export class OrdinaryLocalWorkspaceOwner<K extends LocalWorkspaceKind = 'reposit
                 ? 'workspace.linked_git_identity'
                 : 'workspace.common_git_identity';
             const current = lstatSync(path);
+            const expected = currentIdentity(path, retained);
             if (
               !current.isDirectory() ||
               current.isSymbolicLink() ||
               realpathSync(path) !== path ||
-              current.dev !== retained.dev ||
-              current.ino !== retained.ino
+              current.dev !== expected.dev ||
+              current.ino !== expected.ino
             )
               throw unavailable();
           }

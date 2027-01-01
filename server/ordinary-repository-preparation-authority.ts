@@ -15,6 +15,7 @@ import {
 } from './claude-sdk-credentials.js';
 import { ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
+import { currentIdentity } from './volume-identity.js';
 import {
   readPrivateRuntimeSettings,
   OrdinaryLocalCodexHostRuntime,
@@ -41,12 +42,32 @@ function privateFile(path: string | undefined) {
     throw unavailable();
   return { path, dev: after.dev, ino: after.ino, digest: digest(value) };
 }
+/** A saved proof's digest, and the device number recorded alongside it. */
+type SavedCredential = { digest: string; recordedDevice?: number };
+/** The current credential identity as the same files were numbered when the
+ * proof was captured. Each file must pass `currentIdentity` from that number. */
+function numberedAs(recordedDevice: number, credential: unknown): unknown {
+  if (!credential || typeof credential !== 'object') return credential;
+  const value = Object.fromEntries(
+    Object.entries(credential).map(([key, entry]) => [key, numberedAs(recordedDevice, entry)]),
+  ) as Record<string, string | number | undefined>;
+  const { path, dev, ino, parentDev } = value;
+  if (typeof path !== 'string' || dev === undefined || ino === undefined) return value;
+  const recorded = typeof dev === 'number' ? recordedDevice : String(recordedDevice);
+  if (
+    currentIdentity<{ dev: string | number; ino: string | number }>(path, { dev: recorded, ino })
+      .dev !== dev
+  )
+    return value;
+  return { ...value, dev: recorded, ...(parentDev === dev ? { parentDev: recorded } : {}) };
+}
 async function credentialDigest(
   binding: AccountBinding,
   selection: OrdinaryRepositoryRuntimeSelection,
   signal: AbortSignal,
   legacyNative?: Awaited<ReturnType<OrdinaryLocalCodexHostRuntime['legacyObservation']>>,
   legacyClaudeExecutable?: ClaudeSubscriptionCustodySnapshot['executable'],
+  saved?: SavedCredential,
 ) {
   const profiles = loadAccountProfiles();
   const source = process.env.MITZO_ACCOUNT_PROFILES_FILE
@@ -188,11 +209,17 @@ async function credentialDigest(
     )
   )
     throw unavailable();
-  return digest({
-    routingSourcePath: source?.path ?? null,
-    enrolledSourcePath: process.env.MITZO_OPENAI_ACCOUNT_ENROLLMENT_DB ?? null,
-    credential,
-  });
+  const digestOf = (credential: unknown) =>
+    digest({
+      routingSourcePath: source?.path ?? null,
+      enrolledSourcePath: process.env.MITZO_OPENAI_ACCOUNT_ENROLLMENT_DB ?? null,
+      credential,
+    });
+  const current = digestOf(credential);
+  if (!saved || saved.recordedDevice === undefined || current === saved.digest) return current;
+  // The digest covers device numbers, which a restart can change.
+  const original = digestOf(numberedAs(saved.recordedDevice, credential));
+  return original === saved.digest ? original : current;
 }
 export async function captureOrdinaryRepositoryPreparation(
   binding: AccountBinding,
@@ -213,6 +240,7 @@ async function captureCurrentPreparation(
   requireModelReadiness: boolean,
   retainedBinding?: OrdinaryRepositoryPreparation['runtimeBinding'],
   continuation?: { conversationId: string; workspaceId: string },
+  saved?: SavedCredential,
 ): Promise<OrdinaryRepositoryPreparation> {
   signal.throwIfAborted();
   const { ordinaryRepositoryRuntimeInventory } = await import('./ordinary-local-codex-entry.js');
@@ -243,7 +271,7 @@ async function captureCurrentPreparation(
       ? { sandboxWorkdir: loadOrdinaryOpenShellCodexTarget()?.config.workdir }
       : {}),
     credentialDigest: await observeLocalCodexPhase('repository_credential_check', () =>
-      credentialDigest(binding, selection, signal),
+      credentialDigest(binding, selection, signal, undefined, undefined, saved),
     ),
     ...(binding.provider === 'openai-codex' && selection.runOn === 'local'
       ? { credentialDigestVersion: 2 }
@@ -270,9 +298,13 @@ export async function assertOrdinaryRepositoryPreparation(
     import('@mitzo/protocol').OrdinaryWorkspaceSettings['selection'],
     'model' | 'thinking'
   >,
-  continuation?: { conversationId: string; workspaceId: string },
+  continuation?: { conversationId: string; workspaceId: string; recordedDevice?: number },
 ) {
   const saved = OrdinaryRepositoryPreparationSchema.parse(raw);
+  const savedCredential = {
+    digest: saved.credentialDigest,
+    recordedDevice: saved.sourceIdentity?.dev ?? continuation?.recordedDevice,
+  };
   if (
     !isDeepStrictEqual(
       { ...saved.originalBinding, accountLabel: binding.accountLabel, model: binding.model },
@@ -309,6 +341,7 @@ export async function assertOrdinaryRepositoryPreparation(
     requireModelReadiness,
     saved.runtimeBinding,
     continuation,
+    savedCredential,
   );
   let sameRuntime = isDeepStrictEqual(current.runtimeBinding, saved.runtimeBinding);
   const localCodex =
@@ -355,6 +388,8 @@ export async function assertOrdinaryRepositoryPreparation(
         },
         signal,
         native,
+        undefined,
+        savedCredential,
       ));
   }
   if (
@@ -387,6 +422,7 @@ export async function assertOrdinaryRepositoryPreparation(
           signal,
           undefined,
           retained.executable,
+          savedCredential,
         ));
   }
   if (

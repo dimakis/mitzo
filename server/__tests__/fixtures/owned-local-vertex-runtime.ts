@@ -28,6 +28,8 @@ export async function ownedVertexRuntimeFixture(
     dual?: boolean;
     ordinaryPreparation?: boolean;
     localRepository?: boolean;
+    /** Prepare the cloned repository for its runtime, as GitHub chats do. */
+    preparedClone?: boolean;
     personal?: boolean;
     anthropicApi?: boolean;
     modelIds?: readonly [string, string];
@@ -60,7 +62,7 @@ export async function ownedVertexRuntimeFixture(
     runtimeContractRevision: ordinaryLocalVertexContractRevision(),
   };
   await writeFile(targetPath, JSON.stringify(target), { mode: 0o600 });
-  if (options.localRepository) {
+  if (options.localRepository || options.preparedClone) {
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_ENABLED', '1');
     vi.stubEnv('MITZO_ORDINARY_LOCAL_VERTEX_TARGET_FILE', targetPath);
   }
@@ -230,56 +232,70 @@ export async function ownedVertexRuntimeFixture(
   const ordinaryAuthority = options.ordinaryPreparation
     ? await import('../../ordinary-repository-preparation-authority.js')
     : undefined;
-  const workspace = new RepositoryWorkspaces(join(root, 'repositories'), {
-    localRepositories: () => ({ primary: source }),
-    ...(ordinaryAuthority
-      ? {
-          ordinaryPreparation: {
-            capture: ordinaryAuthority.captureOrdinaryRepositoryPreparation,
-            assert: ordinaryAuthority.assertOrdinaryRepositoryPreparation,
-          },
-        }
-      : {}),
-    authorize: async (selected) => {
-      loadAccountProfiles().resumeRouting(selected);
-      return { revision: 1, allowedBaseBranches: ['main'] };
-    },
-    inspect,
-    prepare: async (_preview, directory, branch) => {
-      await cp(source, directory, { recursive: true });
-      git(directory, 'checkout', '-qb', branch);
-      return { ...(await inspect()), directory, featureBranch: branch };
-    },
-    verify: async () => {},
-  });
-  cleanups.push(() => workspace.close());
+  /** A restarted server opens the same stored workspaces with its own modules. */
+  const openWorkspace = (Workspaces = RepositoryWorkspaces, authority = ordinaryAuthority) => {
+    const opened = new Workspaces(join(root, 'repositories'), {
+      localRepositories: () => ({ primary: source }),
+      ...(authority
+        ? {
+            ordinaryPreparation: {
+              capture: authority.captureOrdinaryRepositoryPreparation,
+              assert: authority.assertOrdinaryRepositoryPreparation,
+            },
+          }
+        : {}),
+      authorize: async (selected) => {
+        loadAccountProfiles().resumeRouting(selected);
+        return { revision: 1, allowedBaseBranches: ['main'] };
+      },
+      inspect,
+      prepare: async (_preview, directory, branch) => {
+        await cp(source, directory, { recursive: true });
+        git(directory, 'checkout', '-qb', branch);
+        return { ...(await inspect()), directory, featureBranch: branch };
+      },
+      verify: async () => {},
+    });
+    cleanups.push(() => opened.close());
+    return opened;
+  };
+  const workspace = openWorkspace();
   const signal = new AbortController();
+  const runtimeSelection = {
+    runOn: 'local' as const,
+    runtime: {
+      account: {
+        accountId: binding.accountId,
+        provider: options.anthropicApi
+          ? ('anthropic-api' as const)
+          : options.personal
+            ? ('anthropic-claude' as const)
+            : ('anthropic-vertex' as const),
+        profileRevision: binding.profileRevision,
+      },
+      harness: 'claude-sdk' as const,
+      targetId: 'local-mac',
+    },
+  };
   const prepared = options.localRepository
     ? await workspace.selectLocalRepository(
         binding,
         'primary',
-        {
-          runOn: 'local',
-          runtime: {
-            account: {
-              accountId: binding.accountId,
-              provider: options.anthropicApi
-                ? 'anthropic-api'
-                : options.personal
-                  ? 'anthropic-claude'
-                  : 'anthropic-vertex',
-              profileRevision: binding.profileRevision,
-            },
-            harness: 'claude-sdk',
-            targetId: 'local-mac',
-          },
-        },
+        runtimeSelection,
         signal.signal,
         randomUUID(),
         'HEAD',
       )
     : await workspace.prepare(
-        (await workspace.preview(binding, 'fixture-github', 'example/repo', signal.signal)).id,
+        (
+          await workspace.preview(
+            binding,
+            'fixture-github',
+            'example/repo',
+            signal.signal,
+            options.preparedClone ? runtimeSelection : undefined,
+          )
+        ).id,
         binding,
         signal.signal,
       );
@@ -338,6 +354,7 @@ export async function ownedVertexRuntimeFixture(
     events,
     library,
     workspace,
+    openWorkspace,
     reservation,
     reserved,
     agentProfile,

@@ -16,7 +16,7 @@ import {
   type HostCodexLoginCustody,
 } from './host-codex-custody.js';
 import { codexAccountBinding, type CodexAccountProfile } from './codex-account.js';
-import { directory, sameIdentity, readAuth } from './host-codex-login-files.js';
+import { sameIdentity, sameLoginAuth, sameLoginRoot, readAuth } from './host-codex-login-files.js';
 import {
   captureLoginRefreshAnchor,
   captureLoginRefreshVersion,
@@ -83,12 +83,12 @@ export class HostCodexLoginReauthorization {
     )
       throw unavailable();
     const login = before.login;
-    sameIdentity(directory(login.sourcePath), login.sourceRoot);
-    sameIdentity(directory(login.privateHome), login.homeRoot);
+    sameLoginRoot(login.sourcePath, login.sourceRoot);
+    sameLoginRoot(login.privateHome, login.homeRoot);
     const source = readAuth(login.sourcePath),
       home = readAuth(login.privateHome);
-    sameIdentity(source.identity, login.sourceAuth);
-    sameIdentity(home.identity, login.homeAuth);
+    sameLoginAuth(login.sourcePath, source.identity, login.sourceAuth);
+    sameLoginAuth(login.privateHome, home.identity, login.homeAuth);
     const anchor = captureLoginRefreshAnchor(source.bytes, profile);
     if (
       !anchor ||
@@ -146,12 +146,12 @@ export class HostCodexLoginReauthorization {
     this.assertPrepared();
     this.signal.throwIfAborted();
     this.operator.assertCurrent();
-    sameIdentity(directory(this.#login.sourcePath), this.#login.sourceRoot);
-    sameIdentity(directory(this.#login.privateHome), this.#login.homeRoot);
+    sameLoginRoot(this.#login.sourcePath, this.#login.sourceRoot);
+    sameLoginRoot(this.#login.privateHome, this.#login.homeRoot);
     const source = readAuth(this.#login.sourcePath),
       home = readAuth(this.#login.privateHome);
-    sameIdentity(source.identity, this.#login.sourceAuth);
-    sameIdentity(home.identity, this.#login.homeAuth);
+    sameLoginAuth(this.#login.sourcePath, source.identity, this.#login.sourceAuth);
+    sameLoginAuth(this.#login.privateHome, home.identity, this.#login.homeAuth);
     if (source.identity.sha256 !== this.#sourceHash || home.identity.sha256 !== this.#homeHash)
       throw unavailable();
     const initial = { sha256: '', issuedAt: -1, tokenPairs: [] };

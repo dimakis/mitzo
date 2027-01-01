@@ -68,6 +68,15 @@ vi.mock('../symposium-custodian-mode.js', () => ({
 vi.mock('../ordinary-openshell-codex-entry-owner.js', () => ({
   loadOrdinaryOpenShellCodexTarget: () => f.openshell,
 }));
+const refusalLog = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'resume-refusal' ? { warn: refusalLog } : actual.createLogger(module),
+  };
+});
 import { ordinaryOpenShellCodexTarget } from '../ordinary-openshell-codex-route.js';
 import { ordinaryCodexContinuationStatus } from '../ordinary-codex-continuation-status.js';
 afterEach(() => vi.unstubAllEnvs());
@@ -370,4 +379,22 @@ it('offers continuation for an upgraded OpenShell chat only through the original
     throw Error('foreign custody');
   });
   expect(ordinaryCodexContinuationStatus('conversation', 'original').available).toBe(false);
+});
+
+it('logs a failed status check once, and again when it returns after the chat was available', () => {
+  setup();
+  refusalLog.mockClear();
+  const fail = () => {
+    throw Error('offline');
+  };
+  f.resume.mockImplementation(fail);
+  const status = () => ordinaryCodexContinuationStatus('status-failure', 'original');
+  expect(status()).toMatchObject({ available: false });
+  expect(status()).toMatchObject({ available: false });
+  expect(refusalLog).toHaveBeenCalledOnce();
+  f.live = { session: { ordinaryRuntimeOwner: { location: 'local', authSessionId: 'original' } } };
+  expect(status()).toEqual({ available: true });
+  f.live = undefined;
+  expect(status()).toMatchObject({ available: false });
+  expect(refusalLog).toHaveBeenCalledTimes(2);
 });

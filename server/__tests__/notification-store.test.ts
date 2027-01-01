@@ -4,7 +4,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DERIVED_DISMISSAL_MS,
   NotificationStore,
+  rowFingerprint,
   UNANSWERED_TTL_MS,
   stoppedChatNotificationId,
   type ChatProgress,
@@ -189,6 +191,91 @@ describe('notification archive', () => {
     } finally {
       store.close();
       rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe('Needs you dismissals', () => {
+  const alert = (severity: 'warning' | 'critical', content: string) => ({
+    id: 'inbox:disk.md',
+    kind: 'update' as const,
+    title: 'Disk',
+    body: '',
+    inboxFilename: 'disk.md',
+    inbox: {
+      agent: 'mitzo',
+      tags: [],
+      category: 'alert' as const,
+      severity,
+      needsAttention: true,
+      status: 'pending',
+      content,
+    },
+  });
+  const ids = (store: NotificationStore) => store.feed('needs').items.map((i) => i.id);
+  const seen = (store: NotificationStore, id: string) =>
+    store.feed('needs').items.find((i) => i.id === id)!.fingerprint!;
+
+  it('shows a dismissed Inbox row again when it is renewed (escalated to critical)', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.syncInbox(alert('warning', 'low'), 1000);
+      store.dismissNeedsYou({
+        itemId: 'inbox:disk.md',
+        fingerprint: seen(store, 'inbox:disk.md'),
+        title: 'Disk',
+        actor: 'op',
+      });
+      expect(ids(store)).toEqual([]);
+      expect(store.dismissedNeedsRows().map((row) => row.id)).toEqual(['inbox:disk.md']);
+      store.syncInbox(alert('critical', 'very low'), 2000);
+      expect(ids(store)).toEqual(['inbox:disk.md']);
+      expect(store.needsYouDismissals()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('identifies a row by what it asks, not by its timestamps or read state', () => {
+    const request = { permId: 'p', toolName: 'Bash', toolInput: 'npm test', expiresAt: 1 };
+    const row = { kind: 'approval' as const, title: 'Run?', body: 'chat', request };
+    const same = rowFingerprint(row);
+    expect(rowFingerprint({ ...row, request: { ...request, expiresAt: 2 } })).toBe(same);
+    expect(rowFingerprint({ ...row, request: { ...request, responseError: 'late' } })).toBe(same);
+    for (const changed of [
+      { ...row, title: 'Run it?' },
+      { ...row, body: 'another chat' },
+      { ...row, request: { ...request, toolInput: 'rm -rf build' } },
+      { ...row, request: { ...request, allowSessionGrant: true } },
+    ])
+      expect(rowFingerprint(changed)).not.toBe(same);
+  });
+
+  it('prunes dismissals that hide nothing: a row that left Needs you, an old derived item', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.record({ ...approval, expiresAt: 9000 }, 1000);
+      store.dismissNeedsYou(
+        {
+          itemId: approval.id,
+          fingerprint: rowFingerprint(store.get(approval.id)!),
+          title: 'x',
+          actor: 'op',
+        },
+        1000,
+      );
+      store.dismissNeedsYou(
+        { itemId: 'orphaned-prs:cos:w1', fingerprint: 'f1', title: 'y', actor: 'op' },
+        1000,
+      );
+      expect(store.pruneNeedsYouDismissals(2000)).toBe(0);
+      store.resolvePermission(approval.permId, 'allowed', 3000);
+      expect(store.pruneNeedsYouDismissals(3000)).toBe(1);
+      expect(store.dismissedNeedsRows()).toEqual([]);
+      expect(store.pruneNeedsYouDismissals(1000 + DERIVED_DISMISSAL_MS)).toBe(1);
+      expect(store.needsYouDismissals()).toEqual([]);
+    } finally {
+      store.close();
     }
   });
 });
