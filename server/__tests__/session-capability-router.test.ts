@@ -120,6 +120,11 @@ it('names why a Watch start or Renew was refused, and confirms one without a Git
     cause: 'revocation_pending',
     error: 'A Stop for this Watch is still finishing. Try again once it completes.',
   });
+  refusal = Error('subscription_limit');
+  expect((await renew()).body).toMatchObject({
+    cause: 'subscription_limit',
+    error: expect.stringContaining('No Watch is free: 100 can run in total and 20 in one chat.'),
+  });
   // An unexpected failure never leaks its message.
   refusal = Error('SQLITE_BUSY: database is locked');
   expect((await renew()).body).toMatchObject({ cause: 'unclassified' });

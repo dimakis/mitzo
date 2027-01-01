@@ -400,7 +400,7 @@ describe('PR monitor event-store owner', () => {
     s.prMonitor.stopConversation('chat', 'deleted');
     expect(() => create(21)).not.toThrow();
   });
-  it('lists every renewable subscription ahead of retained history and counts closed ones', () => {
+  it('lists every subscription holding a slot ahead of history, which takes none', () => {
     const s = open();
     const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
     const setLifecycle = (subscriptionId: string, lifecycle: string) =>
@@ -425,22 +425,23 @@ describe('PR monitor event-store owner', () => {
     create(100, active);
     const listed = s.prMonitor.list('ordinary:user', 'chat').map((v) => v.subscription.id);
     expect(listed[0]).toBe(active);
-    // Bounded: every renewable row plus history, up to cap + history rows.
+    // Bounded: every row holding a slot plus history, up to cap + history rows.
     expect(listed).toHaveLength(40);
     expect(s.prMonitor.find('ordinary:user', 'chat', active)?.subscription.id).toBe(active);
     expect(s.prMonitor.find('ordinary:user', 'chat', randomUUID())).toBeUndefined();
-    // Closed rows can renew Watch, so they stay within the cap.
+    // Nothing reads a closed PR, so its row leaves the slot to another one.
+    // It can be started again, so it is still listed ahead of finished rows.
     for (let n = 101; n < 120; n++) {
       const closedId = randomUUID();
       create(n, closedId);
       setLifecycle(closedId, 'closed');
     }
-    expect(() => create(120, randomUUID())).toThrow('subscription_limit');
-    const renewable = s.prMonitor
+    expect(() => create(120, randomUUID())).not.toThrow();
+    const lifecycles = s.prMonitor
       .list('ordinary:user', 'chat')
-      .slice(0, 20)
       .map((v) => v.subscription.lifecycle);
-    expect(renewable.filter((l) => l === 'removed' || l === 'merged')).toEqual([]);
+    expect(lifecycles.slice(0, 2)).toEqual(['paused', 'paused']);
+    expect(new Set(lifecycles.slice(2, 21))).toEqual(new Set(['closed']));
   });
   it('keeps finished subscriptions finished through a reversible stop', () => {
     const s = open();
@@ -473,9 +474,9 @@ describe('PR monitor event-store owner', () => {
     ]);
     expect([merged, removed, closed].map((id) => before(id).revision)).toEqual(revisions);
     expect(before(active).lifecycle).toBe('paused');
-    // Finished rows still don't count: 2 renewable (closed + active) of 20.
-    for (let n = 10; n < 28; n++) create(n);
-    expect(() => create(28)).toThrow('subscription_limit');
+    // Finished rows still don't count: 1 of 20 is taken.
+    for (let n = 10; n < 29; n++) create(n);
+    expect(() => create(29)).toThrow('subscription_limit');
   });
 });
 
@@ -589,6 +590,131 @@ describe('one shared observation per pull request', () => {
     s.prMonitor.read('ordinary:user', 'chat', id),
     s.prMonitor.read('ordinary:user', 'chat2', second),
   ];
+
+  /** A Watch of PR `pr` in a chat, started. */
+  const watchPr = (s: EventStore, conversationId: string, pr: number) => {
+    const subscriptionId = randomUUID();
+    s.prMonitor.create(subscriptionId, {
+      ...input(),
+      id: subscriptionId,
+      conversationId,
+      github: { ...input().github, pr, prNodeId: `pr-node-${pr}` },
+    });
+    startWatch(s, conversationId, subscriptionId);
+    return subscriptionId;
+  };
+  const observe = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    state: 'open' | 'merged' | 'closed',
+  ) => {
+    const { subscription } = s.prMonitor.read('ordinary:user', conversationId, subscriptionId);
+    return publishClaimed(s, {
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: subscription.revision,
+      expectedSnapshotRevision: subscription.snapshotRevision,
+      snapshot: { ...snapshot, state },
+      findings: [],
+      baseline: false,
+      assertCurrent: () => undefined,
+    });
+  };
+  const retireOthers = (s: EventStore, conversationId: string, subscriptionId: string) =>
+    s.prMonitor.retireSuperseded({
+      operatorId: 'ordinary:user',
+      keep: { conversationId, subscriptionId },
+      now: 5000,
+      retire: () => true,
+    });
+  const stopWatch = (s: EventStore, conversationId: string, subscriptionId: string) => {
+    const view = s.prMonitor.read('ordinary:user', conversationId, subscriptionId);
+    const { revision } = s.prMonitor.authority(subscriptionId, 'pr-watch')!;
+    s.prMonitor.mutateAuthority({
+      requestId: randomUUID(),
+      fingerprint: randomUUID(),
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: view.subscription.revision,
+      expectedAuthorityRevision: revision,
+      kind: 'pr-watch',
+      change: (prior) => ({ ...prior!, revision: revision + 1, revokedAt: 6000 }),
+      assertCurrent: () => undefined,
+    });
+  };
+
+  it('leaves no slot taken by Watches another chat superseded, even once their PRs merged', () => {
+    const s = open();
+    let first = '';
+    for (let pr = 1; pr <= 100; pr++) {
+      const former = watchPr(s, 'former', pr);
+      first ||= former;
+      const owner = watchPr(s, 'owner', pr);
+      expect(retireOthers(s, 'owner', owner)).toHaveLength(1);
+      observe(s, 'owner', owner, 'merged');
+    }
+    // The former owner's row is never told its PR merged: it stays paused, and
+    // 100 of them used to refuse every new Watch of every chat.
+    expect(s.prMonitor.read('ordinary:user', 'former', first)).toMatchObject({
+      subscription: { lifecycle: 'paused' },
+      supersededBy: { conversationId: 'owner' },
+      snapshot: { state: 'merged' },
+    });
+    expect(s.prMonitor.watchLimit('ordinary:user', 'former')).toBeNull();
+    for (let pr = 101; pr <= 120; pr++) watchPr(s, 'former', pr);
+    expect(s.prMonitor.watchLimit('ordinary:user', 'former')).toBe('chat');
+    expect(s.prMonitor.watchLimit('ordinary:user', 'another')).toBeNull();
+    // The history is kept, and the chat's running Watches are listed first.
+    expect(
+      s.prMonitor
+        .list('ordinary:user', 'former')
+        .slice(0, 20)
+        .every((v) => v.subscription.lifecycle === 'watching'),
+    ).toBe(true);
+    const github = { owner: 'Owner', name: 'Repo', pr: 1 };
+    expect(s.prMonitor.findPullRequest('ordinary:user', 'former', github)?.subscription.id).toBe(
+      first,
+    );
+  });
+
+  it('refuses to start a superseded, stopped or closed Watch past the cap, and changes nothing', () => {
+    const s = open();
+    const superseded = watchPr(s, 'chat', 1);
+    retireOthers(s, 'taker', watchPr(s, 'taker', 1));
+    const stopped = watchPr(s, 'chat', 2);
+    stopWatch(s, 'chat', stopped);
+    const closed = watchPr(s, 'chat', 3);
+    observe(s, 'chat', closed, 'closed');
+    const running = Array.from({ length: 20 }, (_, n) => watchPr(s, 'chat', 10 + n));
+    const read = (subscriptionId: string) =>
+      s.prMonitor.read('ordinary:user', 'chat', subscriptionId);
+    for (const row of [superseded, stopped, closed]) {
+      const before = [read(row), s.prMonitor.authority(row, 'pr-watch')];
+      expect(() => startWatch(s, 'chat', row)).toThrow('subscription_limit');
+      expect([read(row), s.prMonitor.authority(row, 'pr-watch')]).toEqual(before);
+    }
+    // A running Watch has its slot: renewing it at the cap is not refused.
+    startWatch(s, 'chat', running[0]!);
+    // Stopping one frees its slot at once, for exactly one other.
+    stopWatch(s, 'chat', running[0]!);
+    startWatch(s, 'chat', superseded);
+    expect(read(superseded).subscription.lifecycle).toBe('watching');
+    expect(() => startWatch(s, 'chat', stopped)).toThrow('subscription_limit');
+    expect(read(stopped).subscription.lifecycle).toBe('paused');
+  });
+
+  it('applies the operator cap across chats, to new and to restarted Watches', () => {
+    const s = open();
+    const stopped = watchPr(s, 'chat', 1);
+    stopWatch(s, 'chat', stopped);
+    for (let n = 0; n < 100; n++) watchPr(s, `chat-${n % 5}`, 10 + n);
+    expect(s.prMonitor.watchLimit('ordinary:user', 'chat')).toBe('operator');
+    expect(() => watchPr(s, 'chat', 200)).toThrow('subscription_limit');
+    expect(() => startWatch(s, 'chat', stopped)).toThrow('subscription_limit');
+  });
 
   it('reads a PR once per refresh and gives every Watch the same head and freshness', () => {
     const s = twoWatches();

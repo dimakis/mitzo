@@ -4376,6 +4376,7 @@ setPrStatusSource({
   coverage: (caller, repository) => ({
     coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
     request: prMonitorController.coverage.forRepository(repository),
+    limit: prMonitorController.watchLimit(caller),
   }),
 });
 mountObservedRouter(
@@ -6463,8 +6464,8 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
-      // Renewable Watches are listed first, so truncation only drops old
-      // finished rows; still say so rather than reconcile silently in part.
+      // Running Watches are listed first, so truncation only drops old
+      // unread rows; still say so rather than reconcile silently in part.
       if (rows[0]?.truncated)
         log.warn('Merge queue sync read only the first 200 PR Watch subscriptions', {
           stage: 'seat_feed_sync',

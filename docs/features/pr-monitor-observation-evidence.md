@@ -169,6 +169,15 @@ owner's lapsed Watch asked the operator to renew it while the new owner's was On
   stay. A lapsed Watch covered by another chat's live Watch reports `coveredBy`.
   Both show "Watched in another chat": never Expired, Renew or Needs you.
   A push from a chat whose Watch is already on retires the others the same way.
+- **Watch limits.** At most 100 Watches run per operator and 20 per chat. Only a
+  row that is read (`watching`), returns to being read by itself (`unavailable`)
+  or awaits its first start takes a place. Superseded, stopped, closed, merged and
+  removed rows are history: nothing reads them, and nothing ever marked a
+  superseded row finished when its PR merged, so counting them filled the limit
+  for good. The places are computed from each row's state, so existing rows
+  stopped counting without a migration. Starting any such row again takes a place
+  and is refused (`subscription_limit`) at either limit, so running Watches never
+  exceed it. PrStatus names a full limit, and so do Watch this PR and Renew.
 - **Seat reassignment.** When the seat term or the operator newly lists
   a PR on a Workers row (`prs`, a PR-shaped `owns` entry, or `landing.pr`), the
   owner Watch follows in one store transaction (`transferOwner`), so there is no

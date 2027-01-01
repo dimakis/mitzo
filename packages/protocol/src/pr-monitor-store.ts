@@ -23,16 +23,33 @@ import {
   type PrMonitorRenewalReason,
 } from './pr-monitor.js';
 import { PR_MONITOR_CONNECTION_REVISION_CHANGED } from './pr-monitor-view.js';
+import {
+  PR_MONITOR_CONVERSATION_CAP,
+  PR_MONITOR_OPERATOR_CAP,
+  type PrWatchLimit,
+} from './pr-watch-coverage.js';
 
 export const prMonitorDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const row = (value: unknown) => value as { data: string } | undefined;
-/** Renewable subscriptions (including closed) per conversation and operator. */
-export const PR_MONITOR_CONVERSATION_CAP = 20;
-export const PR_MONITOR_OPERATOR_CAP = 100;
-/** Terminal rows listed after every renewable subscription. */
+/** Rows without a Watch slot listed after every row that holds one. */
 export const PR_MONITOR_LIST_HISTORY = 20;
 const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
+/** Whether a row takes one of the capped Watch slots: it is read (watching),
+ * can return to being read without a new start (unavailable), or was registered
+ * and its first start is still due (paused, never granted). Every other row is
+ * history that nothing reads: superseded, stopped, paused with its chat,
+ * closed, merged or removed. Starting such a row again takes a slot
+ * (mutateAuthority), so leaving it out cannot push running Watches past a cap. */
+const holdsSlot = (s: PrMonitorSubscription) =>
+  s.lifecycle === 'watching' ||
+  s.lifecycle === 'unavailable' ||
+  (s.lifecycle === 'paused' && s.watch === null);
+/** holdsSlot over a row's `data` column. */
+const holdsSlotSql = (data = 'data') =>
+  `(json_extract(${data},'$.subscription.lifecycle') IN ('watching','unavailable')
+    OR (json_extract(${data},'$.subscription.lifecycle')='paused'
+      AND json_extract(${data},'$.subscription.watch') IS NULL))`;
 /** Bounds on the observer-chosen interval between observations of an open PR. */
 export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
 export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
@@ -335,23 +352,7 @@ export class PrMonitorStore {
           )
       )
         throw Error('subscription_exists');
-      // Only renewable subscriptions count toward the caps. Terminal (removed,
-      // merged) rows are retained history and are never compacted. Closed rows
-      // still count: Watch can be renewed on them to detect a reopen, so leaving
-      // them out would let renewals push active subscriptions past the caps.
-      const count = this.db
-        .prepare(
-          `SELECT count(*) total, coalesce(sum(conversation_id=?),0) conversation FROM pr_monitor_subscriptions
-           WHERE operator_id=? AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
-        )
-        .get(subscription.conversationId, subscription.operatorId) as {
-        total: number;
-        conversation: number;
-      };
-      if (
-        count.total >= PR_MONITOR_OPERATOR_CAP ||
-        count.conversation >= PR_MONITOR_CONVERSATION_CAP
-      )
+      if (this.watchLimit(subscription.operatorId, subscription.conversationId))
         throw Error('subscription_limit');
       const result: PrMonitorObservation = {
         compactedEvents: 0,
@@ -390,19 +391,64 @@ export class PrMonitorStore {
       return result;
     })();
   }
+  /** Rows of an operator, and of one of its chats, that hold a Watch slot. */
+  private slots(operatorId: string, conversationId: string) {
+    return this.db
+      .prepare(
+        `SELECT count(*) total, coalesce(sum(conversation_id=?),0) conversation
+         FROM pr_monitor_subscriptions WHERE operator_id=? AND ${holdsSlotSql()}`,
+      )
+      .get(conversationId, operatorId) as { total: number; conversation: number };
+  }
+  /** The cap that leaves no room for another Watch in this chat, if any. */
+  watchLimit(operatorId: string, conversationId: string): PrWatchLimit | null {
+    const used = this.slots(operatorId, conversationId);
+    if (used.total >= PR_MONITOR_OPERATOR_CAP) return 'operator';
+    return used.conversation >= PR_MONITOR_CONVERSATION_CAP ? 'chat' : null;
+  }
+  /** This chat's row for a PR, whatever its state. `list` is bounded and can
+   * omit one that holds no slot. */
+  findPullRequest(
+    operatorId: string,
+    conversationId: string,
+    github: { owner: string; name: string; pr: number },
+  ): PrMonitorObservation | undefined {
+    const found = this.db
+      .prepare(
+        `SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
+         AND lower(json_extract(data,'$.subscription.github.owner'))=?
+         AND lower(json_extract(data,'$.subscription.github.name'))=?
+         AND json_extract(data,'$.subscription.github.pr')=?
+         ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}), id
+         LIMIT 1`,
+      )
+      .get(
+        operatorId,
+        conversationId,
+        github.owner.toLowerCase(),
+        github.name.toLowerCase(),
+        github.pr,
+      ) as { id: string } | undefined;
+    return found && this.read(operatorId, conversationId, found.id);
+  }
   /** A Watch with its PR's shared observation (see compose). */
   read(operatorId: string, conversationId: string, id: string): PrMonitorObservation {
     return this.compose(this.raw(operatorId, conversationId, id));
   }
-  /** Every renewable subscription (at most the per-conversation cap), then up
-   * to PR_MONITOR_LIST_HISTORY terminal rows. A running Watch can therefore
-   * never be paged out of the projection its controls depend on. */
+  /** Every row that holds a Watch slot (at most the per-conversation cap), then
+   * at least PR_MONITOR_LIST_HISTORY others: those that can be started again
+   * first, the most recently read first, then terminal ones. A running Watch
+   * can therefore never be paged out of the projection its controls depend on. */
   list(operatorId: string, conversationId: string): PrMonitorObservation[] {
     return (
       this.db
         .prepare(
           `SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
-           ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}), id
+           ORDER BY ${holdsSlotSql()} DESC,
+             json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}),
+             CASE WHEN ${holdsSlotSql()} THEN 0
+               ELSE -coalesce(json_extract(data,'$.subscription.lastAttemptAt'),0) END,
+             id
            LIMIT ?`,
         )
         .all(operatorId, conversationId, PR_MONITOR_CONVERSATION_CAP + PR_MONITOR_LIST_HISTORY) as {
@@ -410,8 +456,9 @@ export class PrMonitorStore {
       }[]
     ).map((r) => this.read(operatorId, conversationId, r.id));
   }
-  /** Operator-wide read model for All pull requests: renewable rows first, then
-   * recent terminal rows, bounded by `limit`. Reports whether rows were omitted. */
+  /** Operator-wide read model for All pull requests: rows that hold a Watch slot
+   * first, then the most recently read others, bounded by `limit`. Reports
+   * whether rows were omitted. */
   listOperator(
     operatorId: string,
     limit: number,
@@ -422,7 +469,7 @@ export class PrMonitorStore {
          LEFT JOIN pr_monitor_observations o ON o.operator_id=s.operator_id
            AND o.repository_id=s.repository_id AND o.pr_node_id=s.pr_node_id
          WHERE s.operator_id=?
-         ORDER BY json_extract(s.data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}),
+         ORDER BY ${holdsSlotSql('s.data')} DESC,
            json_extract(o.data,'$.lastSuccessfulRefreshAt') DESC, s.id
          LIMIT ?`,
       )
@@ -827,6 +874,14 @@ export class PrMonitorStore {
         view.subscription.lifecycle === 'removed' || view.subscription.lifecycle === 'merged';
       if (authority.kind === 'pr-watch' && terminal && authority.revokedAt === null)
         throw Error('subscription_unavailable');
+      // A row that holds no slot (stopped, superseded, closed) takes one to start.
+      if (
+        authority.kind === 'pr-watch' &&
+        authority.revokedAt === null &&
+        !holdsSlot(view.subscription) &&
+        this.watchLimit(input.operatorId, input.conversationId)
+      )
+        throw Error('subscription_limit');
       if (authority.kind === 'pr-watch') {
         view.subscription.watch = ref;
         if (!terminal)
@@ -1575,16 +1630,11 @@ export class PrMonitorStore {
       const execution = input.execution();
       if (!input.covers(source.subscription.github.connectionId, execution))
         return skipped('connection_not_covered');
-      const renewable = (
-        this.db
-          .prepare(
-            `SELECT count(*) n FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
-             AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
-          )
-          .get(input.operatorId, input.to) as { n: number }
-      ).n;
-      // The replaced row counts toward the cap now and not after the move.
-      if (renewable - (target ? 1 : 0) >= PR_MONITOR_CONVERSATION_CAP)
+      // A replaced row's slot is free after the move.
+      const used =
+        this.slots(input.operatorId, input.to).conversation -
+        (target && holdsSlot(target.subscription) ? 1 : 0);
+      if (holdsSlot(source.subscription) && used >= PR_MONITOR_CONVERSATION_CAP)
         return skipped('subscription_limit');
       if (target) this.deleteRow(target.subscription.id);
       const movedFrom = source.subscription.conversationId;
@@ -1999,19 +2049,12 @@ export class PrMonitorStore {
             'SELECT 1 FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=? AND repository_id=? AND pr_node_id=?',
           )
           .get(r.operator_id, input.to, s.github.repositoryId, s.github.prNodeId);
-        const renewable = (
-          this.db
-            .prepare(
-              `SELECT count(*) n FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
-               AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
-            )
-            .get(r.operator_id, input.to) as { n: number }
-        ).n;
         const reason = duplicate
           ? 'already_watched_in_new_term'
           : this.pendingWatchRevocation(s.id)
             ? 'revocation_pending'
-            : renewable >= PR_MONITOR_CONVERSATION_CAP
+            : holdsSlot(s) &&
+                this.slots(r.operator_id, input.to).conversation >= PR_MONITOR_CONVERSATION_CAP
               ? 'subscription_limit'
               : null;
         if (reason) {

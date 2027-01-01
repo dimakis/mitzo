@@ -886,14 +886,11 @@ export function createPrMonitorController(options: Options) {
       input.pr < 1
     )
       throw Error('invalid_pull_request');
-    const existing = options.eventStore.prMonitor
-      .list('ordinary:user', input.conversationId)
-      .find(
-        (v) =>
-          v.subscription.github.owner.toLowerCase() === repoOwner.toLowerCase() &&
-          v.subscription.github.name.toLowerCase() === name.toLowerCase() &&
-          v.subscription.github.pr === input.pr,
-      );
+    const existing = options.eventStore.prMonitor.findPullRequest(
+      'ordinary:user',
+      input.conversationId,
+      { owner: repoOwner, name, pr: input.pr },
+    );
     // The start is confirmed first; a failed retirement is reported and the
     // next start or the periodic pass retries it.
     const keep = (subscriptionId: string) => {
@@ -1568,6 +1565,9 @@ export function createPrMonitorController(options: Options) {
       const accountId = options.conversationAccountId?.(conversationId);
       return accountId ? repositoryCoverage(repository, accountId) : undefined;
     },
+    /** The cap that leaves no room for another Watch in this chat, if any. */
+    watchLimit: (conversationId: string) =>
+      options.eventStore.prMonitor.watchLimit('ordinary:user', conversationId),
     /** Bring a watching subscription's next observation forward (a push to its
      * branch was seen locally). No read, grant or revival happens here. */
     refreshSoon: (conversationId: string, subscriptionId: string) =>
