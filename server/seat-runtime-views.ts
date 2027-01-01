@@ -34,6 +34,8 @@ export interface SeatRuntimeViewDeps {
   /** Active, paused or blocked timers that will prompt the chat. */
   liveTimers(chatId: string): number;
   blockedTimers?(seatId: string): SessionTimer[];
+  /** Seat automation lapse warning (seat-authority.ts seatAuthorityItems). */
+  authorityItems?(seatId: string, now: number): NeedsYouItem[];
   diskFloor?(): DiskFloorReading | undefined;
   /** Worker rotation's Needs you items (manual rotation due, Telos reassign). */
   rotationItems?(seatId: string, now: number): { items: NeedsYouItem[]; unavailable: boolean };
@@ -75,6 +77,9 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
           ? (now) =>
               withSpan('seat.needs_you.worker_rotation', {}, () => deps.rotationItems!(seatId, now))
           : undefined,
+        authorityItems: deps.authorityItems
+          ? (now) => deps.authorityItems!(seatId, now)
+          : undefined,
         blockedTimers: deps.blockedTimers ? () => deps.blockedTimers!(seatId) : undefined,
         diskFloor: deps.diskFloor,
         scope: view,
@@ -89,7 +94,8 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
     watches: deps.watches,
     liveTimers: deps.liveTimers,
     // Requests waiting on the operator (Inbox approvals, questions, timers to
-    // resume); the seat-derived PR items are about rows, not decisions.
+    // resume); the seat-derived PR and sign-in items are about rows or the
+    // operator's login, not decisions in a chat.
     needsYouChats: (seatId) =>
       new Set(
         needsYou(seatId, 'seat')
@@ -98,7 +104,8 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
             (item) =>
               item.kind !== 'merge_ready' &&
               item.kind !== 'orphaned_prs' &&
-              item.kind !== 'worker_telos_reassign',
+              item.kind !== 'worker_telos_reassign' &&
+              item.kind !== 'seat_authority',
           )
           .flatMap((item) => (item.chat ? [item.chat.id] : [])),
       ),

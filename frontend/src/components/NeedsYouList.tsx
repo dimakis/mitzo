@@ -161,19 +161,21 @@ function Row({
                           ? 'This worker reached the seat’s rotation rule, and the seat rotates workers only when you start it. Rotate now asks it to write its row and push, then hands its PRs, Watches and timers to a fresh successor; the worker becomes read-only.'
                           : entry.kind === 'worker_telos_reassign'
                             ? 'A rotation never moves Telos ownership. If the item still names the old worker, reassign it to the successor with the reviewed replace-owner flow from the successor’s chat.'
-                            : entry.kind === 'orphaned_prs'
-                              ? 'This worker has been offline past the seat’s idle period and no live member watches these PRs, so Mitzo did not move them. Open the worker to continue, or ask the seat term to hand them to another worker.'
-                              : entry.kind === 'disk'
-                                ? entry.id === DISK_LOW_ITEM_ID
-                                  ? 'New chats, workspaces and sub-agents still start. The Disk page shows what is using space and what can be reclaimed.'
-                                  : 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
-                                : entry.kind === 'resume'
-                                  ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
-                                  : entry.respond
-                                    ? 'Open the chat to review the full request.'
-                                    : entry.kind === 'inbox'
-                                      ? 'Review this in Inbox.'
-                                      : 'This request is answered in its own chat.'}
+                            : entry.kind === 'seat_authority'
+                              ? 'Seat rotation and check-in timers act under your newest Mitzo login. When no login is current they wait. Signing in again on any device keeps them running; a sign-out everywhere stops them until you sign in.'
+                              : entry.kind === 'orphaned_prs'
+                                ? 'This worker has been offline past the seat’s idle period and no live member watches these PRs, so Mitzo did not move them. Open the worker to continue, or ask the seat term to hand them to another worker.'
+                                : entry.kind === 'disk'
+                                  ? entry.id === DISK_LOW_ITEM_ID
+                                    ? 'New chats, workspaces and sub-agents still start. The Disk page shows what is using space and what can be reclaimed.'
+                                    : 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
+                                  : entry.kind === 'resume'
+                                    ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
+                                    : entry.respond
+                                      ? 'Open the chat to review the full request.'
+                                      : entry.kind === 'inbox'
+                                        ? 'Review this in Inbox.'
+                                        : 'This request is answered in its own chat.'}
               </p>
               <Link className="home-secondary" to={entry.target}>
                 {entry.targetLabel}

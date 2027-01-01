@@ -49,7 +49,7 @@ export function seatSnapshotFilename(seatId: string) {
 }
 
 function needsYouCounts(view: NeedsYouView) {
-  const byKind = {
+  const byKind: Record<NeedsYouView['items'][number]['kind'], number> = {
     approval: 0,
     question: 0,
     inbox: 0,
@@ -60,6 +60,7 @@ function needsYouCounts(view: NeedsYouView) {
     worker_held: 0,
     worker_rotation_due: 0,
     worker_telos_reassign: 0,
+    seat_authority: 0,
   };
   const byRelation = { seat: 0, worker: 0, unlinked: 0 };
   for (const item of view.items) {

@@ -47,6 +47,7 @@ const UNAVAILABLE_COPY: Record<NeedsYouSource, string> = {
   orphaned_prs: 'offline workers’ PRs couldn’t be checked',
   worker_held: 'held workers couldn’t be checked',
   worker_rotation: 'worker rotations couldn’t be checked',
+  seat_authority: 'seat sign-in couldn’t be checked',
 };
 
 /** The Needs you caption's missing sources, so a failed source never disappears silently. */
@@ -67,6 +68,7 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   worker_held: 'Workers',
   worker_rotation_due: 'Workers',
   worker_telos_reassign: 'Workers',
+  seat_authority: 'Sign-in',
   disk: 'Disk',
 };
 

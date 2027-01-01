@@ -165,6 +165,9 @@ export function needsYouView(input: {
    * after a rotation (SeatRotationService.dueWorkerItems); its own source.
    * `unavailable`: some worker could not be read, so its item may be missing. */
   rotationItems?: (now: number) => { items: NeedsYouItem[]; unavailable: boolean };
+  /** Seat automation about to stop, or stopped, for want of a current
+   * operator login (seat-authority.ts); its own source, like heldItems. */
+  authorityItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -227,6 +230,17 @@ export function needsYouView(input: {
     log.error('Worker rotation items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'worker_rotation_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.authorityItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('seat_authority');
+    log.error('Seat authority item unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'seat_authority_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });
