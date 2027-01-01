@@ -644,8 +644,9 @@ seat that owns the PR's chat:
   retention closes them at the deploy that contains them (see Ledger
   retention). A pull request that landed inside a batch counts as merged,
   although GitHub shows it as closed: PR Watch looks for the commit on the base
-  branch that carries `Pull-request: #<number>` and `Approved-head: <head>`, and
-  that commit is its `mergedSha`.
+  branch that carries `Pull-request: #<number>` and `Approved-head: <head>` and
+  that GitHub says came from a merged pull request on a `land/` branch. That
+  commit is its `mergedSha`.
 - **Rows close** when the PR closes unmerged (another member's "closed" counts
   only if it is no older than the row, as a closed PR can be reopened), when the
   owner's Watch stops (paused or unavailable), and when the owner chat is
