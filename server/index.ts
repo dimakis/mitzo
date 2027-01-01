@@ -1,5 +1,4 @@
 // Fail before application imports can create stores, routes or recovery owners.
-import { telosStores } from './telos-stores.js';
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
 import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
@@ -175,6 +174,7 @@ import { WorkflowTemplateStore, seedBuiltInTemplates } from './workflow-template
 import { SignalProcessor } from './signal-processor.js';
 import { TaskOrchestrator } from './task-orchestrator.js';
 import { assertTelosWorkExecutionAuthority } from './telos-work-execution-authority.js';
+import { telosStores } from './telos-stores.js';
 import type { TelosWorkStore } from './telos-work-store.js';
 import { telosDatabasePath } from './telos-database.js';
 import { isValidInternalToken } from './internal-token.js';
