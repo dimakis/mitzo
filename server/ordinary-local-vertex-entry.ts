@@ -27,6 +27,7 @@ import { assertOwnedVertexQueueControl } from './ordinary-local-vertex-queue.js'
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { SharedAuthorityProof } from './shared-authority-proof.js';
 import type { AuthSession } from './auth.js';
+import { acceptResume, refuseResume } from './resume-refusal.js';
 const unavailable = () => Error('Owned Local Claude runtime unavailable');
 /**
  * Startup dispatches currently owned by this process. A command is durably
@@ -68,12 +69,14 @@ export async function continueOwnedLocalVertexQueue(
   await owner.sdkTurns.resumeQueue();
 }
 export function canResumeOwnedLocalVertexDriver(sessionId: string, authSessionId: string): boolean {
+  let check = 'resume.route';
   try {
     if (
       process.env.MITZO_ORDINARY_LOCAL_VERTEX_ENABLED !== '1' ||
       !hasPersistentRevocationAuthority()
     )
-      return false;
+      throw unavailable();
+    check = 'resume.custody';
     const meta = eventStore.getSession(sessionId),
       custody = eventStore.getOrdinaryLocalVertexCustody(sessionId);
     if (
@@ -89,7 +92,8 @@ export function canResumeOwnedLocalVertexDriver(sessionId: string, authSessionId
         custody.binding.account,
       )
     )
-      return false;
+      throw unavailable();
+    check = 'resume.account';
     const profiles = loadAccountProfiles();
     profiles.resumeRouting(meta.accountBinding);
     const env = profiles.sdkEnv(
@@ -100,16 +104,20 @@ export function canResumeOwnedLocalVertexDriver(sessionId: string, authSessionId
         ),
       ),
     );
+    check = 'resume.credential';
     reopenClaudeSdkCredentials(custody.credentialAuthority, env);
-    return (
-      !!meta &&
-      !!custody &&
-      ordinaryOperatorOwnsConversation(custody.authSessionId, authSessionId) &&
-      !eventStore.hasUncertainOrdinaryCommand(sessionId) &&
-      (!meta.executionPhase || meta.executionPhase === 'TERMINAL')
-    );
-  } catch {
-    return false;
+    check = 'resume.operator_login';
+    if (!ordinaryOperatorOwnsConversation(custody.authSessionId, authSessionId))
+      throw unavailable();
+    check = 'resume.previous_turn';
+    if (
+      eventStore.hasUncertainOrdinaryCommand(sessionId) ||
+      (meta.executionPhase && meta.executionPhase !== 'TERMINAL')
+    )
+      throw unavailable();
+    return acceptResume(sessionId);
+  } catch (error) {
+    return refuseResume(sessionId, annotateAuthorityFailure(error, check));
   }
 }
 export async function sendOwnedLocalVertexCommand(input: {
