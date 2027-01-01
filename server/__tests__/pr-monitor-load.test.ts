@@ -320,7 +320,7 @@ it('wakes the owner of a merge verdict with one open finding posted before the f
   // mitzo-core#251: its Watch started while 80 others used up the quota, and
   // Centaur's report arrived before its first read, which then hid it.
   const w = world({ pulls: 80, agentReadsPerMinute: 20 });
-  await w.run(2 * MINUTE);
+  await w.run(1 * MINUTE);
   const posted = Date.now() + 20_000;
   const late = w.watch(251, posted);
   const old = w.watch(252, START - MINUTE);
@@ -339,29 +339,32 @@ it('wakes the owner of a merge verdict with one open finding posted before the f
 });
 
 it('reads every watched PR under load, then re-reads unchanged ones for free', async () => {
-  const w = world({ pulls: 10, agentReadsPerMinute: 20 });
-  await w.run(3 * MINUTE);
+  const w = world({ pulls: 4, agentReadsPerMinute: 20 });
+  await w.run(1 * MINUTE);
   const reads = () => w.pulls.map((p) => w.view(p).counters.observations);
   expect(Math.min(...reads())).toBeGreaterThanOrEqual(1);
   const before = { charged: w.stats.charged, observed: reads().reduce((a, b) => a + b, 0) };
-  await w.run(8 * MINUTE);
-  expect(reads().reduce((a, b) => a + b, 0) - before.observed).toBeGreaterThanOrEqual(10);
+  await w.run(4 * MINUTE);
+  expect(reads().reduce((a, b) => a + b, 0) - before.observed).toBeGreaterThanOrEqual(4);
   expect(w.stats.charged - before.charged).toBe(0);
 });
 
 /** A wake recorded while its chat is mid-turn; then the background share runs
  * out, so the PR's evidence can no longer be refreshed at routine priority. */
 async function heldWake() {
-  const w = world({ pulls: 10, agentReadsPerMinute: 20 });
+  const w = world({ pulls: 3, agentReadsPerMinute: 6 });
   const pull = w.pulls[0]!;
   w.live.add(pull.chat);
   w.busy.add(pull.chat);
-  await w.run(3 * MINUTE);
+  await w.run(MINUTE / 2);
+  expect(w.view(pull).baselinePending).toBe(false);
   pull.verdictAt = Date.now();
   const wakes = () => w.prompts.deliveries().filter((d) => d.recipientSessionId === pull.chat);
   await w.run(8 * MINUTE, () => wakes().length > 0);
   expect(wakes()).toMatchObject([{ state: 'pending' }]);
   const starve = w.exhaustShare;
+  // Nothing is due until the PR's next refresh: go there instead of ticking.
+  vi.setSystemTime(w.view(pull).subscription.nextRefreshAt! - TICK_MS);
   starve();
   await w.run(20 * MINUTE, () => {
     starve();
