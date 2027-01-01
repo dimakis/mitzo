@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { EventStore } from '../src/event-store.js';
 import Database from 'better-sqlite3';
-import { GitHubReadQuota } from '../src/github-read-quota.js';
+import { GITHUB_QUOTA_RESERVATIONS, GitHubReadQuota } from '../src/github-read-quota.js';
 const stores: EventStore[] = [];
 afterEach(() => stores.splice(0).forEach((s) => s.close()));
 const fixture = () => {
@@ -37,30 +37,40 @@ it('compacts bounded receipts under an epoch fence without admitting forgotten I
   const db = new Database(':memory:');
   try {
     const q = new GitHubReadQuota(db);
-    let first = '';
-    for (let i = 0; i < 4200; i++) {
-      const now = 1000 + i * 61000;
+    const read = (now: number) => {
       q.observe('github:42', { limit: 5000, remaining: 5000, resetAt: now + 60000 }, now);
       const requestId = q.requestId(now);
-      if (!i) first = requestId;
       const receipt = q.reserve({ ...request('unused'), requestId, now });
       q.start(receipt.id, now);
       q.finish(receipt.id);
-    }
-    expect(db.prepare('SELECT count(*) n FROM github_read_reservations').get()).toMatchObject({
-      n: expect.any(Number),
-    });
-    const rows = db
-      .prepare(
-        'SELECT count(*) n, sum(length(id)+length(fingerprint)+length(principal_id)+length(connection_id)+40) bytes FROM github_read_reservations',
-      )
-      .get() as { n: number; bytes: number };
-    expect(rows.n).toBeLessThanOrEqual(4096);
-    expect(rows.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
-    expect(() => q.reserve({ ...request('unused'), requestId: first, now: 300000000 })).toThrow(
+      return requestId;
+    };
+    const stored = () =>
+      db
+        .prepare(
+          'SELECT count(*) n, sum(length(id)+length(fingerprint)+length(principal_id)+length(connection_id)+40) bytes FROM github_read_reservations',
+        )
+        .get() as { n: number; bytes: number };
+    const first = read(1000);
+    // Fill the store with copies of that finished receipt instead of 4095 reads.
+    db.prepare(
+      `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?)
+       INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged,paced)
+       SELECT printf('q1:1:%036d',i),principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged,paced
+       FROM github_read_reservations, seq WHERE id=?`,
+    ).run(GITHUB_QUOTA_RESERVATIONS - 1, first);
+    expect(stored().n).toBe(GITHUB_QUOTA_RESERVATIONS);
+    expect(stored().bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    // Receipts of the last minute still bound the window: nothing is forgotten.
+    expect(() => q.requestId(2000)).toThrow('quota_retention_limit');
+    expect(stored().n).toBe(GITHUB_QUOTA_RESERVATIONS);
+    for (let i = 1; i <= 5; i++) read(1000 + i * 61000);
+    expect(stored().n).toBe(5);
+    expect(() => q.reserve({ ...request('unused'), requestId: first, now: 400000 })).toThrow(
       'reservation_epoch_expired',
     );
-    expect(q.inspect('github:42').charged).toBe(4200);
+    // Forgetting receipts never forgets what was charged.
+    expect(q.inspect('github:42').charged).toBe(6);
   } finally {
     db.close();
   }
