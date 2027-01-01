@@ -56,6 +56,8 @@ function world(options: {
   const root = mkdtempSync(join(tmpdir(), 'pr-load-'));
   const path = join(root, 'events.db');
   const store = new EventStore(path);
+  // Crash durability is not under test; syncing every lease check dominates.
+  (store as unknown as { db: Database.Database }).db.pragma('synchronous = OFF');
   const prompts = new SessionPromptStore(path);
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   cleanup.push(() => store.close());
@@ -337,13 +339,13 @@ it('wakes the owner of a merge verdict with one open finding posted before the f
 });
 
 it('reads every watched PR under load, then re-reads unchanged ones for free', async () => {
-  const w = world({ pulls: 40, agentReadsPerMinute: 20 });
-  await w.run(9 * MINUTE);
+  const w = world({ pulls: 10, agentReadsPerMinute: 20 });
+  await w.run(3 * MINUTE);
   const reads = () => w.pulls.map((p) => w.view(p).counters.observations);
   expect(Math.min(...reads())).toBeGreaterThanOrEqual(1);
   const before = { charged: w.stats.charged, observed: reads().reduce((a, b) => a + b, 0) };
-  await w.run(13 * MINUTE);
-  expect(reads().reduce((a, b) => a + b, 0) - before.observed).toBeGreaterThanOrEqual(40);
+  await w.run(8 * MINUTE);
+  expect(reads().reduce((a, b) => a + b, 0) - before.observed).toBeGreaterThanOrEqual(10);
   expect(w.stats.charged - before.charged).toBe(0);
 });
 

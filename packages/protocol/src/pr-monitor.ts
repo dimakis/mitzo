@@ -329,7 +329,8 @@ export type PrMonitorSharedObservation = {
    * read less often). Absent on rows stored before this was recorded. */
   changedAt?: number;
   /** Since when a recorded wake has been held back by delayed evidence. The PR
-   * is read before every other one until a complete read clears this. */
+   * is read before every other one until a read completes or fails for a
+   * reason other than quota. */
   wakeWaitingAt?: number | null;
 };
 /** A finding as read. `occurredAt` is GitHub's own time for it, when GitHub

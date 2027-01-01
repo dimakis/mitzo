@@ -1166,6 +1166,12 @@ export class PrMonitorStore {
         this.save(view);
         return this.compose(view);
       }
+      // Any other failure ends the priority a waiting wake was given: that read
+      // was made and did not help, so the next one keeps its ordinary place,
+      // pace and backoff. Delivery asks again if its wake still needs one.
+      const waiting = this.shared(view.subscription);
+      if (typeof waiting.wakeWaitingAt === 'number')
+        this.saveShared({ ...waiting, wakeWaitingAt: null });
       // A failed read of the PR itself is the PR's: it backs off once for
       // every Watch of it, and each watching Watch's wake state is invalidated.
       if (isSharedPrMonitorDiagnostic(diagnostic)) {

@@ -725,6 +725,31 @@ describe('one shared observation per pull request', () => {
     expect(order(100_001)).toEqual([first, live, idle]);
   });
 
+  it('ends the priority of a waiting wake once its read failed for another reason', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    const waiting = () =>
+      s.prMonitor.sharedObservation('ordinary:user', 'repo-node', 'pr-node')?.wakeWaitingAt;
+    const ask = (at: number) => s.prMonitor.expediteWake('ordinary:user', 'chat', id, at);
+    expect(ask(2000)).toBe(true);
+    // Waiting for quota keeps it: nothing was read yet.
+    failAs(s, 'chat', id, 3000, { code: 'quota_delayed', stage: 'read', nextRefreshAt: 4000 });
+    expect(waiting()).toBe(2000);
+    failAs(s, 'chat', id, 4000, { code: 'incomplete', stage: 'read', nextRefreshAt: 64_000 });
+    expect(waiting()).toBeNull();
+    expect(ask(5000)).toBe(false);
+    expect(s.prMonitor.due(5000)).toEqual([]);
+    // The same for a failure of the reading Watch itself.
+    publishAs(s, 'chat', id, 70_000);
+    expect(ask(71_000)).toBe(true);
+    failAs(s, 'chat', id, 72_000, {
+      code: 'authority_unavailable',
+      stage: 'read',
+      nextRefreshAt: null,
+    });
+    expect(waiting()).toBeNull();
+  });
+
   it('reads an unchanged PR less often, and a changed one at its normal pace again', () => {
     const s = twoWatches();
     const next = () => s.prMonitor.read('ordinary:user', 'chat', id).subscription.nextRefreshAt!;
