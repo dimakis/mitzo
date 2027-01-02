@@ -2,6 +2,25 @@ import { expect, it, vi } from 'vitest';
 import { parseGitHubReadResponse } from '../github-read-response.js';
 import { createPrMonitorGitHubReader } from '../pr-monitor-github.js';
 import type { PrMonitorReadRequest } from '../pr-monitor-observer.js';
+
+/** Information lines, recorded while still written through the real logger. */
+const loggedInfo = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return {
+        ...logger,
+        info: (message: string, ctx?: Record<string, unknown>) => {
+          loggedInfo(message, ctx);
+          logger.info(message, ctx);
+        },
+      };
+    },
+  };
+});
 const head = 'a'.repeat(40),
   base = 'b'.repeat(40);
 const subscription = {
@@ -88,6 +107,101 @@ it('verifies authenticated principal and canonical opening PR without trusting r
   expect(transport.mock.calls.map((c) => c[0])).toEqual(['/user', '/repos/owner/repo/pulls/7']);
   transport.mockResolvedValue({ status: 200, headers: {}, data: { id: 43 } });
   await expect(reader(request('pr'))).rejects.toThrow('connection_unavailable');
+});
+it('reports a PR that landed inside a batch as merged, from GitHub evidence alone', async () => {
+  const landed = 'c'.repeat(40);
+  const repo = { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } };
+  const closed = {
+    node_id: 'pr-node',
+    number: 7,
+    title: 'Example',
+    state: 'closed',
+    merged: false,
+    merge_commit_sha: 'd'.repeat(40),
+    closed_at: '2027-01-01T17:08:20Z',
+    head: { sha: head },
+    base: { sha: base, ref: 'main', repo },
+  };
+  const batch = {
+    merged_at: '2027-01-01T17:08:17Z',
+    head: { ref: 'land/0123456789ab', repo },
+    base: { ref: 'main' },
+  };
+  const message = (pr: number, sha: string) =>
+    `feat: example (#${pr})\n\nPull-request: #${pr}\nApproved-head: ${sha}`;
+  const read = async ({
+    messages = [message(7, head)],
+    pull = closed as object,
+    pulls = [batch] as object[],
+    commitsStatus = 200,
+    pullsStatus = 200,
+  }) => {
+    const transport = vi.fn(async (endpoint: string) => {
+      const reply = (data: unknown, status = 200) => ({ status, headers: {}, data });
+      if (endpoint === '/user') return reply({ id: 42 });
+      if (endpoint.endsWith('/pulls')) return reply(pulls, pullsStatus);
+      if (endpoint.includes('/commits?'))
+        return reply(
+          messages.map((m) => ({ sha: landed, commit: { message: m } })),
+          commitsStatus,
+        );
+      return reply(pull);
+    });
+    const reserve = vi.fn();
+    const reader = createPrMonitorGitHubReader({
+      transport,
+      assertConnection: () => undefined,
+      observeQuota: () => undefined,
+    });
+    const result = await reader({ ...request('pr'), reserveAdditional: reserve });
+    return { result, endpoints: transport.mock.calls.map((c) => c[0]), reserve };
+  };
+  const batched = await read({ messages: [message(8, 'e'.repeat(40)), message(7, head)] });
+  expect(batched.result.data).toMatchObject({
+    state: 'merged',
+    mergeCommit: landed,
+    batched: true,
+  });
+  expect(batched.endpoints).toEqual([
+    '/user',
+    '/repos/owner/repo/pulls/7',
+    // Five minutes past the close: the commit's own clock may run ahead.
+    '/repos/owner/repo/commits?sha=main&until=2027-01-01T17%3A13%3A20.000Z&per_page=50',
+    `/repos/owner/repo/commits/${landed}/pulls`,
+  ]);
+  expect(batched.reserve).toHaveBeenCalledTimes(3);
+  for (const other of [
+    // Another head of this PR, this head under another number, a mention in text.
+    { messages: [message(7, 'e'.repeat(40))] },
+    { messages: [message(77, head)] },
+    { messages: [`fix: see Pull-request: #7 and Approved-head: ${head}`] },
+    // The lines came in through something that is not a merged batch here.
+    { pulls: [] },
+    { pulls: [{ ...batch, head: { ref: 'feat/quotes-them', repo } }] },
+    { pulls: [{ ...batch, merged_at: null }] },
+    { pulls: [{ ...batch, head: { ...batch.head, repo: { node_id: 'fork' } } }] },
+    { pulls: [{ ...batch, head: { ...batch.head, repo: null } }] },
+    { pulls: [{ ...batch, base: { ref: 'other' } }] },
+  ]) {
+    const { data } = (await read(other)).result;
+    expect(data).toMatchObject({ state: 'closed' });
+    expect(data).not.toHaveProperty('mergeCommit');
+  }
+  // Unread evidence does not prove that the PR was dropped.
+  expect((await read({ commitsStatus: 502 })).result.status).toBe(502);
+  expect((await read({ pullsStatus: 502 })).result.status).toBe(502);
+  // A deleted base branch is told apart, and logged: the PR was just readable.
+  expect((await read({ commitsStatus: 404 })).result).toMatchObject({
+    status: 200,
+    data: { state: 'closed' },
+  });
+  expect(JSON.stringify(loggedInfo.mock.calls)).toContain('pr_watch_batch_base_missing');
+  // An open or an ordinarily merged PR costs no further read.
+  for (const pull of [
+    { ...closed, state: 'open', closed_at: null },
+    { ...closed, merged: true },
+  ])
+    expect((await read({ pull })).endpoints).toHaveLength(2);
 });
 const checkRun = (overrides: Record<string, unknown> = {}) => ({
   id: 10,

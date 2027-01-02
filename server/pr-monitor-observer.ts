@@ -42,6 +42,8 @@ const pullSchema = z.object({
   createdAt: z.number().int().nonnegative().optional(),
   // A merged PR's merge commit: deploy tracking only, not identity.
   mergeCommit: sha.optional(),
+  // It landed inside a batch, so GitHub itself shows it as closed.
+  batched: z.boolean().optional(),
 });
 const ciSchema = z.object({
   id: ref,
@@ -642,7 +644,9 @@ export class PrMonitorObserver {
           sourceIds: [`${closing.state}:${closing.headSha}`],
           summary:
             closing.state === 'merged'
-              ? 'The pull request was merged.'
+              ? closing.batched
+                ? `The pull request landed on its base branch as ${closing.mergeCommit}, in a batch. GitHub shows it as closed, not merged.`
+                : 'The pull request was merged.'
               : 'The pull request was closed without merging.',
           references: [],
           truncated: false,
