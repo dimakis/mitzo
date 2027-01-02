@@ -106,6 +106,12 @@ fi
 rewrite_env_value MITZO_OPENSHELL_POLICY "$RELEASE_DIR/docs/spikes/openshell-codex/openshell-openai-api-policy.yaml"
 rewrite_env_value MITZO_CONNECTIONS_JIRA_PROFILE_PATH "$RELEASE_DIR/infra/openshell/providers/mitzo-jira-readonly.yaml"
 rewrite_env_value MITZO_CONNECTIONS_PROBE_POLICY "$RELEASE_DIR/infra/openshell/providers/mitzo-jira-probe-policy.yaml"
+# The GitHub probe policy is optional; rewrite it only when the operator selects it.
+GITHUB_PROBE_SELECTED=0
+if grep -q '^MITZO_CONNECTIONS_GITHUB_PROBE_POLICY=' "$RELEASE_DIR/.env"; then
+  GITHUB_PROBE_SELECTED=1
+  rewrite_env_value MITZO_CONNECTIONS_GITHUB_PROBE_POLICY "$RELEASE_DIR/infra/openshell/providers/mitzo-github-probe-policy.yaml"
+fi
 rewrite_env_value MITZO_OPENSHELL_IMAGE "$(manifest_value runtime.image)"
 rewrite_env_value OPENSHELL_WORKSPACE "$(manifest_value defaults.workspace)"
 rewrite_env_value MITZO_OPENSHELL_WEB_SEARCH "$(manifest_value defaults.webSearch)"
@@ -131,6 +137,9 @@ rewrite_env_value MITZO_OPENSHELL_STACK_MANIFEST "$FINAL_RELEASE_DIR/infra/opens
 rewrite_env_value MITZO_OPENSHELL_POLICY "$FINAL_RELEASE_DIR/docs/spikes/openshell-codex/openshell-openai-api-policy.yaml"
 rewrite_env_value MITZO_CONNECTIONS_JIRA_PROFILE_PATH "$FINAL_RELEASE_DIR/infra/openshell/providers/mitzo-jira-readonly.yaml"
 rewrite_env_value MITZO_CONNECTIONS_PROBE_POLICY "$FINAL_RELEASE_DIR/infra/openshell/providers/mitzo-jira-probe-policy.yaml"
+if [ "$GITHUB_PROBE_SELECTED" = 1 ]; then
+  rewrite_env_value MITZO_CONNECTIONS_GITHUB_PROBE_POLICY "$FINAL_RELEASE_DIR/infra/openshell/providers/mitzo-github-probe-policy.yaml"
+fi
 mv "$RELEASE_DIR" "$FINAL_RELEASE_DIR"
 rmdir "$RELEASE_TEMP"
 RELEASE_TEMP=""
@@ -149,6 +158,13 @@ fi
 )
 
 echo "Released $SOURCE_COMMIT from $REMOTE_REF to $RELEASE_DIR"
+
+# The next release renews its runtime declarations from the files the canonical
+# .env selects. Select this live release's, which retention keeps. Failure only
+# warns: retention also keeps any release the canonical still selects.
+node "$RELEASE_DIR/scripts/select-release-declarations.mjs" --release "$RELEASE_DIR" \
+  --runtime-env "$RUNTIME_ROOT/.env" ||
+  echo "Warning: canonical runtime declarations still select an older release" >&2
 
 # Release retention: keep the live release and one rollback, prune older ones.
 # MITZO_RELEASE_RETENTION=off in this shell or in the runtime .env disables it.

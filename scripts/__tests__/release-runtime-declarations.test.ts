@@ -24,6 +24,9 @@ import {
   checkRuntimeDeclarations,
   prepareRuntimeDeclarations,
   readPrivateEnvironment,
+  runtimeDeclarationFileKeys,
+  selectReleaseDeclarations,
+  writeReleaseDeclarationSelection,
 } from '../lib/release-runtime-declarations.mjs';
 const runtime = { codex, responses, vertex };
 const roots: string[] = [];
@@ -108,6 +111,57 @@ it('repairs the actual cross-release failure with compiled-runtime-equivalent va
   const unchanged = readPrivateEnvironment(join(f.next, '.env'));
   expect(prepareRuntimeDeclarations(f.next, unchanged, runtime).changed).toBe(false);
   expect(readPrivateEnvironment(join(f.next, '.env'))).toBe(unchanged);
+});
+it('selects the live release in the canonical .env so the next release renews after retention prunes the old one', () => {
+  const f = fixture();
+  // The canonical runtime .env is a symlink to private operator config.
+  const config = join(f.root, 'config');
+  mkdirSync(config, { mode: 0o700 });
+  const canonicalFile = join(config, 'production.env');
+  writeFileSync(canonicalFile, f.source, { mode: 0o600 });
+  const canonical = join(f.root, 'canonical.env');
+  symlinkSync(canonicalFile, canonical);
+  prepareRuntimeDeclarations(f.next, f.source, runtime);
+  const live = f.env();
+
+  expect(writeReleaseDeclarationSelection(canonical, f.next).sort()).toEqual(
+    runtimeDeclarationFileKeys.filter((name) => name in live).sort(),
+  );
+  const selected = parse(readPrivateEnvironment(canonicalFile));
+  expect(selected).toEqual({ ...parse(f.source), ...pick(live) });
+  expect(lstatSync(canonical).isSymbolicLink()).toBe(true);
+  expect(readFileSync(canonicalFile + '.before-release-selection', 'utf8')).toBe(f.source);
+  expect(writeReleaseDeclarationSelection(canonical, f.next)).toEqual([]);
+
+  // Retention prunes the release the old canonical selected; the next release
+  // copies the canonical and still renews its declarations.
+  // (Host binaries stay; pruning removes the old release's declaration files.)
+  for (const file of Object.keys(f.contents)) rmSync(join(f.previous, file));
+  const after = join(f.root, 'after');
+  mkdirSync(after, { mode: 0o700 });
+  const source = readPrivateEnvironment(canonicalFile);
+  writeFileSync(join(after, '.env'), source, { mode: 0o600 });
+  expect(prepareRuntimeDeclarations(after, source, runtime).targets).toHaveLength(4);
+});
+function pick(env: Record<string, string>) {
+  return Object.fromEntries(
+    runtimeDeclarationFileKeys.filter((k) => k in env).map((k) => [k, env[k]]),
+  );
+}
+it('refuses to select declarations outside the release or edits that change other settings', () => {
+  const f = fixture();
+  prepareRuntimeDeclarations(f.next, f.source, runtime);
+  const live = readPrivateEnvironment(join(f.next, '.env'));
+  // The release .env selecting another release's files is not this release's selection.
+  expect(() =>
+    selectReleaseDeclarations('A=1\n', f.next, f.source.replace('SECRET', 'B')),
+  ).toThrow();
+  // A multi-line value whose continuation looks like a declaration is refused, never split.
+  const multiline = `NOTE="first\nMITZO_ORDINARY_LOCAL_CODEX_TARGET_FILE=x"\n`;
+  expect(() => selectReleaseDeclarations(multiline, f.next, live)).toThrow();
+  const plain = selectReleaseDeclarations('# keep\nA=1\n', f.next, live);
+  expect(plain.source.startsWith('# keep\nA=1\n')).toBe(true);
+  expect(parse(plain.source)).toEqual({ A: '1', ...pick(parse(live)) });
 });
 it.each(['native', 'companion', 'host', 'missing', 'legacy'])(
   'refuses %s without changing the selected environment or previous release',
@@ -275,45 +329,56 @@ exit 0
   expect(check).toBeLessThan(launch);
 });
 
-it.each(['disabled', 'plist-selector', 'shell-selector', 'dotenv-override', 'private-env'])(
-  'checks the actual CLI environment and redacts diagnostics: %s',
-  (kind) => {
-    const f = fixture();
-    mkdirSync(join(f.next, 'scripts'));
-    mkdirSync(join(f.next, 'scripts/lib'));
-    for (const file of [
-      'release-runtime-declarations.mjs',
-      'lib/release-runtime-declarations.mjs',
-      'lib/release-openshell-source.mjs',
-      'lib/openshell-stack-lock-fields.mjs',
-      'lib/reviewed-handler-registration.mjs',
-    ])
-      writeFileSync(join(f.next, 'scripts', file), readFileSync(join('scripts', file)));
-    symlinkSync(realpathSync('node_modules'), join(f.next, 'node_modules'));
-    let source = 'SECRET=never-print-this-secret\n';
-    if (kind === 'dotenv-override') source += 'DOTENV_CONFIG_PATH=never-print-this-secret\n';
-    writeFileSync(join(f.next, '.env'), source);
-    if (kind === 'private-env') chmodSync(join(f.next, '.env'), 0o644);
-    writeFileSync(
-      join(f.next, 'com.mitzo.server.plist'),
-      `<?xml version="1.0"?><plist version="1.0"><dict><key>EnvironmentVariables</key><dict>${kind === 'plist-selector' ? '<key>MITZO_ORDINARY_LOCAL_CODEX_ENABLED</key><string>1</string>' : ''}</dict></dict></plist>`,
-    );
-    const result = spawnSync(
-      process.execPath,
-      [join(f.next, 'scripts/release-runtime-declarations.mjs'), '--check'],
-      {
-        encoding: 'utf8',
-        env: {
-          PATH: process.env.PATH,
-          ...(kind === 'shell-selector' ? { MITZO_ORDINARY_LOCAL_CODEX_ENABLED: '1' } : {}),
-        },
+it.each([
+  'disabled',
+  'plist-selector',
+  'shell-selector',
+  'dotenv-override',
+  'private-env',
+  'missing-declaration',
+])('checks the actual CLI environment and redacts diagnostics: %s', (kind) => {
+  const f = fixture();
+  mkdirSync(join(f.next, 'scripts'));
+  mkdirSync(join(f.next, 'scripts/lib'));
+  for (const file of [
+    'release-runtime-declarations.mjs',
+    'lib/release-runtime-declarations.mjs',
+    'lib/release-openshell-source.mjs',
+    'lib/openshell-stack-lock-fields.mjs',
+    'lib/reviewed-handler-registration.mjs',
+  ])
+    writeFileSync(join(f.next, 'scripts', file), readFileSync(join('scripts', file)));
+  symlinkSync(realpathSync('node_modules'), join(f.next, 'node_modules'));
+  let source = 'SECRET=never-print-this-secret\n';
+  if (kind === 'dotenv-override') source += 'DOTENV_CONFIG_PATH=never-print-this-secret\n';
+  if (kind === 'missing-declaration')
+    source +=
+      'MITZO_ORDINARY_LOCAL_RESPONSES_ENABLED=1\nMITZO_ORDINARY_LOCAL_RESPONSES_TARGET_FILE=/pruned/never-print-this-secret.json\n';
+  writeFileSync(join(f.next, '.env'), source);
+  if (kind === 'private-env') chmodSync(join(f.next, '.env'), 0o644);
+  writeFileSync(
+    join(f.next, 'com.mitzo.server.plist'),
+    `<?xml version="1.0"?><plist version="1.0"><dict><key>EnvironmentVariables</key><dict>${kind === 'plist-selector' ? '<key>MITZO_ORDINARY_LOCAL_CODEX_ENABLED</key><string>1</string>' : ''}</dict></dict></plist>`,
+  );
+  const result = spawnSync(
+    process.execPath,
+    [join(f.next, 'scripts/release-runtime-declarations.mjs'), '--check'],
+    {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        ...(kind === 'shell-selector' ? { MITZO_ORDINARY_LOCAL_CODEX_ENABLED: '1' } : {}),
       },
-    );
-    expect(result.status).toBe(kind === 'disabled' ? 0 : 1);
-    expect(result.stdout + result.stderr).not.toContain('never-print-this-secret');
-    if (kind !== 'disabled') expect(result.stderr).toContain('local_runtime_declarations_invalid');
-  },
-);
+    },
+  );
+  expect(result.status).toBe(kind === 'disabled' ? 0 : 1);
+  expect(result.stdout + result.stderr).not.toContain('never-print-this-secret');
+  if (kind !== 'disabled') expect(result.stderr).toContain('local_runtime_declarations_invalid');
+  if (kind === 'missing-declaration')
+    expect(JSON.parse(result.stderr).missingDeclarationFiles).toEqual([
+      'MITZO_ORDINARY_LOCAL_RESPONSES_TARGET_FILE',
+    ]);
+});
 
 it('keeps generated credential copies and declarations out of Git discovery', () => {
   const f = fixture();

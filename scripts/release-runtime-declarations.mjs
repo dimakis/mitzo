@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'dotenv';
@@ -10,15 +10,17 @@ import {
   checkRuntimeDeclarations,
   prepareRuntimeDeclarations,
   readPrivateEnvironment,
+  runtimeDeclarationFileKeys,
   runtimeDeclarationsEnabled,
 } from './lib/release-runtime-declarations.mjs';
 
 const root = realpathSync(dirname(dirname(fileURLToPath(import.meta.url))));
+let env;
 try {
   if (process.argv.length !== 3 || !['--prepare', '--check'].includes(process.argv[2]))
     throw Error();
   const source = readPrivateEnvironment(join(root, '.env'));
-  const env = parse(source);
+  env = parse(source);
   // start.sh loads .env without override. Reject conflicting launcher/shell
   // selectors rather than validate settings different from the daemon's.
   const critical = (name) =>
@@ -81,11 +83,17 @@ try {
   }
 } catch {
   // Never print private environment values, declaration contents or parser errors.
+  // Names of selected declaration files that no longer exist are not secret.
+  const missing = env
+    ? runtimeDeclarationFileKeys.filter((name) => env[name] && !existsSync(env[name]))
+    : [];
   console.error(
     JSON.stringify({
       error: 'local_runtime_declarations_invalid',
-      action:
-        'Check the selected private declarations, native pins and accepted release before restarting.',
+      ...(missing.length ? { missingDeclarationFiles: missing } : {}),
+      action: missing.length
+        ? 'The selected declaration files are gone (usually a pruned release). Point these keys at the live release .env values, then retry.'
+        : 'Check the selected private declarations, native pins and accepted release before restarting.',
     }),
   );
   process.exitCode = 1;

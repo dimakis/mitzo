@@ -526,6 +526,17 @@ describe('OpenShell production bundle validation', () => {
     expect(release.indexOf('mv "$RELEASE_DIR" "$FINAL_RELEASE_DIR"')).toBeGreaterThan(
       release.indexOf('node scripts/verify-openshell-production.mjs .env'),
     );
+    // The canonical selects the live release's declarations only after a
+    // successful deploy, and before retention decides what to keep.
+    const deploy = release.indexOf('MITZO_RELEASE_DEPLOY_LOCK_PID="$$" ./scripts/deploy.sh');
+    const select = release.indexOf(
+      'scripts/select-release-declarations.mjs" --release "$RELEASE_DIR"',
+    );
+    const prune = release.indexOf('scripts/prune-releases.mjs" --root');
+    expect(deploy).toBeGreaterThan(-1);
+    expect(select).toBeGreaterThan(deploy);
+    expect(prune).toBeGreaterThan(select);
+    expect(release).toContain('--runtime-env "$RUNTIME_ROOT/.env"');
     const guard = readFileSync(
       new URL('../../scripts/assert-deployable.sh', import.meta.url),
       'utf8',
@@ -742,6 +753,8 @@ describe('OpenShell production bundle validation', () => {
       [
         'MITZO_OPENSHELL_ENABLED=1',
         'MITZO_OPENSHELL_SEED=/unchanged/canonical/seed',
+        // A path into a release retention already pruned; the release selects its own.
+        'MITZO_CONNECTIONS_GITHUB_PROBE_POLICY=/pruned-release/mitzo-github-probe-policy.yaml',
         `MITZO_ACCOUNT_PROFILES_FILE=${accounts}`,
         `MITZO_OPENSHELL_CLI=${openshell}`,
         '',
@@ -811,6 +824,10 @@ describe('OpenShell production bundle validation', () => {
     expect(readFileSync(marker, 'utf8')).toBe('ok');
     expect(readFileSync(join(source, '.env'), 'utf8')).toContain(
       'MITZO_OPENSHELL_SEED=/unchanged/canonical/seed',
+    );
+    const released = join(releases, `main-${mainRevision.slice(0, 12)}`);
+    expect(readFileSync(join(released, '.env'), 'utf8')).toContain(
+      `MITZO_CONNECTIONS_GITHUB_PROBE_POLICY=${released}/infra/openshell/providers/mitzo-github-probe-policy.yaml`,
     );
 
     unlinkSync(join(preparedSeed, 'publication.json'));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   constants,
   closeSync,
   fstatSync,
@@ -26,6 +27,12 @@ import {
 export const runtimeKinds = ['CODEX', 'RESPONSES', 'VERTEX', 'GEMINI'];
 const prefix = 'MITZO_ORDINARY_LOCAL_';
 const key = (kind, suffix) => `${prefix}${kind}_${suffix}`;
+/** Every declaration file a release prepares in its own `.runtime-targets/`. */
+export const runtimeDeclarationFileKeys = [
+  key('CODEX', 'NATIVE_FILE'),
+  ...runtimeKinds.map((kind) => key(kind, 'TARGET_FILE')),
+  'MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE',
+];
 export const runtimeDeclarationsEnabled = (env) =>
   runtimeKinds.some((kind) => env[key(kind, 'ENABLED')] === '1') ||
   env.MITZO_ORDINARY_OPENSHELL_CODEX_ENABLED === '1';
@@ -239,4 +246,58 @@ export function prepareRuntimeDeclarations(root, source, runtime) {
   assert.equal(readPrivateEnvironment(envFile), source);
   renameSync(temporary, envFile);
   return { changed: true, targets };
+}
+
+/** Selects a deployed release's prepared declarations in the canonical runtime
+ * .env. Each release renews its declarations from the files the canonical
+ * selects, and retention keeps only the live release and one rollback, so a
+ * canonical left pointing at an older release breaks the release after next.
+ * Only declaration keys change; every other line is preserved. Returns the
+ * changed key names (never values) and the next canonical source.
+ */
+export function selectReleaseDeclarations(canonicalSource, releaseRoot, releaseSource) {
+  const directory = join(realpathSync(releaseRoot), '.runtime-targets') + '/';
+  const canonical = parse(canonicalSource);
+  const released = parse(releaseSource);
+  const changed = runtimeDeclarationFileKeys.filter(
+    (name) => released[name] && released[name] !== canonical[name],
+  );
+  if (!changed.length) return { changed, source: canonicalSource };
+  for (const name of changed) {
+    // Only this release's own prepared, private files may be selected.
+    assert(released[name].startsWith(directory));
+    const stat = lstatSync(released[name]);
+    assert(stat.isFile() && stat.uid === process.getuid() && (stat.mode & 0o777) === 0o600);
+  }
+  const assigns = (line) =>
+    changed.some((name) => new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=`).test(line));
+  let source = canonicalSource
+    .split('\n')
+    .filter((line) => !assigns(line))
+    .join('\n');
+  if (!source.endsWith('\n')) source += '\n';
+  for (const name of changed) source += `${name}=${JSON.stringify(released[name])}\n`;
+  // Refuse any edit that would change another setting (e.g. a multi-line value).
+  const expected = { ...canonical };
+  for (const name of changed) expected[name] = released[name];
+  assert.deepEqual(parse(source), expected);
+  return { changed, source };
+}
+
+/** Atomically applies selectReleaseDeclarations to the canonical runtime .env
+ * (resolving its symlink) and keeps the previous text beside it. */
+export function writeReleaseDeclarationSelection(runtimeEnv, releaseRoot) {
+  const file = realpathSync(runtimeEnv);
+  const source = readPrivateEnvironment(file);
+  const releaseSource = readPrivateEnvironment(join(realpathSync(releaseRoot), '.env'));
+  const next = selectReleaseDeclarations(source, releaseRoot, releaseSource);
+  if (!next.changed.length) return next.changed;
+  const backup = `${file}.before-release-selection`;
+  writeFileSync(backup, source, { mode: 0o600 });
+  chmodSync(backup, 0o600);
+  const temporary = `${file}.release-selection-${randomUUID()}`;
+  writeFileSync(temporary, next.source, { mode: 0o600, flag: 'wx' });
+  assert.equal(readPrivateEnvironment(file), source);
+  renameSync(temporary, file);
+  return next.changed;
 }
