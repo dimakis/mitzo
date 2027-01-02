@@ -68,10 +68,19 @@ vi.mock('../symposium-custodian-mode.js', () => ({
 vi.mock('../ordinary-openshell-codex-entry-owner.js', () => ({
   loadOrdinaryOpenShellCodexTarget: () => f.openshell,
 }));
+const refusalLog = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'resume-refusal' ? { warn: refusalLog } : actual.createLogger(module),
+  };
+});
 import { ordinaryOpenShellCodexTarget } from '../ordinary-openshell-codex-route.js';
 import { ordinaryCodexContinuationStatus } from '../ordinary-codex-continuation-status.js';
 afterEach(() => vi.unstubAllEnvs());
-function setup() {
+function setup(api = false) {
   f.reconcile.mockReset().mockReturnValue(undefined);
   f.startup.mockReset().mockReturnValue(false);
   f.blocker = undefined;
@@ -84,11 +93,18 @@ function setup() {
       {
         id: 'personal',
         label: 'Personal',
-        provider: 'openai-codex',
-        credentialRef: '/offline/login',
-        email: 'fixture@example.test',
-        planType: 'plus',
         models: [{ id: 'offline', label: 'Offline' }],
+        ...(api
+          ? {
+              provider: 'openai',
+              credentialRef: { provider: 'keychain', service: 'offline', account: 'work' },
+            }
+          : {
+              provider: 'openai-codex',
+              credentialRef: '/offline/login',
+              email: 'fixture@example.test',
+              planType: 'plus',
+            }),
       },
     ],
     { codexEnabled: true },
@@ -126,15 +142,20 @@ it('exposes a same-login live action without claiming provider readiness', () =>
   expect(ordinaryCodexContinuationStatus('conversation', 'original')).toEqual({ available: true });
   expect(f.resume).not.toHaveBeenCalled();
 });
-it('requires retained custody for cold execution while preserving saved metadata', () => {
-  setup();
-  expect(ordinaryCodexContinuationStatus('conversation', 'original')).toMatchObject({
-    available: false,
-    reason: expect.stringContaining('custody'),
-  });
-  f.resume.mockReturnValue(true);
-  expect(ordinaryCodexContinuationStatus('conversation', 'original')).toEqual({ available: true });
-});
+it.each([false, true])(
+  'requires retained custody for cold execution while preserving saved metadata (API account: %s)',
+  (api) => {
+    setup(api);
+    expect(ordinaryCodexContinuationStatus('conversation', 'original')).toMatchObject({
+      available: false,
+      reason: expect.stringContaining('custody'),
+    });
+    f.resume.mockReturnValue(true);
+    expect(ordinaryCodexContinuationStatus('conversation', 'original')).toEqual({
+      available: true,
+    });
+  },
+);
 it('explains original callback effects before expensive runtime qualification or a speculative resume', () => {
   setup();
   (f.session as Record<string, unknown>).accountBinding = { accountId: 'original' };
@@ -358,4 +379,22 @@ it('offers continuation for an upgraded OpenShell chat only through the original
     throw Error('foreign custody');
   });
   expect(ordinaryCodexContinuationStatus('conversation', 'original').available).toBe(false);
+});
+
+it('logs a failed status check once, and again when it returns after the chat was available', () => {
+  setup();
+  refusalLog.mockClear();
+  const fail = () => {
+    throw Error('offline');
+  };
+  f.resume.mockImplementation(fail);
+  const status = () => ordinaryCodexContinuationStatus('status-failure', 'original');
+  expect(status()).toMatchObject({ available: false });
+  expect(status()).toMatchObject({ available: false });
+  expect(refusalLog).toHaveBeenCalledOnce();
+  f.live = { session: { ordinaryRuntimeOwner: { location: 'local', authSessionId: 'original' } } };
+  expect(status()).toEqual({ available: true });
+  f.live = undefined;
+  expect(status()).toMatchObject({ available: false });
+  expect(refusalLog).toHaveBeenCalledTimes(2);
 });

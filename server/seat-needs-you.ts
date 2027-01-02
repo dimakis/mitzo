@@ -1,8 +1,6 @@
 import {
-  DISK_FLOOR_DETAIL,
-  DISK_FLOOR_ITEM_ID,
   DISK_PAGE_PATH,
-  diskFloorTitle,
+  diskNotice,
   type DiskFloorReading,
   type InboxQuery,
   type MitzoNotification,
@@ -11,21 +9,44 @@ import {
   type NeedsYouView,
   type SessionTimer,
 } from '@mitzo/protocol';
+import { createHash } from 'node:crypto';
 import type { SeatStore } from './seat-store.js';
+import type { NeedsYouDismissal } from './notification-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('needs-you');
 
-/** One "Not enough disk" item while free space is below the floor. It is not
- * tied to a chat: every new chat, workspace and sub-agent is refused. */
+/** A derived item's dismiss identity: a change to what it says, or a new
+ * occurrence (its start, `createdAt`), shows it again. */
+export function derivedFingerprint(
+  item: Pick<NeedsYouItem, 'kind' | 'title' | 'detail' | 'createdAt'>,
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify([item.kind, item.title, item.detail, item.createdAt]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/** Seat items that show live state (time left, context use) and clear by
+ * themselves. Their text changes between reads, so a dismissal could never
+ * hold: like the disk item they get no fingerprint, and the dismiss route
+ * refuses their ids. */
+const LIVE_STATE_KINDS: ReadonlySet<NeedsYouItem['kind']> = new Set([
+  'seat_authority',
+  'worker_rotation_due',
+]);
+
+/** One disk item: a warning while space is low, then "Not enough disk" below the
+ * floor. It is not tied to a chat: it concerns every new chat and sub-agent. */
 function diskItem(reading: DiskFloorReading | undefined, now: number): NeedsYouItem[] {
-  if (!reading?.belowFloor) return [];
+  const notice = reading && diskNotice(reading);
+  if (!notice) return [];
   return [
     {
-      id: DISK_FLOOR_ITEM_ID,
+      id: notice.id,
       kind: 'disk',
-      title: diskFloorTitle(reading),
-      detail: DISK_FLOOR_DETAIL,
+      title: notice.title,
+      detail: notice.detail,
       relation: 'unlinked',
       chat: null,
       createdAt: now,
@@ -44,6 +65,12 @@ export interface NeedsYouInboxSource {
   reconcile(): void;
   store: {
     inboxFeed(query: InboxQuery, now?: number): { items: MitzoNotification[]; total: number };
+    /** Dismissed items; the Inbox feed already leaves out dismissed rows. */
+    needsYouDismissals?(): NeedsYouDismissal[];
+    /** Rows a dismissal hides now (in Needs you, visible under Inbox policy). */
+    dismissedNeedsRows?(now?: number): MitzoNotification[];
+    /** Drop a derived item's dismissal that no longer matches it. */
+    forgetNeedsYouDismissal?(itemId: string): boolean;
   };
 }
 const PAGE = 100;
@@ -81,6 +108,17 @@ function detail(item: MitzoNotification): string {
 export const RESUME_TIMERS_ITEM_ID = 'session-timers:resume-blocked';
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
+/** The timers item's dismiss identity: its timer set at their revisions, not
+ * its scope-dependent wording. A resumed and re-blocked timer has a new
+ * revision, so it shows again. */
+function timerSetFingerprint(timers: SessionTimer[]): string {
+  const set = timers.map((timer) => `${timer.id}:${timer.revision}`).sort();
+  return createHash('sha256')
+    .update(JSON.stringify(['resume', set]))
+    .digest('hex')
+    .slice(0, 16);
+}
+
 /** One "Resume N timers" item for every timer Mitzo stopped retrying. */
 function resumeItem(
   timers: SessionTimer[],
@@ -103,6 +141,7 @@ function resumeItem(
     {
       id: RESUME_TIMERS_ITEM_ID,
       kind: 'resume',
+      fingerprint: timerSetFingerprint(timers),
       title: `Resume ${plural(timers.length, 'timer')} in ${plural(chats.length, 'chat')}`,
       detail: `${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.${reason ? ` Last error: ${reason}` : ''}`,
       relation,
@@ -166,6 +205,9 @@ export function needsYouView(input: {
    * after a rotation (SeatRotationService.dueWorkerItems); its own source.
    * `unavailable`: some worker could not be read, so its item may be missing. */
   rotationItems?: (now: number) => { items: NeedsYouItem[]; unavailable: boolean };
+  /** Seat automation about to stop, or stopped, for want of a current
+   * operator login (seat-authority.ts); its own source, like heldItems. */
+  authorityItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -232,7 +274,22 @@ export function needsYouView(input: {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+  try {
+    seatItems = seatItems.concat(input.authorityItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('seat_authority');
+    log.error('Seat authority item unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'seat_authority_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   input.inbox.reconcile();
+  // Dismissal only hides: an item whose content changed shows again.
+  const dismissed = new Map(
+    (input.inbox.store.needsYouDismissals?.() ?? []).map((d) => [d.itemId, d.fingerprint]),
+  );
   const pending: MitzoNotification[] = [];
   for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
     const page = input.inbox.store.inboxFeed(
@@ -251,56 +308,63 @@ export function needsYouView(input: {
     pending.push(...page.items);
     if (page.items.length < PAGE || offset + PAGE >= page.total) break;
   }
-  const items = pending
-    .filter(
-      (item) =>
-        item.unanswered ||
-        (item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now)),
-    )
-    .map((item): NeedsYouItem => {
-      // An unanswered question no longer has a deadline: it waits for the operator.
-      const expiresAt = item.unanswered ? undefined : item.expiresAt;
-      const sessionId = item.sessionId;
-      const related = item.relatedSessionId;
-      // A chat the seat started but never registered belongs to the seat
-      // through its requester (a stopped StartSession child, for example).
-      const relation = !sessionId
-        ? 'unlinked'
-        : termChats.has(sessionId)
-          ? 'seat'
-          : workerChats.has(sessionId)
+  const fromRow = (item: MitzoNotification): NeedsYouItem => {
+    // An unanswered question no longer has a deadline: it waits for the operator.
+    const expiresAt = item.unanswered ? undefined : item.expiresAt;
+    const sessionId = item.sessionId;
+    const related = item.relatedSessionId;
+    // A chat the seat started but never registered belongs to the seat
+    // through its requester (a stopped StartSession child, for example).
+    const relation = !sessionId
+      ? 'unlinked'
+      : termChats.has(sessionId)
+        ? 'seat'
+        : workerChats.has(sessionId)
+          ? 'worker'
+          : related && (termChats.has(related) || workerChats.has(related))
             ? 'worker'
-            : related && (termChats.has(related) || workerChats.has(related))
-              ? 'worker'
-              : 'unlinked';
-      return {
-        id: item.id,
-        kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
-        title: item.title,
-        detail: detail(item),
-        relation,
-        chat: sessionId
-          ? {
-              id: sessionId,
-              title: input.sessionTitle(sessionId) ?? null,
-              href: `/chat/${encodeURIComponent(sessionId)}`,
-            }
-          : null,
-        createdAt: item.createdAt,
-        ageMs: Math.max(0, now - item.createdAt),
-        expiresAt: expiresAt ?? null,
-        expiresInMs: expiresAt === undefined ? null : Math.max(0, expiresAt - now),
-        respond: inPlaceDecisions(item),
-        inboxHref: item.inboxFilename
-          ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
-          : null,
-        ...(item.unanswered ? { unanswered: true as const } : {}),
-      };
-    })
+            : 'unlinked';
+    return {
+      id: item.id,
+      kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
+      title: item.title,
+      detail: detail(item),
+      fingerprint: item.fingerprint,
+      relation,
+      chat: sessionId
+        ? {
+            id: sessionId,
+            title: input.sessionTitle(sessionId) ?? null,
+            href: `/chat/${encodeURIComponent(sessionId)}`,
+          }
+        : null,
+      createdAt: item.createdAt,
+      ageMs: Math.max(0, now - item.createdAt),
+      expiresAt: expiresAt ?? null,
+      expiresInMs: expiresAt === undefined ? null : Math.max(0, expiresAt - now),
+      respond: inPlaceDecisions(item),
+      inboxHref: item.inboxFilename
+        ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
+        : null,
+      ...(item.unanswered ? { unanswered: true as const } : {}),
+    };
+  };
+  const live = (item: MitzoNotification) =>
+    item.unanswered ||
+    (item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now));
+  const inScope = (item: NeedsYouItem) => scope === 'all' || item.relation !== 'unlinked';
+  const hidden: NeedsYouItem[] = (input.inbox.store.dismissedNeedsRows?.(now) ?? [])
+    .filter(live)
+    .map(fromRow);
+  const blocked = input.blockedTimers?.() ?? [];
+  const allTimers = blocked.length ? timerSetFingerprint(blocked) : undefined;
+  const items = pending
+    .filter(live)
+    .map(fromRow)
     .concat(
       resumeItem(
         // Seat scope: one tap must never resume a timer outside the seat's chats.
-        (input.blockedTimers?.() ?? []).filter(
+        blocked.filter(
           (timer) =>
             scope === 'all' || termChats.has(timer.sessionId) || workerChats.has(timer.sessionId),
         ),
@@ -310,8 +374,28 @@ export function needsYouView(input: {
         now,
       ),
     )
-    .concat(seatItems)
-    .filter((item) => scope === 'all' || item.relation !== 'unlinked')
+    .concat(
+      seatItems.map((item) =>
+        LIVE_STATE_KINDS.has(item.kind) ? item : { ...item, fingerprint: derivedFingerprint(item) },
+      ),
+    )
+    .filter((item) => {
+      const stored = dismissed.get(item.id);
+      if (stored === undefined) return true;
+      // The timers item is keyed by its timer set; a dismissal of the full set
+      // also hides a seat's subset of it.
+      const timers = item.id === RESUME_TIMERS_ITEM_ID;
+      if (stored === item.fingerprint || (timers && stored === allTimers)) {
+        hidden.push(item);
+        return false;
+      }
+      // An item that changed or recurred: its dismissal hides nothing now.
+      // The timers dismissal may come from another scope's subset, so it is
+      // never forgotten here; old ones are pruned after 14 days.
+      if (!timers) input.inbox.store.forgetNeedsYouDismissal?.(item.id);
+      return true;
+    })
+    .filter(inScope)
     .sort(
       (a, b) =>
         (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity) ||
@@ -320,6 +404,7 @@ export function needsYouView(input: {
     );
   // A blocker for every new chat (the seat's own included), so it leads in both scopes.
   const all = [...diskItem(input.diskFloor?.(), now), ...items];
+  const dismissedItems = hidden.filter(inScope);
   return {
     ledger: 'needs_you',
     seat: input.seatId,
@@ -327,6 +412,7 @@ export function needsYouView(input: {
     generatedAt: now,
     count: all.length,
     items: all,
+    ...(dismissedItems.length ? { dismissed: dismissedItems } : {}),
     ...(unavailable.length ? { unavailable } : {}),
   };
 }

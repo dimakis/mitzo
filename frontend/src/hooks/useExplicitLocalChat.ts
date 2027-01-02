@@ -11,6 +11,7 @@ import { ChatRuntimeDraftContext } from './chat-runtime-draft-context';
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   SessionRuntimeBindingSchema,
+  isOrdinaryCodexWorkspaceBinding,
   OrdinaryWorkspaceFirstCommandSchema,
   LocalCodexFirstCommandSchema,
   AgentLibraryVersionSchema,
@@ -24,6 +25,7 @@ import {
   type SessionRuntimeBinding,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
+import { chatRuntimeRoutes } from '@mitzo/client';
 import { reportReadFailure, type ReadFailureStage } from '../lib/client-diagnostics';
 
 /** A settings read the hook itself refused, with the step that refused it. */
@@ -44,6 +46,10 @@ class MetadataReadError extends Error {
     this.name = 'MetadataReadError';
   }
 }
+
+/** The settings were read and refused, so reading them again cannot succeed. */
+const isIdentityMismatch = (cause: unknown) =>
+  cause instanceof MetadataReadError && cause.stage === 'identity';
 
 /** Classify a failed settings read without its values: identifiers, response
  * fields and messages stay on the device. */
@@ -282,19 +288,16 @@ export function useExplicitLocalChat(
             (sessionId ? modelAccountRef.current : latestIntent.current.account?.accountId)
             ? requestedRefresh.accountId
             : null;
-        const capabilityUrl =
-          '/api/chat/runtime/capabilities?workspaceDefaults=1' +
-          (sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '') +
-          (forcedAccount
-            ? `&modelAccount=${encodeURIComponent(forcedAccount)}&refreshModels=1`
-            : claudeModelAccount
-              ? `&modelAccount=${encodeURIComponent(claudeModelAccount)}`
-              : '');
+        const capabilityUrl = chatRuntimeRoutes.capabilities({
+          sessionId: sessionId ?? undefined,
+          modelAccount: forcedAccount || claudeModelAccount || undefined,
+          refreshModels: !!forcedAccount,
+        });
         const response = await apiFetch(capabilityUrl, {
           signal: controller.signal,
         });
         return response.status === 404
-          ? apiFetch('/api/chat/local-codex/capabilities', { signal: controller.signal })
+          ? apiFetch(chatRuntimeRoutes.localCodexCapabilities(), { signal: controller.signal })
           : response;
       })
       .then(async (response) => {
@@ -370,7 +373,9 @@ export function useExplicitLocalChat(
     const fail = (cause: unknown) => {
       setMetaFailure({
         sessionId,
-        message: 'Conversation settings are unavailable. Retry to continue.',
+        message: isIdentityMismatch(cause)
+          ? 'This version of Mitzo can’t continue this chat with its saved account and workspace. Its messages are kept. Update Mitzo or start a new chat.'
+          : 'Conversation settings are unavailable. Retry to continue.',
         cause,
       });
       setMetadataLoadingForSession(null);
@@ -443,18 +448,20 @@ export function useExplicitLocalChat(
           LocalCodexFirstCommandSchema.shape.repositoryWorkspaceId.safeParse(
             body.repositoryWorkspaceId,
           ).success;
-        if (
-          (ordinaryWorkspaceId !== undefined || preparedFirst) &&
-          ((!ordinaryWorkspaceId && !preparedRepository) ||
-            (ordinaryWorkspaceId !== undefined && body.repositoryWorkspaceId != null) ||
-            parsed?.version !== 2 ||
-            parsed.harness.implementation !== 'codex' ||
-            !(parsed.execution.location === 'local'
-              ? parsed.account.provider === 'openai-codex'
-              : ordinaryWorkspaceId !== undefined &&
-                ['openai', 'openai-codex'].includes(parsed.account.provider)))
-        )
-          throw new MetadataReadError('identity');
+        // Ordinary workspaces use the server's own route rule. The server reports
+        // a prepared repository only for a Local Mac ChatGPT account.
+        const identityAccepted =
+          ordinaryWorkspaceId !== undefined
+            ? body.repositoryWorkspaceId == null &&
+              parsed !== null &&
+              isOrdinaryCodexWorkspaceBinding(parsed)
+            : !preparedFirst ||
+              (preparedRepository &&
+                parsed?.version === 2 &&
+                parsed.harness.implementation === 'codex' &&
+                parsed.execution.location === 'local' &&
+                parsed.account.provider === 'openai-codex');
+        if (!identityAccepted) throw new MetadataReadError('identity');
         const repository = RepositoryContextSchema.safeParse(body.repositoryContext);
         setMeta({
           sessionId,
@@ -540,6 +547,7 @@ export function useExplicitLocalChat(
   }, [sessionId, attempt, workspaceRevision, metadataStartupProbe]);
   const metadataError = metaFailure?.sessionId === sessionId ? metaFailure.message : undefined;
   const metadataUnavailable = !!sessionId && !!metadataError;
+  const metadataMismatch = metadataUnavailable && isIdentityMismatch(metaFailure?.cause);
   const metadataPending =
     !!sessionId && (!currentMeta || metadataUnavailable || metadataLoadingForSession === sessionId);
   const bound = !!sessionId && !!currentMeta?.binding;
@@ -744,6 +752,7 @@ export function useExplicitLocalChat(
     reason,
     error,
     metadataUnavailable,
+    metadataMismatch,
     modelSettingsReadOnlyReason: currentMeta?.modelSettingsReadOnlyReason,
     metadataPending,
     refresh,

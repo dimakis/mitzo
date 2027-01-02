@@ -13,7 +13,7 @@ import { z } from 'zod';
 import { LocalVertexClaudeFirstCommandSchema, type AccountBinding } from '@mitzo/protocol';
 import { modelAcceptsImagesForBinding, loadAccountProfiles } from './account-profiles.js';
 import { ProviderFailureError, modelInputModalityFailure } from './provider-failure.js';
-import type { EventStore } from './event-store.js';
+import { effectiveCommandPayload, type EventStore } from './event-store.js';
 import type { AgentLibraryStore } from './agent-library-store.js';
 import type {
   HostRepositoryReservationInput,
@@ -383,7 +383,7 @@ export class OrdinaryLocalVertexOwnedRuntime {
     const payload = Payload.parse(request.payload);
     if (sdkRetrySourceCommandId) {
       const original = {
-        ...this.owners.eventStore.getSendCommand(sdkRetrySourceCommandId)!.payload,
+        ...effectiveCommandPayload(this.owners.eventStore.getSendCommand(sdkRetrySourceCommandId)!),
       };
       delete original.systemPrompt;
       if (!isDeepStrictEqual(payload, original)) throw unavailable();

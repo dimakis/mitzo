@@ -1,6 +1,6 @@
 import { retainCallbackOutcome } from './turn-callbacks.js';
 import {
-  parseGitHubReadResponse,
+  gitHubReadData,
   parseGitHubReadEnvelope,
   type GitHubReadResponse,
 } from './github-read-response.js';
@@ -17,6 +17,7 @@ import {
   type GithubLogRead,
 } from './github-log-read.js';
 import {
+  currentRepositoryTask,
   validateRepositoryTaskCheckout,
   type RepositoryTaskCheckout,
 } from './repository-task-checkout.js';
@@ -333,23 +334,19 @@ export async function executeTrustedGitHubReadResponse(
   endpoint: string,
   signal: AbortSignal,
   assertCurrent: () => void,
+  /** Validator of a representation the caller holds: 304 when it is unchanged. */
+  etag?: string,
 ) {
-  const home = process.env.HOME;
-  if (!home) throw Error('connection_unavailable');
-  const request = trustedGitHubReadRequest(endpoint, 'full');
-  const raw = await run(request.file, [...request.args, '--include'], {
+  const envelope = await executeTrustedGitHubConditionalRead(
+    endpoint,
+    etag,
     signal,
-    timeoutMs: 20000,
-    maxOutputBytes: 1048576,
-    env: { HOME: home, GH_HOST: 'github.com' },
-    readOnly: true,
-    preserveWhitespace: true,
-    acceptHttpErrorResponse: true,
-    assertRuntimeCurrent: assertCurrent,
-  });
+    assertCurrent,
+    // One MiB for headers and body together.
+    1048576 - 16384,
+  );
   assertCurrent();
-  signal.throwIfAborted();
-  return parseGitHubReadResponse(raw);
+  return gitHubReadData(envelope);
 }
 
 export function isTrustedGitHubEndpoint(endpoint: string) {
@@ -573,7 +570,8 @@ async function validateRefUpdatePaths(common: string, branch: string) {
   ]);
 }
 
-async function linkedMetadata(cwd: string, task?: RepositoryTaskCheckout) {
+async function linkedMetadata(cwd: string, recorded?: RepositoryTaskCheckout) {
+  const task = recorded && currentRepositoryTask(recorded);
   const marker = join(cwd, '.git');
   const markerInfo = await lstat(marker, { bigint: true });
   let admin: string, common: string;

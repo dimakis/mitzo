@@ -97,6 +97,28 @@ it('distinguishes a missing or ambiguous connection and a covered repository wit
   });
 });
 
+it.each([
+  ['operator', 'already runs 100 Watches', 'All pull requests'],
+  ['chat', 'already runs 20 Watches', "this chat's Links & access"],
+] as const)('names a full %s limit and how to make room', (limit, text, where) => {
+  setPrStatusSource({
+    rows: () => [],
+    coverage: () => ({ coverage: 'covered', request: undefined, limit }),
+  });
+  const result = readPrStatus({ repository: 'owner/repo', pr: 3 }, 'chat');
+  expect(result.notWatched).toMatchObject({ reason: 'subscription_limit', approval: null });
+  expect(result.note).toContain(text);
+  expect(result.note).toContain(where);
+  // A repository PR Watch cannot read at all is the first thing to fix.
+  setPrStatusSource({
+    rows: () => [],
+    coverage: () => ({ coverage: 'connection_unavailable', request: undefined, limit }),
+  });
+  expect(readPrStatus({ repository: 'owner/repo' }, 'chat').notWatched?.reason).toBe(
+    'connection_unavailable',
+  );
+});
+
 it('reports an unavailable reason as unknown rather than failing the status read', () => {
   setPrStatusSource({
     rows: () => [],

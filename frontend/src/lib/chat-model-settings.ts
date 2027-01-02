@@ -6,6 +6,8 @@ export function chatModelSettings(state: {
   localBound: boolean;
   metadataPending: boolean;
   metadataUnavailable: boolean;
+  /** The saved settings were read and refused; retrying cannot help. */
+  metadataMismatch?: boolean;
   commandAvailable: boolean;
   preparedFirst: boolean;
   runtimeReason?: string;
@@ -25,7 +27,9 @@ export function chatModelSettings(state: {
       : state.roleSetupLocked
         ? 'Finishing agent setup. Settings become available when setup completes.'
         : state.metadataUnavailable
-          ? 'Conversation settings could not be loaded. Retry to continue.'
+          ? state.metadataMismatch && state.runtimeReason
+            ? state.runtimeReason
+            : 'Conversation settings could not be loaded. Retry to continue.'
           : state.metadataPending
             ? 'Loading conversation settings…'
             : state.preparedFirst

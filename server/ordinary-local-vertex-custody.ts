@@ -10,20 +10,22 @@ import {
 import { createHash } from 'node:crypto';
 import { isAbsolute, dirname } from 'node:path';
 import { VertexAdcCustodySchema, type VertexAdcCustodySnapshot } from '@mitzo/protocol';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
+import { currentIdentity } from './volume-identity.js';
 export { VertexAdcCustodySchema, type VertexAdcCustodySnapshot };
 const unavailable = () => new Error('Original Vertex credential authority unavailable');
-function observe(
-  env: Readonly<Record<string, string | undefined>>,
-  onCredentials?: (credentials: Record<string, unknown>) => void,
-): VertexAdcCustodySnapshot {
-  const path = env.GOOGLE_APPLICATION_CREDENTIALS;
+type Environment = Readonly<Record<string, string | undefined>>;
+/** The reviewed route settings, before any credential file is read. */
+function configured(env: Environment) {
+  const path = env.GOOGLE_APPLICATION_CREDENTIALS,
+    project = env.ANTHROPIC_VERTEX_PROJECT_ID,
+    region = env.CLOUD_ML_REGION;
   if (
     !path ||
     !isAbsolute(path) ||
-    realpathSync(path) !== path ||
     env.CLAUDE_CODE_USE_VERTEX !== '1' ||
-    !env.ANTHROPIC_VERTEX_PROJECT_ID ||
-    !env.CLOUD_ML_REGION ||
+    !project ||
+    !region ||
     Object.keys(env).some(
       (key) =>
         /^(GOOGLE_|GCLOUD_)/.test(key) && key !== 'GOOGLE_APPLICATION_CREDENTIALS' && !!env[key],
@@ -39,6 +41,14 @@ function observe(
     ].some((key) => !!env[key])
   )
     throw unavailable();
+  return { path, project, region };
+}
+function observe(
+  env: Environment,
+  onCredentials?: (credentials: Record<string, unknown>) => void,
+): VertexAdcCustodySnapshot {
+  const { path, project, region } = configured(env);
+  if (realpathSync(path) !== path) throw unavailable();
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd, { bigint: true });
@@ -95,8 +105,8 @@ function observe(
     onCredentials?.(parsed);
     return VertexAdcCustodySchema.parse({
       version: 1,
-      project: env.ANTHROPIC_VERTEX_PROJECT_ID,
-      region: env.CLOUD_ML_REGION,
+      project,
+      region,
       adc: {
         path,
         parentDev: String(parent.dev),
@@ -115,14 +125,14 @@ function observe(
 }
 export class VertexAdcCustody {
   private constructor(private readonly retained: VertexAdcCustodySnapshot) {}
-  static capture(env: Readonly<Record<string, string | undefined>>) {
+  static capture(env: Environment) {
     try {
       return new VertexAdcCustody(observe(env));
     } catch {
       throw unavailable();
     }
   }
-  static reopen(value: unknown, env: Readonly<Record<string, string | undefined>>) {
+  static reopen(value: unknown, env: Environment) {
     const custody = new VertexAdcCustody(VertexAdcCustodySchema.parse(value));
     custody.assertCurrent(env);
     return custody;
@@ -130,24 +140,43 @@ export class VertexAdcCustody {
   snapshot() {
     return structuredClone(this.retained);
   }
-  credentials(env: Readonly<Record<string, string | undefined>>): Record<string, unknown> {
+  private matches(observed: VertexAdcCustodySnapshot) {
+    const { adc } = this.retained;
+    const parent = { dev: adc.parentDev, ino: adc.parentIno };
+    return (
+      JSON.stringify(observed) ===
+      JSON.stringify({
+        ...this.retained,
+        adc: {
+          ...currentIdentity(adc.path, adc),
+          parentDev: currentIdentity(dirname(adc.path), parent).dev,
+        },
+      })
+    );
+  }
+  credentials(env: Environment): Record<string, unknown> {
     try {
       let credentials: Record<string, unknown> | undefined;
       const observed = observe(env, (value) => {
         credentials = value;
       });
-      if (JSON.stringify(observed) !== JSON.stringify(this.retained) || !credentials)
-        throw unavailable();
+      if (!this.matches(observed) || !credentials) throw unavailable();
       return structuredClone(credentials);
     } catch {
       throw unavailable();
     }
   }
-  assertCurrent(env: Readonly<Record<string, string | undefined>>) {
+  assertCurrent(env: Environment) {
+    let check = 'vertex.configuration';
     try {
-      if (JSON.stringify(observe(env)) !== JSON.stringify(this.retained)) throw unavailable();
+      const { path, project, region } = configured(env);
+      const { retained } = this;
+      if (path !== retained.adc.path || project !== retained.project || region !== retained.region)
+        throw unavailable();
+      check = 'vertex.credential_identity';
+      if (!this.matches(observe(env))) throw unavailable();
     } catch {
-      throw unavailable();
+      throw annotateAuthorityFailure(unavailable(), check);
     }
   }
 }

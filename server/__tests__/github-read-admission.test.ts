@@ -133,7 +133,7 @@ it('charges redirected log downloads without quota headers and keeps later reads
   ).rejects.toThrow('quota_delayed');
   expect(q.inspect('github:42').retryAt).toBeGreaterThan(now);
 });
-it('lets an interactive read wait for an in-flight slot while background reads fail fast', async () => {
+it('lets an interactive read wait for an in-flight slot while background reads give up after a second', async () => {
   const { q, a } = fixture();
   await a.read('/user', request(), async () => response());
   const release: (() => void)[] = [];
@@ -145,7 +145,7 @@ it('lets an interactive read wait for an in-flight slot while background reads f
     a.read('/repos/o/r', { ...request('one', 'github:42'), background: true }, async () =>
       response(),
     ),
-  ).rejects.toThrow('quota_delayed');
+  ).rejects.toMatchObject({ message: 'quota_delayed', limit: 'in_flight' });
   const third = vi.fn(async () => response());
   const waiting = a.read('/repos/o/r', request('one', 'github:42'), third);
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -157,6 +157,37 @@ it('lets an interactive read wait for an in-flight slot while background reads f
   release.shift()!();
   await second;
   expect(q.inspect('github:42').charged).toBe(4);
+});
+it('lets a scheduled read take a slot that frees within a second, and wait for nothing longer', async () => {
+  const { q, a } = fixture();
+  await a.read('/user', request(), async () => response());
+  const release: (() => void)[] = [];
+  const held = [0, 1].map(() =>
+    a.read(
+      '/repos/o/r',
+      request('one', 'github:42'),
+      () => new Promise<GitHubReadResponse>((resolve) => release.push(() => resolve(response()))),
+    ),
+  );
+  const background = a.read(
+    '/repos/o/r',
+    { ...request('one', 'github:42'), background: true },
+    async () => response(),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release.forEach((free) => free());
+  await Promise.all(held);
+  await expect(background).resolves.toMatchObject({ status: 200 });
+  // GitHub asked for five seconds: an interactive read waits, a scheduled one
+  // reports it at once and is retried by its own scheduler.
+  q.defer('github:42', Date.now() + 5_000, Date.now());
+  const at = Date.now();
+  await expect(
+    a.read('/repos/o/r', { ...request('one', 'github:42'), scheduled: true }, async () =>
+      response(),
+    ),
+  ).rejects.toMatchObject({ limit: 'retry_after' });
+  expect(Date.now() - at).toBeLessThan(1_000);
 });
 it('stops waiting for admission when the caller aborts', async () => {
   const { a } = fixture();

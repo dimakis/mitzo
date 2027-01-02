@@ -11,6 +11,9 @@ const boundedDelay = (error: unknown): number | undefined => {
 /** Upper bound an interactive read waits for admission before reporting
  * `quota_delayed`. Longer delays (Retry-After, reserve floor) fail at once. */
 export const GITHUB_READ_FOREGROUND_WAIT_MS = 10_000;
+/** A scheduled read has its own later retry, so it waits only for a slot that
+ * another read is about to release, never for a minute window or a share. */
+export const GITHUB_READ_SCHEDULED_WAIT_MS = 1_000;
 
 const abortableDelay = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
@@ -30,6 +33,8 @@ type ReadScope = {
   connectionId: string;
   principalId?: string;
   background: boolean;
+  /** The caller retries on its own schedule (always true for background). */
+  scheduled?: boolean;
   signal: AbortSignal;
   assertCurrent(): void;
   validateResponse?(response: GitHubReadResponse): void;
@@ -117,12 +122,15 @@ export class GitHubReadAdmission {
 
   /** Reserve one charged dispatch. Interactive reads wait, abortably and within
    * a fixed bound, for a delay that clears soon (an in-flight slot, a probe in
-   * progress or the one-minute window). Background observation never waits; its
-   * scheduler retries on a later tick. Each attempt mints a new request ID: a
+   * progress or the one-minute window). Scheduled observation waits at most a
+   * second, for an in-flight slot, so a whole collection is not abandoned
+   * because two reads overlapped. Each attempt mints a new request ID: a
    * refused attempt records no reservation, and a compaction while waiting must
    * not strand an ID from the previous epoch. */
   private async admit(identity: boolean, scope: ReadScope) {
-    const deadline = Date.now() + GITHUB_READ_FOREGROUND_WAIT_MS;
+    const scheduled = scope.background || scope.scheduled;
+    const deadline =
+      Date.now() + (scheduled ? GITHUB_READ_SCHEDULED_WAIT_MS : GITHUB_READ_FOREGROUND_WAIT_MS);
     for (;;) {
       const now = Date.now(),
         requestId = this.quota.requestId(now);
@@ -141,7 +149,7 @@ export class GitHubReadAdmission {
         return { reservation, now };
       } catch (error) {
         const retryAt = boundedDelay(error);
-        if (scope.background || retryAt === undefined || retryAt > deadline) throw error;
+        if (retryAt === undefined || retryAt > deadline) throw error;
         await abortableDelay(Math.max(25, retryAt - now), scope.signal);
         scope.assertCurrent();
       }

@@ -111,28 +111,32 @@ it('fails the job after three failed pulls without starting the browser containe
  * 10 s (a 4 s duration budget) leaves room on a loaded runner.
  */
 const PULL_WATCH_TIMEOUT_MS = 10_000;
-const watch = (root: string, deadline = '10') => ({
+const watch = (root: string, deadline = '10', stall = '0.3') => ({
   CI_BROWSER_PULL_BACKOFF_SECONDS: '0',
   CI_BROWSER_PULL_POLL_SECONDS: '0.1',
-  CI_BROWSER_PULL_STALL_SECONDS: '0.3',
+  CI_BROWSER_PULL_STALL_SECONDS: stall,
   CI_BROWSER_PULL_DEADLINE_SECONDS: deadline,
   CI_BROWSER_NET_DEV: join(root, 'net-dev'),
 });
 // A pull that receives bytes but prints nothing, as a large layer does without a TTY.
+// Each count replaces the file in one step: the real /proc/net/dev is never empty,
+// but a file truncated and then rewritten can be, which reads as a stalled pull.
 const silentDownload = (ticks: number) =>
   `i=0; while [ $i -lt ${ticks} ]; do i=$((i + 1)); sleep 0.15; ` +
-  `printf 'Inter-|\\n face |\\n  eth0: %d 0 0\\n    lo: 7 0 0\\n' $((i * 4194304)) > "$CI_BROWSER_NET_DEV"; done`;
+  `printf 'Inter-|\\n face |\\n  eth0: %d 0 0\\n    lo: 7 0 0\\n' $((i * 4194304)) > "$CI_BROWSER_NET_DEV.next"; ` +
+  `mv -f "$CI_BROWSER_NET_DEV.next" "$CI_BROWSER_NET_DEV"; done`;
 
 it(
   'never kills a slow pull that keeps receiving bytes, even with no output',
   () => {
-    // Longer than two stall windows, but progressing throughout.
+    // Longer than two stall windows, but progressing throughout. The window is
+    // four counts wide, so one late count on a loaded runner is not a stall.
     const { root, env } = fixture(
-      `if [ "$1" = pull ]; then echo "pull" >> "$TRACE"; ${silentDownload(5)}; exit 0; fi\n` +
+      `if [ "$1" = pull ]; then echo "pull" >> "$TRACE"; ${silentDownload(9)}; exit 0; fi\n` +
         `echo "$1" >> "$TRACE"\n`,
     );
     const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
-      env: { ...env, ...watch(root) },
+      env: { ...env, ...watch(root, '10', '0.6') },
       encoding: 'utf8',
     });
     expect(result.stderr).not.toMatch(/CI_BROWSER_IMAGE_PULL_(STALLED|RETRY|TIMEOUT)/);

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { PermissionRequest } from '@mitzo/protocol';
 import { NotificationStore } from '../notification-store.js';
 import { SeatStore } from '../seat-store.js';
+import { seatAuthorityItems } from '../seat-authority.js';
 import { needsYouView } from '../seat-needs-you.js';
 
 let dir: string;
@@ -99,6 +100,7 @@ it('aggregates pending approvals across chats with title, ask, age, expiry, deep
     kind: 'approval',
     title: 'Merge #1496',
     detail: 'gh pr merge 1496',
+    fingerprint: expect.stringMatching(/^row:[0-9a-f]{16}$/),
     relation: 'unlinked',
     chat: { id: 'e109a6fa', title: 'Merge train', href: '/chat/e109a6fa' },
     createdAt: NOW - 600_000,
@@ -327,14 +329,154 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
     expect(result.items.filter((item) => item.kind === 'disk')).toHaveLength(1);
     expect(result.count).toBe(result.items.length);
   }
-  // Above the floor, or when the volume cannot be read, there is no disk item.
+  // Low, but not refused yet: one warning with its own ID.
+  const low = { freeBytes: 31 * GiB, floorBytes: 20 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+  expect(needsYouView({ ...base, diskFloor: () => low, scope: 'seat' }).items[0]).toMatchObject({
+    id: 'disk:low',
+    kind: 'disk',
+    title: 'Disk space is low: 31 GB free',
+    detail: expect.stringContaining('Below 20 GB'),
+  });
+  // With the floor off nothing is ever refused, so the warning must not say so.
+  const off = { ...low, floorBytes: 0 };
+  const [offItem] = needsYouView({ ...base, diskFloor: () => off, scope: 'seat' }).items;
+  expect(offItem).toMatchObject({
+    id: 'disk:low',
+    detail: expect.stringContaining('floor is off'),
+  });
+  expect(offItem!.detail).not.toMatch(/refuses/);
+  // With enough space, or when the volume cannot be read, there is no disk item.
   for (const diskFloor of [
     () => ({ ...below, freeBytes: 40 * GiB, belowFloor: false }),
+    () => ({ ...low, freeBytes: 40 * GiB }),
     () => undefined,
   ])
     expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(
       false,
     );
+});
+
+it('keys the timers dismissal by its timer set, so a full-set dismissal hides a seat subset', () => {
+  // worker-a is in the Workers ledger (beforeEach); other-chat is unlinked.
+  let timers = [blockedTimer('t1', 'worker-a'), blockedTimer('t2', 'other-chat')];
+  const read = (scope: 'all' | 'seat') =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      blockedTimers: () => timers,
+      scope,
+      now: NOW,
+    });
+  const timersItem = (scope: 'all' | 'seat') =>
+    read(scope).items.find((item) => item.kind === 'resume');
+  const all = timersItem('all')!;
+  expect(timersItem('seat')!.fingerprint).not.toBe(all.fingerprint);
+  notifications.dismissNeedsYou({
+    itemId: all.id,
+    fingerprint: all.fingerprint!,
+    title: all.title,
+    actor: 'operator',
+  });
+  // Hidden in both scopes: the seat's timers are a subset of the dismissed set.
+  expect(timersItem('all')).toBeUndefined();
+  expect(timersItem('seat')).toBeUndefined();
+  expect(read('seat').dismissed?.map((item) => item.id)).toEqual([all.id]);
+  // A re-blocked timer has a new revision: the item shows again, and the
+  // dismissal is kept (it may belong to another scope) until the 14-day prune.
+  timers = [{ ...blockedTimer('t1', 'worker-a'), revision: 10 }, timers[1]!];
+  expect(timersItem('all')).toBeDefined();
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual([all.id]);
+});
+
+it('hides dismissed items until a derived item changes; the disk item has no dismissal', () => {
+  approval('p1', 'worker-a');
+  approval('p2', 'worker-a');
+  let since = NOW - 1000;
+  const orphan = (detail: string) => ({
+    id: 'orphaned-prs:cos:w1',
+    kind: 'orphaned_prs' as const,
+    title: 'Worker offline: 1 PR without a live owner',
+    detail,
+    relation: 'worker' as const,
+    chat: null,
+    createdAt: since,
+    ageMs: 1000,
+    expiresAt: null,
+    expiresInMs: null,
+    respond: null,
+    inboxHref: null,
+  });
+  let detail = '#102 Fix the lane.';
+  const GiB = 1024 ** 3;
+  const read = () =>
+    needsYouView({
+      seatId: 'cos',
+      seats,
+      inbox: { reconcile: () => undefined, store: notifications },
+      sessionTitle: () => undefined,
+      orphanedItems: () => [orphan(detail)],
+      diskFloor: () => ({ freeBytes: 1 * GiB, floorBytes: 20 * GiB, belowFloor: true }),
+      now: NOW,
+    });
+  const first = read();
+  expect(first.items.find((item) => item.kind === 'disk')?.fingerprint).toBeUndefined();
+  const item = first.items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: 'permission:p1',
+    fingerprint: first.items.find((entry) => entry.id === 'permission:p1')!.fingerprint!,
+    title: 'x',
+    actor: 'operator',
+  });
+  notifications.dismissNeedsYou({
+    itemId: item.id,
+    fingerprint: item.fingerprint!,
+    title: item.title,
+    actor: 'operator',
+  });
+  const hiddenView = read();
+  expect(hiddenView.items.map((entry) => entry.id)).toEqual(['disk:below-floor', 'permission:p2']);
+  expect(hiddenView.count).toBe(2);
+  // The view lists what its dismissals hide now, titled from current state.
+  expect(hiddenView.dismissed?.map((entry) => entry.id).sort()).toEqual([
+    'orphaned-prs:cos:w1',
+    'permission:p1',
+  ]);
+  // A new occurrence (same text, later start) shows again and its stale
+  // dismissal is dropped.
+  since = NOW - 500;
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual(['permission:p1']);
+  // Changed content shows too, even after a fresh dismissal of the old text.
+  const again = read().items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: again.id,
+    fingerprint: again.fingerprint!,
+    title: again.title,
+    actor: 'operator',
+  });
+  detail = '#102 Fix the lane, #103 Docs.';
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
+});
+
+// Its time left (or, once stopped, its start) changes between reads, so a
+// dismissal could never hold: it offers none and clears on the next sign-in.
+it.each([
+  ['stopped', null],
+  ['ending in 90 minutes', { id: 'login-1', expiresAt: NOW + 90 * 60_000 }],
+])('offers no dismissal for seat sign-in %s', (_state, auth) => {
+  const { items } = needsYouView({
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => undefined, store: notifications },
+    sessionTitle: () => undefined,
+    authorityItems: (now) =>
+      seatAuthorityItems({ seats, seatId: 'cos', now, resolve: () => ({ consented: true, auth }) }),
+    now: NOW,
+  });
+  expect(items.map((item) => item.id)).toEqual(['seat-authority:cos']);
+  expect(items[0]!.fingerprint).toBeUndefined();
 });
 
 // 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.

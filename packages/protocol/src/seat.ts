@@ -708,6 +708,8 @@ export interface NeedsYouItem {
    *   `rotate` starts it.
    * worker_telos_reassign: a rotated worker's Telos item still names its
    *   predecessor (decision 6); reassign it with the reviewed replace-owner flow.
+   * seat_authority: seat automation (rotation and check-in timers) stops
+   *   within 12 h, or has stopped, because no newer operator login exists.
    */
   kind:
     | 'approval'
@@ -719,10 +721,15 @@ export interface NeedsYouItem {
     | 'orphaned_prs'
     | 'worker_held'
     | 'worker_rotation_due'
-    | 'worker_telos_reassign';
+    | 'worker_telos_reassign'
+    | 'seat_authority';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
+  /** Dismiss identity: a digest of what the item says (`row:` prefixed for a
+   * notification row), so a dismissed item shows again when it changes.
+   * Absent for disk and seat_authority items, which cannot be dismissed. */
+  fingerprint?: string;
   /** seat: a seat term chat; worker: a chat in the Workers ledger; unlinked: anything else. */
   relation: 'seat' | 'worker' | 'unlinked';
   chat: { id: string; title: string | null; href: string } | null;
@@ -775,8 +782,13 @@ export interface NeedsYouView {
   count: number;
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
+  /** Items present now but hidden by an operator dismissal (same scope as
+   * `items`), for the reversible Dismissed list. */
+  dismissed?: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held' | 'worker_rotation'>;
+  unavailable?: Array<
+    'merge_ready' | 'orphaned_prs' | 'worker_held' | 'worker_rotation' | 'seat_authority'
+  >;
 }
 export interface SeatSummary {
   seat: SeatRecord;

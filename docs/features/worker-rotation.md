@@ -322,7 +322,8 @@ Step `flushing` (workers only), before freeze:
 
 1. Mitzo delivers one host prompt to the worker through the session prompt
    service (the path seat check-ins use), with a delivery id derived from the
-   rotation id. An uncertain delivery is never resent; it counts as not flushed.
+   rotation id. An uncertain delivery is never resent; the prompt queue
+   reconciles its receipt, and the flush waits for that.
    The prompt says:
    - Mitzo is rotating you (reason). Start no new work in this turn.
    - Push every local-only commit, and uncommitted work as one WIP commit, to a
@@ -337,12 +338,26 @@ Step `flushing` (workers only), before freeze:
      `prs`, `branches`, `landing`, `openFindings` (fields below).
    - End the turn.
 2. The step waits for that turn to settle, at most 20 min, without polling a
-   model: each tick reads the delivery state and the row revision.
-3. Outcome, recorded on the rotation and shown in the handover:
+   model: each tick reads the delivery state and the row revision. **Settled
+   needs proof** (`workerTurnSettled`): the chat is readable, runs no turn and
+   waits for no approval, has no turn with an unconfirmed outcome (stuck), and
+   has no command that is unconfirmed or still waiting to start. "Not busy" alone is not proof,
+   because a stuck turn reports it too.
+3. Outcome, recorded on the rotation and shown in the handover, only once the
+   worker is settled:
    - `fresh`: the turn settled and the row was written during it;
-   - `stale`: the turn settled without a row write, failed, or hit 20 min;
-   - `skipped`: the worker could not run a turn (stuck, refused admission, or the
+   - `stale`: the turn settled without a row write, or failed, or the prompt
+     was still queued at 20 min and was cancelled before it started;
+   - `skipped`: the worker could not run a turn (refused admission, or the
      chat cannot be resumed).
+
+   **Not settled at 20 min** (still running, stuck, or uncertain): there is no
+   outcome and no launch. The rotation is `deferred`
+   (`launch_predecessor_unsettled`): the worker is released and keeps its work,
+   an Incident names the cause, and it is flushed again, under a new delivery
+   id, once its turn has provably ended. A successor never takes the row, PR
+   Watches, timers and messages while the old turn could still finish a push.
+
 4. Every outcome continues to freeze. `stale` and `skipped` open one Incident
    (`worker-rotation-<handover>`): "Worker X rotated without a confirmed handover;
    its successor re-derives state from PR Watch and remote branches". The
@@ -411,6 +426,15 @@ the flush prompt is admitted until the commit:
   order, the frozen plan is discarded, and one Incident says "Worker X
   rotation deferred: <code>". The next retry starts again from `flushing`,
   with a new attempt-scoped flush delivery id, and re-freezes.
+- **The proof is taken again before a successor takes over.** The flush may
+  have settled before a restart, and a launch takes time. So the predecessor
+  must be settled before `start` and `resume` (else a retry with backoff), and
+  at the commit itself: a chat prepared meanwhile ran nothing, is closed, and
+  the rotation is deferred. If a recovered launch already has a recorded
+  command, nothing is closed; it stays held until the predecessor settles.
+  Retirement closes the predecessor's runtime only on the same proof, and
+  **Rotate worker** refuses a stuck worker (decision 7) before any hold, since
+  the hold would also refuse the messages that could settle its turn.
 - **Otherwise the hold has no automatic time limit.** While `inspect` reports
   `in_flight`, `blocked`, or any state that could still lead to a commit, the
   hold stays: committing the frozen plan late is safe, but releasing the
@@ -593,8 +617,13 @@ mode, launched through the reviewed StartSession owner
 
 `manual` reuses the term's manual mode and route shape, and the launch still goes
 through StartSession, so "StartSession proposal" is covered without a parallel
-path. Without a current operator login, `auto` fails with `login_required`,
-opens an Incident and retries like terms.
+path. Worker rotation shares the seat's authority (see
+[Seat authority](seat-authority.md)): with the seat's consent, the preflight,
+flush and launch act under the operator's newest current login. Without a
+current operator login, `auto` fails with `login_required`, opens an Incident
+and retries like terms. While free disk is below the floor a due worker is
+neither flushed nor held (`launch_no_space`), and Rotate worker is refused with
+the same cause; see "Disk floor" in cos-seat.md.
 
 ## (e) Failure modes
 
@@ -617,9 +646,9 @@ browser or live-model journeys.
 | Flush would push to a PR branch (landing set or not)                 | Never: local work goes to `handover/<id>/<branch>`; the PR head and `landing` stay valid                                                                                                                                                                                                                                                                   | flush prompt render                              |
 | Term rotation and worker rotations open at once                      | All proceed: term indexes filter `subject='term'`, worker indexes key on the worker chat                                                                                                                                                                                                                                                                   | store: migration + concurrent plans              |
 | Seat's worker policy is `off`                                        | The worker is never evaluated: no due state, no Needs you item                                                                                                                                                                                                                                                                                             | service                                          |
-| Flush prompt delivery uncertain                                      | Never resent; outcome `stale`; Incident; rotation continues                                                                                                                                                                                                                                                                                                | service with fake prompt port                    |
-| Flush turn fails or exceeds 20 min                                   | Outcome `stale`; continues; Incident resolved by successor's first row write                                                                                                                                                                                                                                                                               | service, fake clock                              |
-| Worker cannot run a turn (stuck / not resumable)                     | Outcome `skipped`; continues; Incident                                                                                                                                                                                                                                                                                                                     | service                                          |
+| Flush prompt delivery uncertain                                      | Never resent; waits for its reconciled receipt. Unresolved at 20 min: deferred (`launch_predecessor_unsettled`), nothing launched                                                                                                                                                                                                                          | service with fake prompt port                    |
+| Flush turn fails or exceeds 20 min                                   | Failed: outcome `stale`; continues; Incident resolved by successor's first row write. Still running or stuck at 20 min: deferred, worker released, flushed again once its turn has provably ended                                                                                                                                                          | service, fake clock                              |
+| Worker cannot run a turn (stuck / not resumable)                     | Not resumable: outcome `skipped`; continues; Incident. Stuck: never rotated (decision 7); a turn that becomes stuck during the flush defers the rotation                                                                                                                                                                                                   | service                                          |
 | Local commits not pushed (flush stale)                               | Successor's first step checks remote heads against `branches`; mismatch is reported to the CoS, predecessor's checkout stays on disk untouched                                                                                                                                                                                                             | handover render; no automatic git action         |
 | Restart during any step                                              | Resumes from the stored state; launcher `inspect` decides; never relaunches blindly (unchanged term logic)                                                                                                                                                                                                                                                 | existing restart tests, parameterized by subject |
 | Two triggers / two ticks / tap + trigger                             | One open rotation per worker chat (unique index); the second reuses it                                                                                                                                                                                                                                                                                     | store: index                                     |

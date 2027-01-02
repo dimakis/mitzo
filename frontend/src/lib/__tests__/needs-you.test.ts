@@ -35,6 +35,12 @@ describe('not enough disk', () => {
     expect(entries).toHaveLength(2);
     expect(withDiskEntry([approval()], { ...below, belowFloor: false }, now)).toHaveLength(1);
     expect(withDiskEntry([approval()], null, now)).toHaveLength(1);
+    const low = { ...below, freeBytes: 31 * GiB, belowFloor: false, warnBytes: 40 * GiB };
+    expect(withDiskEntry([approval()], low, now)[0]).toMatchObject({
+      id: 'disk:low',
+      asked: 'Disk space is low: 31 GB free',
+      target: '/disk',
+    });
   });
 
   it('keeps the seat view’s own disk row first and never adds a second', () => {
@@ -84,6 +90,29 @@ describe('entryFromSeatItem', () => {
       target: '/inbox?notice=permission%3Ap1',
       respond: null,
     });
+  });
+
+  it('shows the seat sign-in warning as a Sign-in row with its deadline and term chat', () => {
+    const entry = entryFromSeatItem(
+      seatItemFixture(now, {
+        id: 'seat-authority:cos',
+        kind: 'seat_authority',
+        title: 'Seat automation stops in 5 h unless you sign in',
+        relation: 'seat',
+        chat: { id: 'term-1', title: 'Mitzo seat', href: '/chat/term-1' },
+        expiresAt: now + 5 * 3_600_000,
+        respond: null,
+      }),
+      new Map(),
+    );
+    expect(entry).toMatchObject({
+      kind: 'seat_authority',
+      asked: 'Seat automation stops in 5 h unless you sign in',
+      expiresAt: now + 5 * 3_600_000,
+      target: '/chat/term-1',
+      respond: null,
+    });
+    expect(needsYouType(entry)).toBe('Sign-in');
   });
 });
 

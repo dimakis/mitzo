@@ -14,6 +14,7 @@ import { z } from 'zod';
 import type { AccountBinding } from '@mitzo/protocol';
 import { AccountBindingSchema } from '@mitzo/protocol';
 import { readBoundedFile } from './bounded-file-read.js';
+import { currentIdentity } from './volume-identity.js';
 import { reportCodexCredentialInvalidation } from './codex-tool-validation-error.js';
 import { findSessionRuntimeError, type SessionRuntimeError } from './session-runtime-error.js';
 import { codexPrivateDirectory, protectCodexProfileRoots } from './codex-private-path.js';
@@ -179,13 +180,17 @@ export class FrozenHostCodexApiLogin {
   private assertRoot() {
     if (this.#closed) throw unavailable();
     this.signal.throwIfAborted();
-    if (!isDeepStrictEqual(directory(this.privateHome), this.#saved.homeRoot)) throw unavailable();
+    const root = currentIdentity(this.privateHome, this.#saved.homeRoot);
+    if (!isDeepStrictEqual(directory(this.privateHome), root)) throw unavailable();
   }
   private assertFiles() {
     this.assertRoot();
     const current = auth(this.privateHome);
     if (
-      !isDeepStrictEqual(current.identity, this.#saved.homeAuth) ||
+      !isDeepStrictEqual(
+        current.identity,
+        currentIdentity(join(this.privateHome, 'auth.json'), this.#saved.homeAuth),
+      ) ||
       current.credentialDigest !== this.#saved.credentialDigest
     )
       throw unavailable();

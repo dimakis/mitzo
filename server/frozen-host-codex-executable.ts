@@ -16,6 +16,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { observeLocalCodexSyncPhase } from './local-codex-observation.js';
+import { currentIdentity } from './volume-identity.js';
 import {
   HostCodexCompanionUpgradePlanSchema,
   type HostCodexCompanionUpgradePlan,
@@ -60,8 +61,9 @@ function directory(path: string): DirectoryIdentity {
   if (!stat.isDirectory()) throw unavailable();
   return { dev: stat.dev, ino: stat.ino, uid: stat.uid, mode: stat.mode };
 }
-function sameDirectory(path: string, expected: DirectoryIdentity): void {
+function sameDirectory(path: string, retained: DirectoryIdentity): void {
   const actual = directory(path);
+  const expected = currentIdentity(path, retained);
   for (const key of ['dev', 'ino', 'uid', 'mode'] as const)
     if (actual[key] !== expected[key]) throw unavailable();
 }
@@ -257,6 +259,7 @@ export class FrozenHostCodexExecutable {
     source: string,
     privateHome: string,
     name: string,
+    bundle?: FrozenHostCodexExecutable,
   ): FrozenHostCodexExecutable {
     let fd: number | undefined;
     try {
@@ -293,8 +296,8 @@ export class FrozenHostCodexExecutable {
         source,
         sourceIdentity,
         ownedIdentity,
-        parent,
-        home,
+        bundle?.sourceDirectory ?? parent,
+        bundle?.ownedDirectory ?? home,
       );
     } catch {
       throw unavailable();
@@ -374,8 +377,9 @@ export class FrozenHostCodexExecutable {
       source,
       sha256: selected.sha256,
       sourceIdentity: encode(selected),
-      sourceDirectory: encode(directory(dirname(source))),
-      ownedDirectory: encode(directory(dirname(this.path))),
+      // Checked above; the recorded identity also names them after a restart.
+      sourceDirectory: encode(this.sourceDirectory),
+      ownedDirectory: encode(this.ownedDirectory),
     });
   }
   completeRuntimeBundle(ownedUpgrade?: HostCodexCompanionUpgradePlan): void {
@@ -399,6 +403,7 @@ export class FrozenHostCodexExecutable {
       plan.source,
       dirname(this.path),
       'codex-code-mode-host',
+      this,
     );
     this.assertLaunchCurrent();
   }
@@ -444,8 +449,8 @@ export class FrozenHostCodexExecutable {
       }
       sameDirectory(dirname(this.source), this.sourceDirectory);
       sameDirectory(dirname(this.path), this.ownedDirectory);
-      sameMetadata(metadata(this.source), this.sourceIdentity);
-      sameMetadata(metadata(this.path), this.ownedIdentity);
+      sameMetadata(metadata(this.source), currentIdentity(this.source, this.sourceIdentity));
+      sameMetadata(metadata(this.path), currentIdentity(this.path, this.ownedIdentity));
       if ((this.ownedIdentity.mode & 0o777n) !== 0o500n) throw unavailable();
       this.codeModeHost?.assertCurrent();
     } catch {

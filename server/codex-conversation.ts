@@ -251,6 +251,8 @@ export interface CodexConversationOptions {
   assertQueueCommandCurrent?: (commandId: string) => void;
   /** A guarded enqueue may retain uncertainty until its outer receipt commits. */
   canClaimCommand?: (commandId: string) => boolean;
+  /** The latest wording of a waiting command, read under the claim's own lock. */
+  editedCommand?: (command: CodexCommandInput) => CodexCommandInput | undefined;
   /** Maintenance fences new FIFO claims; active tool and terminal receipts still settle. */
   canStartCommand?: () => boolean;
   assertSubagentControlAdmission?: () => void;
@@ -404,7 +406,8 @@ export interface CodexConversationOptions {
   onThreadChanged?: (threadId: string) => void | Promise<void>;
   assertSteeringCurrent?: () => void;
   prepareSteeringText?: (input: CodexSteerInput) => string;
-  onCommandQueued?: (commandId: string) => void;
+  /** `behindTurn`: another command was active or queued ahead of this one. */
+  onCommandQueued?: (commandId: string, behindTurn?: boolean) => void;
   onSteeringUpdate?: (input: CodexSteerInput, status: 'steering' | CodexSteerStatus) => void;
   onProviderDispatch?: (commandId: string) => void;
   /** Persist an exact provider turn receipt after turn/start confirms its ID. */
@@ -1752,6 +1755,11 @@ export class CodexConversation {
     else if (model !== this.opts.profile.model) throw new Error('Model unavailable');
   }
   enqueue(input: CodexCommandInput) {
+    // Read before saving: a failed read then refuses the send with nothing stored.
+    const behindTurn =
+      !!this.active ||
+      (!!this.binding &&
+        this.opts.store.queueSummary(this.opts.conversationId, this.binding).queued > 0);
     const persist = () => this.persistQueuedInput(input);
     const { saved, model, reasoningEffort } = this.opts.withQueueMutation
       ? this.opts.withQueueMutation(persist)
@@ -1768,7 +1776,7 @@ export class CodexConversation {
           this.active ? 'active_turn' : this.paused ? 'recovery' : 'queued',
         );
       }
-      this.opts.onCommandQueued?.(input.id);
+      this.opts.onCommandQueued?.(input.id, behindTurn);
     }
     this.notifyQueueChange();
     return { model, reasoningEffort };
@@ -3240,18 +3248,23 @@ export class CodexConversation {
     )
       throw new Error('Capacity recovery thread changed');
     const claim = () =>
-      this.opts.store.claimNext(this.opts.conversationId, this.binding!, (id) => {
-        if (this.opts.canClaimCommand?.(id) === false) {
-          this.recordQueueReason('admission');
-          return false;
-        }
-        if (this.opts.canStartCommand?.() === false) {
-          this.recordQueueReason('deployment');
-          return false;
-        }
-        this.opts.assertQueueCommandCurrent?.(id);
-        return true;
-      });
+      this.opts.store.claimNext(
+        this.opts.conversationId,
+        this.binding!,
+        (id) => {
+          if (this.opts.canClaimCommand?.(id) === false) {
+            this.recordQueueReason('admission');
+            return false;
+          }
+          if (this.opts.canStartCommand?.() === false) {
+            this.recordQueueReason('deployment');
+            return false;
+          }
+          this.opts.assertQueueCommandCurrent?.(id);
+          return true;
+        },
+        this.opts.editedCommand,
+      );
     const command = this.opts.withQueueMutation ? this.opts.withQueueMutation(claim) : claim();
     if (!command) return;
     recordCommandQueueReason(this.queueTimingSpans.get(command.id), 'eligible');

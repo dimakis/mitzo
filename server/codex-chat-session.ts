@@ -18,7 +18,11 @@ import {
   RepositoryMaterializationSchema,
   repositoryMaterializationMigrationMatches,
 } from './repository-materialization.js';
-import { assembleReplyText, captureMessageReply } from './message-reply-context.js';
+import {
+  assembleCommandPrompt,
+  assembleReplyText,
+  captureMessageReply,
+} from './message-reply-context.js';
 import { sessionLocalServiceTools } from './session-local-service-tools.js';
 import { sessionGoogleWorkspaceTools } from './session-google-workspace-tools.js';
 import { captureTelosProgressConsent } from './telos-progress-consent.js';
@@ -280,6 +284,7 @@ import { taskRuntimeGuidance, meetingPrepGuidance } from './task-runtime-guidanc
 import {
   CodexConversationStore,
   type KnowledgeAdoptionSelection,
+  type CodexCommandInput,
 } from './codex-conversation-store.js';
 import type { CodexAccountProfile } from './codex-account.js';
 import {
@@ -323,7 +328,12 @@ import { codexRuntimeDiagnostic, codexRuntimeErrorTelemetry } from './codex-runt
 import { createCodexContextSnapshotAdapter } from './codex-context-snapshot.js';
 import type { ContextSnapshotLifecycle } from './context-snapshot-lifecycle.js';
 import { CodexStartupError, duringCodexStartup } from './codex-startup-error.js';
-import type { EventStore } from './event-store.js';
+import {
+  effectiveCommandPayload,
+  type EventStore,
+  type QueuedCommandEdit,
+  type QueuedCommandEditResult,
+} from './event-store.js';
 import { codexRolloverHistory, codexRolloverSources } from './codex-rollover-context.js';
 import type { ProviderDispatchAdmission } from './provider-execution.js';
 import { INTERNAL_TOKEN } from './internal-token.js';
@@ -683,6 +693,72 @@ export async function waitForCodexRuntimeBySessionId(
 }
 export function readCodexQueueOverview(conversationId: string, binding: AccountBinding) {
   return store().queueOverview(conversationId, binding);
+}
+/** The queue as the operator reads it: a waiting command keeps its original
+ * input until it starts, so its latest wording comes from the send ledger. */
+export function readEditableCodexQueueOverview(
+  events: EventStore,
+  conversationId: string,
+  binding: AccountBinding,
+  native: Pick<CodexConversationStore, 'queueOverview' | 'unstartedCommandIds'> = store(),
+) {
+  const overview = native.queueOverview(conversationId, binding);
+  const unstarted = native.unstartedCommandIds(conversationId, binding);
+  return {
+    ...overview,
+    queued: overview.queued.map((row) => {
+      const editable =
+        unstarted.has(row.id) &&
+        !!events.getOrdinaryLocalCommandExecutionAdmission(row.id) &&
+        events.isQueuedCommandEditable(conversationId, row.id);
+      const preview = editable && events.ordinaryCommandPreview(row.id, conversationId);
+      return { ...row, ...(preview ? { preview } : {}), editable };
+    }),
+  };
+}
+/** The command in the operator's latest wording, or undefined when unedited.
+ * Refuses rather than run a prompt whose original it cannot reproduce. */
+export function editedCodexCommand(
+  events: EventStore,
+  conversationId: string,
+  command: CodexCommandInput,
+): CodexCommandInput | undefined {
+  const receipt = events.getSendCommand(command.id);
+  if (receipt?.sessionId !== conversationId || receipt.editedText === undefined) return undefined;
+  const prompt = (payload: Record<string, unknown>) =>
+    assembleCommandPrompt(
+      events,
+      conversationId,
+      command.id,
+      payload as Parameters<typeof assembleCommandPrompt>[3],
+    );
+  const edited = prompt(effectiveCommandPayload(receipt));
+  // A start that failed before the provider was reached keeps the edited input.
+  if (command.prompt === edited) return undefined;
+  if (command.prompt !== prompt(receipt.payload))
+    throw Error('Edited command no longer matches its original admission');
+  return {
+    ...command,
+    prompt: edited,
+    ...(command.intent === undefined ? {} : { intent: receipt.editedText }),
+  };
+}
+/** Only owned local conversations: their claim takes the same lock as this edit.
+ * Only a command no start has claimed: one that came back to the queue may have
+ * reached the provider, so its wording is settled. */
+export function editCodexQueuedCommand(
+  events: EventStore,
+  binding: AccountBinding,
+  edit: QueuedCommandEdit,
+  native: Pick<CodexConversationStore, 'read' | 'unstartedCommandIds'> = store(),
+): QueuedCommandEditResult {
+  const { sessionId, commandId } = edit;
+  native.read(sessionId, binding);
+  if (!events.getOrdinaryLocalCommandExecutionAdmission(commandId))
+    return { status: events.getSendCommand(commandId) ? 'not_editable' : 'not_found' };
+  return events.editQueuedCommand(edit, () =>
+    native.unstartedCommandIds(sessionId, binding).has(commandId),
+  );
 }
 export function cancelCodexQueuedCommand(
   events: EventStore,
@@ -2940,6 +3016,8 @@ async function openCodexChatBound(
             return true;
           },
           canClaimCommand: (commandId: string) => options.ownedLocal!.canClaimCommand(commandId),
+          editedCommand: (command: CodexCommandInput) =>
+            editedCodexCommand(options.eventStore, options.conversationId, command),
           withQueueMutation: <T>(operation: () => T) =>
             options.ownedLocal!.withQueueMutation(operation),
           assertQueueCommandCurrent: (commandId: string) => {
@@ -3369,11 +3447,12 @@ async function openCodexChatBound(
       options.ownedOpenShell?.assertCurrentSync();
       options.assertAgentContextAuthorization();
     },
-    onCommandQueued: (messageId) => {
+    onCommandQueued: (messageId, behindTurn) => {
       try {
         options.eventStore.append(options.conversationId, 'ordinary_command_state', {
           messageId,
           commandState: 'queued',
+          ...(behindTurn ? { behindTurn: true } : {}),
         });
       } catch {
         log.warn('Command display state could not be saved', {

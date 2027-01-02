@@ -1,5 +1,12 @@
 import { z } from 'zod';
 
+/** Watches that can run at once, per chat and per operator. A Watch that reads
+ * nothing (superseded, stopped or finished) takes no place. */
+export const PR_MONITOR_CONVERSATION_CAP = 20;
+export const PR_MONITOR_OPERATOR_CAP = 100;
+/** Which of the two limits leaves no room for another Watch in a chat. */
+export type PrWatchLimit = 'operator' | 'chat';
+
 /** Why a repository has no PR Watch: PrStatus and the approval card name it. */
 export const PR_WATCH_NOT_WATCHED_REASONS = [
   /** Exactly one read-only GitHub connection could cover it, but its scope
@@ -9,6 +16,8 @@ export const PR_WATCH_NOT_WATCHED_REASONS = [
   'connection_unavailable',
   /** Several read-only connections qualify; PR Watch cannot choose one. */
   'connection_ambiguous',
+  /** Covered, but as many Watches run as can, so a new one is refused. */
+  'subscription_limit',
   /** Covered, but no branch pushed from a chat has an open PR watched yet. */
   'no_watched_pull_request',
   /** The calling chat has no retained AI account, so coverage is not known. */
@@ -61,6 +70,7 @@ export type PrWatchCoverageRequest = z.infer<typeof PrWatchCoverageRequestSchema
 export function prWatchNotWatchedRemedy(
   reason: PrWatchNotWatchedReason,
   request?: Pick<PrWatchCoverageRequest, 'state' | 'repository'> | null,
+  limit: PrWatchLimit = 'operator',
 ): string {
   switch (reason) {
     case 'repository_not_in_connection_scope':
@@ -75,6 +85,12 @@ export function prWatchNotWatchedRemedy(
       return "No active read-only GitHub connection is assigned to this chat's account. Ask the operator to add or assign one in Connections.";
     case 'connection_ambiguous':
       return 'More than one read-only GitHub connection qualifies for this repository and account. Ask the operator to leave exactly one assigned in Connections.';
+    case 'subscription_limit':
+      return `${
+        limit === 'chat'
+          ? `This chat already runs ${PR_MONITOR_CONVERSATION_CAP} Watches, the most one chat can.`
+          : `PR Watch already runs ${PR_MONITOR_OPERATOR_CAP} Watches, the most it can.`
+      } Ask the operator to stop one that is no longer needed${limit === 'chat' ? " in this chat's Links & access" : ' (All pull requests)'}; a Watch also ends when its PR merges or closes. An open PR whose branch was pushed in the last 3 days is then watched within 30 minutes, or soon after the next push.`;
     case 'no_watched_pull_request':
       return 'The repository is covered. PR Watch starts automatically for an open PR on a branch a chat pushes; the operator can also Watch it from Links & access.';
     case 'coverage_unknown':

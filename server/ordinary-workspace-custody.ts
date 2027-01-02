@@ -16,6 +16,7 @@ import {
 import { contextDigest } from './agent-context-compiler.js';
 import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { nativeStartupSessionId } from './ordinary-repository-startup.js';
+import { currentIdentity } from './volume-identity.js';
 import {
   OrdinaryRepositoryPreparationSchema,
   OrdinaryRepositoryRuntimeSelectionSchema,
@@ -24,6 +25,13 @@ import {
   type OrdinaryRepositoryRuntimeSelection,
 } from './ordinary-repository-preparation.js';
 
+/** A claimed conversation. `recordedDevice` is the device number its storage had
+ * when it was reserved, which the credential proof digested. */
+interface RetainedContinuation {
+  conversationId: string;
+  workspaceId: string;
+  recordedDevice?: number;
+}
 interface Readiness {
   capture(
     binding: AccountBinding,
@@ -36,7 +44,7 @@ interface Readiness {
     signal: AbortSignal,
     requireModelReadiness?: boolean,
     selection?: Pick<OrdinaryWorkspaceSettings['selection'], 'model' | 'thinking'>,
-    continuation?: { conversationId: string; workspaceId: string },
+    continuation?: RetainedContinuation,
   ): Promise<void>;
 }
 const identity = z.strictObject({
@@ -120,9 +128,15 @@ function privateDirectory(path: string) {
   return { dev: info.dev, ino: info.ino };
 }
 function sameDirectory(path: string, expected: z.infer<typeof identity>) {
-  if (!isDeepStrictEqual(privateDirectory(path), expected))
+  if (!isDeepStrictEqual(privateDirectory(path), currentIdentity(path, expected)))
     throw Error('Ordinary workspace custody identity changed');
 }
+
+const retainedContinuation = (record: OrdinaryWorkspaceRecord): RetainedContinuation => ({
+  conversationId: record.conversationId,
+  workspaceId: record.id,
+  recordedDevice: record.hostReservation.rootIdentity.dev,
+});
 
 /** Workspace reservations under the existing preparation/allocation owner and
  * its SQLite transaction. Local directories are materialized here; OpenShell
@@ -300,7 +314,7 @@ export class OrdinaryWorkspaceCustody {
     binding: AccountBinding,
     signal: AbortSignal,
     selection?: Pick<OrdinaryWorkspaceSettings['selection'], 'model' | 'thinking'>,
-    continuation?: { conversationId: string; workspaceId: string },
+    continuation?: RetainedContinuation,
   ) {
     signal.throwIfAborted();
     const saved = this.readPreparation(id);
@@ -574,9 +588,7 @@ export class OrdinaryWorkspaceCustody {
       input.binding,
       input.signal,
       original.settings.selection,
-      original.state === 'claimed'
-        ? { conversationId: original.conversationId, workspaceId: original.id }
-        : undefined,
+      original.state === 'claimed' ? retainedContinuation(original) : undefined,
     );
     this.unchanged(original);
     this.assertClaimScope(original, input);
@@ -596,9 +608,7 @@ export class OrdinaryWorkspaceCustody {
       binding,
       input.signal,
       original.settings.selection,
-      original.state === 'claimed'
-        ? { conversationId: original.conversationId, workspaceId: original.id }
-        : undefined,
+      original.state === 'claimed' ? retainedContinuation(original) : undefined,
     );
     this.unchanged(original);
     this.assertClaimScope(original, selected);

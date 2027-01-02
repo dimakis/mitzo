@@ -1,0 +1,10 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "sessions_changed",
+  "source": "captured",
+  "capturedBy": "tests/parity/session-links-removal.scenario.ts",
+  "description": "Every device is told the chat list changed after one device archives a chat.",
+  "message": { "event": "sessions_changed", "data": {} }
+}

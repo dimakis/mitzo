@@ -326,6 +326,7 @@ export {
   SessionRuntimeBindingV1Schema,
   SessionRuntimeBindingV2Schema,
   SessionRuntimeBindingSchema,
+  isOrdinaryCodexWorkspaceBinding,
   isOrdinaryRepositoryParticipantBinding,
 } from './session-runtime-binding.js';
 export type {
@@ -382,8 +383,10 @@ export type { RuntimeFailure, SessionRuntimeFailureCode } from './runtime-failur
 export {
   DISK_FLOOR_DETAIL,
   DISK_FLOOR_ITEM_ID,
+  DISK_LOW_ITEM_ID,
   DISK_PAGE_PATH,
   diskFloorTitle,
+  diskNotice,
   formatDiskGb,
   parseDiskFloorReading,
 } from './disk-floor.js';
@@ -471,3 +474,4 @@ export * from './seat.js';
 export * from './context-usage.js';
 export * from './seat-charter.js';
 export * from './transport-reset.js';
+export { isOperatorCommandId, isWaitingPrompt, waitedPromptPosition } from './waiting-prompt.js';

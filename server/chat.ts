@@ -242,6 +242,7 @@ import {
   trackCodexProviderAdmission,
   publicCodexRuntimeError,
   publicCodexStartupError,
+  readCodexQueueOverview,
 } from './codex-chat-session.js';
 import {
   loadAccountProfiles,
@@ -566,6 +567,7 @@ import {
 } from './session-index.js';
 import { DiskSpaceFloorError, subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
+import { checkResume } from './resume-refusal.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
   annotateAuthorityFailure,
@@ -3976,20 +3978,23 @@ async function _startChatInner(
               id,
               restagedPayload,
             );
-            const message =
-              id === initialMessageId
-                ? omitRestagedImages
-                  ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
-                  : fullPrompt
-                : omitRestagedImages
-                  ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
-                  : assemblePrompt(
-                      assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
-                      cwd,
-                      frozenPayload.images,
-                      undefined,
-                      undefined,
-                    );
+            // The text this start was called with may have waited behind older
+            // work and been reworded since; `frozenPayload` is what must run.
+            const asStarted =
+              id === initialMessageId && eventStore.getSendCommand(id)?.editedText === undefined;
+            const message = asStarted
+              ? omitRestagedImages
+                ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                : fullPrompt
+              : omitRestagedImages
+                ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                : assemblePrompt(
+                    assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
+                    cwd,
+                    frozenPayload.images,
+                    undefined,
+                    undefined,
+                  );
             session.model = _admission.selection.model;
             sdkTurnAttribution!.select(
               id,
@@ -4787,7 +4792,7 @@ export function hasOwnedLocalCodexDriver(sessionId: string): boolean {
 
 /** Capability to request a guarded resume, never a provider readiness claim. */
 export function canResumeOwnedLocalCodexDriver(sessionId: string, authSessionId: string): boolean {
-  try {
+  return checkResume(sessionId, () => {
     if (eventStore.getLatestEvent(sessionId, 'adviser_task_scope')) return false;
     if (
       !hasPersistentRevocationAuthority() ||
@@ -4814,9 +4819,7 @@ export function canResumeOwnedLocalCodexDriver(sessionId: string, authSessionId:
       Boolean(native.read(sessionId, meta.accountBinding).threadId) &&
       !native.hasRunningCommand(sessionId, meta.accountBinding)
     );
-  } catch {
-    return false;
-  }
+  });
 }
 
 /** Existing live owner only. The middleware-retained operator binding supplies
@@ -7877,6 +7880,26 @@ const transcriptReader = createSessionTranscriptReader({
       dir,
       limit: SESSION_MESSAGES_LIMIT,
     })) as import('./conversation-transcript.js').RawSdkMessage[],
+  heldPrompts: (sessionId) => {
+    try {
+      const harness = eventStore.getSessionRuntimeBinding(sessionId)?.harness.implementation;
+      if (harness === 'claude-sdk')
+        return new Set(eventStore.getPendingOrdinaryLocalVertexCommandIds(sessionId));
+      const binding = eventStore.getSession(sessionId)?.accountBinding;
+      if (harness !== 'codex' || !binding) return undefined;
+      const { queued, hasMore } = readCodexQueueOverview(sessionId, binding);
+      return hasMore ? undefined : new Set(queued.map(({ id }) => id));
+    } catch (error) {
+      // The page then reaches back on the stored state alone, within its cap.
+      log.warn('Held prompts could not be read for a transcript page', {
+        stage: 'transcript_page',
+        code: 'held_prompts_unreadable',
+        sessionId,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return undefined;
+    }
+  },
   onLegacyParseError: (sessionId, error) =>
     log.warn('failed to parse session messages', {
       sessionId,
@@ -7892,7 +7915,7 @@ export function canResumeOwnedLocalResponsesDriver(
   sessionId: string,
   authSessionId: string,
 ): boolean {
-  try {
+  return checkResume(sessionId, () => {
     if (!hasPersistentRevocationAuthority()) return false;
     const meta = eventStore.getSession(sessionId),
       runtime = eventStore.getSessionRuntimeBinding(sessionId);
@@ -7946,9 +7969,7 @@ export function canResumeOwnedLocalResponsesDriver(
         );
       })()
     );
-  } catch {
-    return false;
-  }
+  });
 }
 export async function continueOwnedLocalResponsesQueue(
   sessionId: string,

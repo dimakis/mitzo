@@ -400,7 +400,7 @@ describe('PR monitor event-store owner', () => {
     s.prMonitor.stopConversation('chat', 'deleted');
     expect(() => create(21)).not.toThrow();
   });
-  it('lists every renewable subscription ahead of retained history and counts closed ones', () => {
+  it('lists every subscription holding a slot ahead of history, which takes none', () => {
     const s = open();
     const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
     const setLifecycle = (subscriptionId: string, lifecycle: string) =>
@@ -425,22 +425,23 @@ describe('PR monitor event-store owner', () => {
     create(100, active);
     const listed = s.prMonitor.list('ordinary:user', 'chat').map((v) => v.subscription.id);
     expect(listed[0]).toBe(active);
-    // Bounded: every renewable row plus history, up to cap + history rows.
+    // Bounded: every row holding a slot plus history, up to cap + history rows.
     expect(listed).toHaveLength(40);
     expect(s.prMonitor.find('ordinary:user', 'chat', active)?.subscription.id).toBe(active);
     expect(s.prMonitor.find('ordinary:user', 'chat', randomUUID())).toBeUndefined();
-    // Closed rows can renew Watch, so they stay within the cap.
+    // Nothing reads a closed PR, so its row leaves the slot to another one.
+    // It can be started again, so it is still listed ahead of finished rows.
     for (let n = 101; n < 120; n++) {
       const closedId = randomUUID();
       create(n, closedId);
       setLifecycle(closedId, 'closed');
     }
-    expect(() => create(120, randomUUID())).toThrow('subscription_limit');
-    const renewable = s.prMonitor
+    expect(() => create(120, randomUUID())).not.toThrow();
+    const lifecycles = s.prMonitor
       .list('ordinary:user', 'chat')
-      .slice(0, 20)
       .map((v) => v.subscription.lifecycle);
-    expect(renewable.filter((l) => l === 'removed' || l === 'merged')).toEqual([]);
+    expect(lifecycles.slice(0, 2)).toEqual(['paused', 'paused']);
+    expect(new Set(lifecycles.slice(2, 21))).toEqual(new Set(['closed']));
   });
   it('keeps finished subscriptions finished through a reversible stop', () => {
     const s = open();
@@ -473,9 +474,9 @@ describe('PR monitor event-store owner', () => {
     ]);
     expect([merged, removed, closed].map((id) => before(id).revision)).toEqual(revisions);
     expect(before(active).lifecycle).toBe('paused');
-    // Finished rows still don't count: 2 renewable (closed + active) of 20.
-    for (let n = 10; n < 28; n++) create(n);
-    expect(() => create(28)).toThrow('subscription_limit');
+    // Finished rows still don't count: 1 of 20 is taken.
+    for (let n = 10; n < 29; n++) create(n);
+    expect(() => create(29)).toThrow('subscription_limit');
   });
 });
 
@@ -541,7 +542,13 @@ describe('one shared observation per pull request', () => {
     startWatch(s, 'chat2', second);
     return s;
   };
-  const publishAs = (s: EventStore, conversationId: string, subscriptionId: string, at: number) =>
+  const publishAs = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    at: number,
+    headSha = sha,
+  ) =>
     publishClaimed(s, {
       operatorId: 'ordinary:user',
       conversationId,
@@ -550,7 +557,7 @@ describe('one shared observation per pull request', () => {
         .subscription.revision,
       expectedSnapshotRevision: s.prMonitor.read('ordinary:user', conversationId, subscriptionId)
         .subscription.snapshotRevision,
-      snapshot: { ...snapshot, observedAt: at },
+      snapshot: { ...snapshot, headSha, observedAt: at },
       findings: [failure],
       baseline: false,
       assertCurrent: () => undefined,
@@ -584,6 +591,131 @@ describe('one shared observation per pull request', () => {
     s.prMonitor.read('ordinary:user', 'chat2', second),
   ];
 
+  /** A Watch of PR `pr` in a chat, started. */
+  const watchPr = (s: EventStore, conversationId: string, pr: number) => {
+    const subscriptionId = randomUUID();
+    s.prMonitor.create(subscriptionId, {
+      ...input(),
+      id: subscriptionId,
+      conversationId,
+      github: { ...input().github, pr, prNodeId: `pr-node-${pr}` },
+    });
+    startWatch(s, conversationId, subscriptionId);
+    return subscriptionId;
+  };
+  const observe = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    state: 'open' | 'merged' | 'closed',
+  ) => {
+    const { subscription } = s.prMonitor.read('ordinary:user', conversationId, subscriptionId);
+    return publishClaimed(s, {
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: subscription.revision,
+      expectedSnapshotRevision: subscription.snapshotRevision,
+      snapshot: { ...snapshot, state },
+      findings: [],
+      baseline: false,
+      assertCurrent: () => undefined,
+    });
+  };
+  const retireOthers = (s: EventStore, conversationId: string, subscriptionId: string) =>
+    s.prMonitor.retireSuperseded({
+      operatorId: 'ordinary:user',
+      keep: { conversationId, subscriptionId },
+      now: 5000,
+      retire: () => true,
+    });
+  const stopWatch = (s: EventStore, conversationId: string, subscriptionId: string) => {
+    const view = s.prMonitor.read('ordinary:user', conversationId, subscriptionId);
+    const { revision } = s.prMonitor.authority(subscriptionId, 'pr-watch')!;
+    s.prMonitor.mutateAuthority({
+      requestId: randomUUID(),
+      fingerprint: randomUUID(),
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: view.subscription.revision,
+      expectedAuthorityRevision: revision,
+      kind: 'pr-watch',
+      change: (prior) => ({ ...prior!, revision: revision + 1, revokedAt: 6000 }),
+      assertCurrent: () => undefined,
+    });
+  };
+
+  it('leaves no slot taken by Watches another chat superseded, even once their PRs merged', () => {
+    const s = open();
+    let first = '';
+    for (let pr = 1; pr <= 100; pr++) {
+      const former = watchPr(s, 'former', pr);
+      first ||= former;
+      const owner = watchPr(s, 'owner', pr);
+      expect(retireOthers(s, 'owner', owner)).toHaveLength(1);
+      observe(s, 'owner', owner, 'merged');
+    }
+    // The former owner's row is never told its PR merged: it stays paused, and
+    // 100 of them used to refuse every new Watch of every chat.
+    expect(s.prMonitor.read('ordinary:user', 'former', first)).toMatchObject({
+      subscription: { lifecycle: 'paused' },
+      supersededBy: { conversationId: 'owner' },
+      snapshot: { state: 'merged' },
+    });
+    expect(s.prMonitor.watchLimit('ordinary:user', 'former')).toBeNull();
+    for (let pr = 101; pr <= 120; pr++) watchPr(s, 'former', pr);
+    expect(s.prMonitor.watchLimit('ordinary:user', 'former')).toBe('chat');
+    expect(s.prMonitor.watchLimit('ordinary:user', 'another')).toBeNull();
+    // The history is kept, and the chat's running Watches are listed first.
+    expect(
+      s.prMonitor
+        .list('ordinary:user', 'former')
+        .slice(0, 20)
+        .every((v) => v.subscription.lifecycle === 'watching'),
+    ).toBe(true);
+    const github = { owner: 'Owner', name: 'Repo', pr: 1 };
+    expect(s.prMonitor.findPullRequest('ordinary:user', 'former', github)?.subscription.id).toBe(
+      first,
+    );
+  });
+
+  it('refuses to start a superseded, stopped or closed Watch past the cap, and changes nothing', () => {
+    const s = open();
+    const superseded = watchPr(s, 'chat', 1);
+    retireOthers(s, 'taker', watchPr(s, 'taker', 1));
+    const stopped = watchPr(s, 'chat', 2);
+    stopWatch(s, 'chat', stopped);
+    const closed = watchPr(s, 'chat', 3);
+    observe(s, 'chat', closed, 'closed');
+    const running = Array.from({ length: 20 }, (_, n) => watchPr(s, 'chat', 10 + n));
+    const read = (subscriptionId: string) =>
+      s.prMonitor.read('ordinary:user', 'chat', subscriptionId);
+    for (const row of [superseded, stopped, closed]) {
+      const before = [read(row), s.prMonitor.authority(row, 'pr-watch')];
+      expect(() => startWatch(s, 'chat', row)).toThrow('subscription_limit');
+      expect([read(row), s.prMonitor.authority(row, 'pr-watch')]).toEqual(before);
+    }
+    // A running Watch has its slot: renewing it at the cap is not refused.
+    startWatch(s, 'chat', running[0]!);
+    // Stopping one frees its slot at once, for exactly one other.
+    stopWatch(s, 'chat', running[0]!);
+    startWatch(s, 'chat', superseded);
+    expect(read(superseded).subscription.lifecycle).toBe('watching');
+    expect(() => startWatch(s, 'chat', stopped)).toThrow('subscription_limit');
+    expect(read(stopped).subscription.lifecycle).toBe('paused');
+  });
+
+  it('applies the operator cap across chats, to new and to restarted Watches', () => {
+    const s = open();
+    const stopped = watchPr(s, 'chat', 1);
+    stopWatch(s, 'chat', stopped);
+    for (let n = 0; n < 100; n++) watchPr(s, `chat-${n % 5}`, 10 + n);
+    expect(s.prMonitor.watchLimit('ordinary:user', 'chat')).toBe('operator');
+    expect(() => watchPr(s, 'chat', 200)).toThrow('subscription_limit');
+    expect(() => startWatch(s, 'chat', stopped)).toThrow('subscription_limit');
+  });
+
   it('reads a PR once per refresh and gives every Watch the same head and freshness', () => {
     const s = twoWatches();
     // One reader per due PR, never one read per Watch.
@@ -611,20 +743,20 @@ describe('one shared observation per pull request', () => {
     const s = twoWatches();
     publishAs(s, 'chat', id, 1000);
     failAs(s, 'chat2', second, 70_000, {
-      code: 'quota_delayed',
+      code: 'rate_limited',
       stage: 'read',
       nextRefreshAt: 70_000 + 60_000,
     });
     const delayed = both(s);
-    expect(delayed.map((v) => v.refreshState)).toEqual(['quota_delayed', 'quota_delayed']);
-    expect(delayed.map((v) => v.diagnostic?.code)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed.map((v) => v.refreshState)).toEqual(['backoff', 'backoff']);
+    expect(delayed.map((v) => v.diagnostic?.code)).toEqual(['rate_limited', 'rate_limited']);
     expect(delayed[0].diagnostic?.nextRefreshAt).toBe(delayed[1].diagnostic?.nextRefreshAt);
     expect(delayed.every((v) => v.outbox === null)).toBe(true);
     expect(s.prMonitor.due(129_000)).toEqual([]);
     // Renewing a Watch confirms at once and adds no read inside the backoff.
     startWatch(s, 'chat', id);
     expect(s.prMonitor.due(129_000)).toEqual([]);
-    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe('quota_delayed');
+    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe('rate_limited');
     // A Watch-owned failure stays with that Watch only.
     failAs(s, 'chat2', second, 200_000, {
       code: 'authority_unavailable',
@@ -635,7 +767,7 @@ describe('one shared observation per pull request', () => {
     expect(blocked.subscription.lifecycle).toBe('unavailable');
     expect(blocked.diagnostic?.code).toBe('authority_unavailable');
     expect(own.subscription.lifecycle).toBe('watching');
-    expect(own.diagnostic?.code).toBe('quota_delayed');
+    expect(own.diagnostic?.code).toBe('rate_limited');
     // The PR stays due through the Watch that can still read it.
     expect(s.prMonitor.due(9_999_999).map((sub) => sub.id)).toEqual([id]);
   });
@@ -649,9 +781,9 @@ describe('one shared observation per pull request', () => {
       stage: 'read',
       nextRefreshAt: null,
     });
-    // Then the PR's shared read backs off for quota.
+    // Then the PR's shared read backs off for GitHub's rate limit.
     failAs(s, 'chat2', second, 3000, {
-      code: 'quota_delayed',
+      code: 'rate_limited',
       stage: 'read',
       nextRefreshAt: 3000 + 60_000,
     });
@@ -662,10 +794,99 @@ describe('one shared observation per pull request', () => {
     startWatch(s, 'chat', id);
     const renewed = s.prMonitor.read('ordinary:user', 'chat', id);
     expect(renewed.subscription.lifecycle).toBe('watching');
-    expect(renewed.diagnostic?.code).toBe('quota_delayed');
-    expect(renewed.refreshState).toBe('quota_delayed');
+    expect(renewed.diagnostic?.code).toBe('rate_limited');
+    expect(renewed.refreshState).toBe('backoff');
     expect(renewed.failureCount).toBe(1);
     expect(s.prMonitor.due(62_000)).toEqual([]);
+  });
+
+  it('keeps evidence, wakes and schedule of a PR that only waits for quota', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    const before = both(s);
+    for (const at of [70_000, 75_000, 80_000])
+      failAs(s, 'chat', id, at, {
+        code: 'quota_delayed',
+        stage: 'read',
+        nextRefreshAt: at + 15_000,
+        cause: 'background_share',
+      });
+    const delayed = both(s);
+    expect(delayed.map((v) => v.refreshState)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed.map((v) => v.outbox)).toEqual(before.map((v) => v.outbox));
+    expect(delayed[0].outbox?.eventIds).toHaveLength(1);
+    // Refusals never add up to a longer wait: the PR stays due throughout.
+    expect(delayed.map((v) => v.failureCount)).toEqual([0, 0]);
+    expect(s.prMonitor.due(80_001)).toHaveLength(1);
+    expect(delayed[1].diagnostic).toMatchObject({
+      cause: 'background_share',
+      nextRefreshAt: 95_000,
+    });
+  });
+
+  it('reads a PR with a waiting wake first, then first reads, then live owners', () => {
+    const s = open();
+    const at = (name: string, pr: number, started = true) => {
+      const sub = { ...input(), id: randomUUID(), conversationId: name };
+      sub.github = { ...sub.github, pr, prNodeId: `pr-${pr}` };
+      s.prMonitor.create(`create-${pr}`, sub);
+      if (started) startWatch(s, name, sub.id);
+      return sub.id;
+    };
+    const idle = at('idle', 1);
+    const live = at('live', 2);
+    const waiting = at('waiting', 3);
+    publishAs(s, 'idle', idle, 1000);
+    publishAs(s, 'live', live, 2000);
+    publishAs(s, 'waiting', waiting, 3000);
+    const first = at('new', 4);
+    expect(s.prMonitor.expediteWake('ordinary:user', 'waiting', waiting, 3500)).toBe(true);
+    expect(s.prMonitor.expediteWake('ordinary:user', 'waiting', waiting, 3600)).toBe(false);
+    const order = (now: number) => s.prMonitor.due(now, new Set(['live'])).map((d) => d.id);
+    // The waiting wake brought its refresh forward; nothing else was due yet.
+    expect(order(4000)).toEqual([waiting, first]);
+    expect(order(100_000)).toEqual([waiting, first, live, idle]);
+    // A complete read answers the request.
+    publishAs(s, 'waiting', waiting, 100_000);
+    expect(order(100_001)).toEqual([first, live, idle]);
+  });
+
+  it('ends the priority of a waiting wake once its read failed for another reason', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    const waiting = () =>
+      s.prMonitor.sharedObservation('ordinary:user', 'repo-node', 'pr-node')?.wakeWaitingAt;
+    const ask = (at: number) => s.prMonitor.expediteWake('ordinary:user', 'chat', id, at);
+    expect(ask(2000)).toBe(true);
+    // Waiting for quota keeps it: nothing was read yet.
+    failAs(s, 'chat', id, 3000, { code: 'quota_delayed', stage: 'read', nextRefreshAt: 4000 });
+    expect(waiting()).toBe(2000);
+    failAs(s, 'chat', id, 4000, { code: 'incomplete', stage: 'read', nextRefreshAt: 64_000 });
+    expect(waiting()).toBeNull();
+    expect(ask(5000)).toBe(false);
+    expect(s.prMonitor.due(5000)).toEqual([]);
+    // The same for a failure of the reading Watch itself.
+    publishAs(s, 'chat', id, 70_000);
+    expect(ask(71_000)).toBe(true);
+    failAs(s, 'chat', id, 72_000, {
+      code: 'authority_unavailable',
+      stage: 'read',
+      nextRefreshAt: null,
+    });
+    expect(waiting()).toBeNull();
+  });
+
+  it('reads an unchanged PR less often, and a changed one at its normal pace again', () => {
+    const s = twoWatches();
+    const next = () => s.prMonitor.read('ordinary:user', 'chat', id).subscription.nextRefreshAt!;
+    publishAs(s, 'chat', id, 1000);
+    expect(next() - 1000).toBe(60_000);
+    publishAs(s, 'chat', id, 2_401_000);
+    expect(next() - 2_401_000).toBe(120_000); // a twentieth of 40 quiet minutes
+    publishAs(s, 'chat', id, 99_001_000);
+    expect(next() - 99_001_000).toBe(600_000);
+    publishAs(s, 'chat', id, 99_700_000, 'd'.repeat(40));
+    expect(next() - 99_700_000).toBe(60_000);
   });
 
   it('keeps a failure applying evidence to one Watch on that Watch', () => {

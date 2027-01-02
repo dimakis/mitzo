@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
+import { PR_MONITOR_CONVERSATION_CAP, PR_MONITOR_OPERATOR_CAP } from '@mitzo/protocol';
 import { PrMonitorRegisterSchema, type PrMonitorController } from './pr-monitor-controller.js';
 import { createLogger } from './logger.js';
 import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
@@ -24,6 +25,7 @@ const WATCH_START_REFUSALS: Record<string, string> = {
   conversation_unavailable: 'This chat’s account or runtime changed. Refresh the chat.',
   subscription_unavailable: 'This PR is merged or its Watch was removed, so it cannot be watched.',
   authority_unavailable: 'Watch is unavailable on this server right now.',
+  subscription_limit: `No Watch is free: ${PR_MONITOR_OPERATOR_CAP} can run in total and ${PR_MONITOR_CONVERSATION_CAP} in one chat. Stop one you no longer need in All pull requests, then try again.`,
 };
 const log = createLogger('session-capability-router');
 import {
@@ -120,6 +122,20 @@ export function createSessionCapabilityRouter(options: {
           .status(201)
           .json(await options.monitor.register(auth, req.params.id as string, parsed.data));
       } catch (error) {
+        // Retrying the same request cannot help until a Watch ends, so this is
+        // a named refusal, not an unconfirmed registration.
+        if (error instanceof Error && error.message === 'subscription_limit') {
+          log.warn('PR registration refused: no Watch is free', {
+            stage: 'register',
+            code: 'subscription_limit',
+            conversationId: req.params.id,
+          });
+          return res.status(409).json({
+            code: 'watch_scope_changed',
+            cause: 'subscription_limit',
+            error: WATCH_START_REFUSALS.subscription_limit,
+          });
+        }
         const quotaBlocked =
           error instanceof Error &&
           ['quota_delayed', 'quota_retention_limit'].includes(error.message);

@@ -1,10 +1,19 @@
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
-import type { EventStore } from './event-store.js';
+import {
+  effectiveCommandPayload,
+  type EventStore,
+  type QueuedCommandEdit,
+  type QueuedCommandEditResult,
+} from './event-store.js';
+import { createLogger } from './logger.js';
+import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 import type { AuthSession } from './auth.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readOrdinarySdkTurnDiagnostic } from './ordinary-sdk-turn-evidence.js';
 import type { OrdinarySessionPromptPort } from './session-prompt-dispatch.js';
+
+const log = createLogger('ordinary-local-vertex-queue');
 
 /** One explicit retry intent per immutable source. The existing send ledger
  * owns admission/uncertainty; no original command receipt is reset. */
@@ -63,7 +72,8 @@ export function readOwnedVertexRetrySource(
     sourceCommandId,
     childId,
     admission,
-    command,
+    // Try again repeats what ran, including an edit made while it waited.
+    command: { ...command, payload: effectiveCommandPayload(command) },
     settledFailure,
     requiresConfirmation: settledFailure && !refusedBeforeEffects,
     ...(refusal ? { refusal } : {}),
@@ -179,9 +189,11 @@ export function readOwnedVertexQueue(events: EventStore, sessionId: string, conn
 }
 export function readOwnedVertexQueueOverview(events: EventStore, sessionId: string) {
   return {
-    queued: events
-      .getPendingOrdinaryLocalVertexCommandIds(sessionId)
-      .map((id) => ({ id, preview: events.ordinaryCommandPreview(id, sessionId) ?? '' })),
+    queued: events.getPendingOrdinaryLocalVertexCommandIds(sessionId).map((id) => ({
+      id,
+      preview: events.ordinaryCommandPreview(id, sessionId) ?? '',
+      editable: events.isQueuedCommandEditable(sessionId, id),
+    })),
     cancelledIds: events.getCancelledOrdinaryLocalVertexCommandIds(sessionId),
     hasMore: false,
   };
@@ -231,6 +243,26 @@ export function cancelOwnedVertexQueuedCommand(
 ) {
   assertOwnedVertexQueueControl(events, sessionId, authorization);
   return events.cancelOrdinaryLocalVertexQueuedCommand(sessionId, commandId);
+}
+export function editOwnedVertexQueuedCommand(
+  events: EventStore,
+  edit: QueuedCommandEdit,
+  authorization?: AuthSession,
+): QueuedCommandEditResult | { status: 'not_authorized' } {
+  try {
+    assertOwnedVertexQueueControl(events, edit.sessionId, authorization);
+  } catch (cause) {
+    // Settled before anything changed: never report it as an unconfirmed save.
+    log.warn('Queued message edit refused', {
+      code: 'queue_control_refused',
+      stage: 'queued_edit_authorization',
+      sessionId: edit.sessionId,
+      commandId: edit.commandId,
+      ...runtimeFailureDiagnostics(cause),
+    });
+    return { status: 'not_authorized' };
+  }
+  return events.editOrdinaryLocalVertexQueuedCommand(edit);
 }
 export function assertOwnedVertexQueueControl(
   events: EventStore,

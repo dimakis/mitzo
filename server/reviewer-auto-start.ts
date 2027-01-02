@@ -17,6 +17,7 @@ import type { SeatStore } from './seat-store.js';
 import type { SessionLaunchAuthority, SessionLaunchService } from './session-launch-service.js';
 import {
   SessionLaunchError,
+  SessionLaunchPreflightError,
   type RetainedSessionLaunch,
   type ReviewerNoticeOutcome,
   type SessionLaunchStore,
@@ -294,6 +295,9 @@ export type ReviewerCardOutcome = ReviewerNoticeOutcome;
 /** An owed proposer notice is retried each sweep for this long, then abandoned (logged). */
 export const REVIEWER_NOTICE_RETRY_MS = 24 * 60 * 60_000;
 
+/** A recorded reason, ended once before the next sentence. */
+const sentence = (reason: string) => (reason.endsWith('.') ? reason : `${reason}.`);
+
 export function reviewerCardNotice(
   record: Pick<
     RetainedSessionLaunch,
@@ -319,9 +323,9 @@ export function reviewerCardNotice(
       return `${card} did not start: it was not approved${minutes ? ` within ${minutes} minutes` : ' in time'} and has lapsed. Next step: if the review is still needed, tell the seat's current term (it is blocked on operator approval), then propose it again with a new requestId.`;
     }
     case 'failed':
-      return `${card} did not start: ${record.error ?? 'startup failed'}. Next step: tell the seat's current term; propose again with a new requestId only after it confirms.`;
+      return `${card} did not start: ${sentence(record.error ?? 'startup failed')} Next step: tell the seat's current term; propose again with a new requestId only after it confirms.`;
     case 'uncertain':
-      return `${card} may or may not have started: ${record.error ?? 'startup is unconfirmed'}. It still counts as this PR's live reviewer. Next step: do not propose a replacement; ask the operator to check the card and recover it.`;
+      return `${card} may or may not have started: ${sentence(record.error ?? 'startup is unconfirmed')} It still counts as this PR's live reviewer. Next step: do not propose a replacement; ask the operator to check the card and recover it.`;
     case 'ended_without_verdict':
       return `${card} ended after ${record.reviewerAutoStart?.idleMinutes ?? 'its'} idle minutes without a delivered verdict to you. Next step: read its chat ${record.childSessionId ?? '(unknown)'} for any findings; propose a new reviewer with a new requestId if the review is incomplete.`;
   }
@@ -455,7 +459,12 @@ export class ReviewerLifecycle {
           this.guard('reviewer_cancel_failed', fields, () =>
             this.ports.launches.store.cancel(result.proposalId, this.ports.owner, result.revision),
           ) ?? result;
-      const reason = err instanceof SessionLaunchError ? err.message : 'its startup was refused';
+      const reason =
+        err instanceof SessionLaunchPreflightError
+          ? err.reason
+          : err instanceof SessionLaunchError
+            ? err.message
+            : 'its startup was refused';
       this.settleStart({ ...result, error: result.error ?? reason }, auth, fields);
       return result;
     } finally {

@@ -199,6 +199,49 @@ describe('context use against the runtime compaction point', () => {
   });
 });
 
+describe('the compaction point is not a usage reading', () => {
+  it('never dates or supplies the usage shown around a compaction', async () => {
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
+    let answer!: (point: unknown) => void;
+    const query = {
+      getContextUsage: () => new Promise((resolve) => (answer = resolve)),
+      async *[Symbol.asyncIterator]() {
+        yield reply;
+        yield start(300_000, 'a');
+        answer(reported(367_000));
+        await pause();
+        yield start(375_000, 'b');
+        await pause();
+        yield compacting;
+        yield success; // no token counts, so the history relies on usage readings
+        yield start(3_000, 'c');
+        yield compacting;
+        yield success;
+        await pause();
+        // Asked before the second compaction, answered after it, and it moved.
+        answer(reported(899_994));
+        await pause();
+        yield reply;
+      },
+    };
+    await run(query);
+    const { records } = readCompactionHistory(store, CHAT);
+    expect(records).toHaveLength(2);
+    const latest = store
+      .getEventsOfType(CHAT, 'token_update', 100)
+      .filter((event) => event.payload.agentContext === 375_000)
+      .map((event) => event.createdAt);
+    // "Last observed before" is when that reading arrived, not when the point was read.
+    expect(records[0].usageBefore!.tokens).toBe(375_000);
+    expect(latest).toContain(records[0].usageBefore!.observedAt);
+    // The late point repeats the old context; it is not "First observed after".
+    expect(records[1].usageAfter).toBeNull();
+    expect(store.getLatestEvent(CHAT, 'token_update')!.payload.tokenLimits).toMatchObject({
+      autoCompactThreshold: 899_994,
+    });
+  });
+});
+
 describe('one compaction is counted once', () => {
   it.each([
     ['success before the boundary (the pinned runtime)', [compacting, success, boundary()]],

@@ -3,6 +3,7 @@ import { PrMonitorStore } from './pr-monitor-store.js';
 import { GitHubReadQuota } from './github-read-quota.js';
 import { PrWatchCoverageStore } from './pr-watch-coverage-store.js';
 export { GITHUB_READ_BACKGROUND_BURST } from './github-read-quota.js';
+export type { GitHubQuotaDelay, GitHubQuotaLimit } from './github-read-quota.js';
 import { OrdinaryEarlyStarts } from './ordinary-early-starts.js';
 export { DeploymentStore } from './deployment-store.js';
 export {
@@ -11,6 +12,8 @@ export {
   type DrainedMaintenancePort,
 } from './deployment-maintenance-store.js';
 import { DeploymentStore } from './deployment-store.js';
+import { isOperatorCommandId } from './waiting-prompt.js';
+import { splitContextPrompt } from './context-injection.js';
 import {
   OrdinarySdkTurnAcceptedSchema,
   OrdinarySdkInterruptTargetSchema,
@@ -371,9 +374,37 @@ interface EventRow {
 export interface SendCommandReceipt {
   clientMsgId: string;
   sessionId: string | null;
+  /** The original admission. Retries and recovery compare against it, so an
+   * edit never changes it; see `effectiveCommandPayload`. */
   payload: Record<string, unknown>;
+  /** The operator reworded this command while it waited behind a turn. */
+  editedText?: string;
   error: string | null;
 }
+
+/** What the command runs with: its original payload in its latest wording. */
+export function effectiveCommandPayload(
+  receipt: Pick<SendCommandReceipt, 'payload' | 'editedText'>,
+): Record<string, unknown> {
+  return receipt.editedText === undefined
+    ? receipt.payload
+    : { ...receipt.payload, text: receipt.editedText };
+}
+
+export interface QueuedCommandEdit {
+  sessionId: string;
+  commandId: string;
+  /** The wording the operator edited, so a second device cannot overwrite it. */
+  from: string;
+  text: string;
+}
+export type QueuedCommandEditResult =
+  | { status: 'edited'; seq?: number }
+  | { status: 'not_found' | 'not_queued' | 'not_editable' | 'changed' };
+
+/** Skills are resolved once, at admission, so a command is never edited into
+ * or out of one. */
+const isSlashText = (text: string) => text.trimStart().startsWith('/');
 
 export interface InternalSdkExecutionIdentity {
   sdkSessionId: string;
@@ -747,13 +778,20 @@ export class EventStore {
     const row = this.#statement('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
       clientMsgId,
     ) as
-      | { client_msg_id: string; session_id: string; payload: string; error: string | null }
+      | {
+          client_msg_id: string;
+          session_id: string;
+          payload: string;
+          edited_text: string | null;
+          error: string | null;
+        }
       | undefined;
     return (
       row && {
         clientMsgId: row.client_msg_id,
         sessionId: row.session_id || null,
         payload: JSON.parse(row.payload),
+        ...(row.edited_text === null ? {} : { editedText: row.edited_text }),
         error: row.error,
       }
     );
@@ -1082,10 +1120,68 @@ export class EventStore {
   ) {
     return this.admitOrdinaryContinuation(meta, binding, input, 'vertex');
   }
+  /** Whether the operator may reword this command while it waits. Peer, timer
+   * and skill commands, and prompts with attached context in their text, keep
+   * the content they were admitted with. */
+  isQueuedCommandEditable(sessionId: string, commandId: string): boolean {
+    const receipt = this.getSendCommand(commandId);
+    if (!receipt || receipt.sessionId !== sessionId || receipt.error) return false;
+    const { text, intent } = effectiveCommandPayload(receipt);
+    return (
+      isOperatorCommandId(commandId) &&
+      typeof text === 'string' &&
+      intent === undefined &&
+      !isSlashText(text) &&
+      !splitContextPrompt(text) &&
+      !this.getOrdinarySkillContext(sessionId, commandId) &&
+      !this.agentCommunication.forCommand(commandId)
+    );
+  }
+  /** Reword a command that still waits behind a turn. The turn start takes the
+   * same database lock, so exactly one wins: a started command keeps the text it
+   * started with and the edit is refused. `isQueued` runs inside the lock. */
+  editQueuedCommand(edit: QueuedCommandEdit, isQueued: () => boolean): QueuedCommandEditResult {
+    const { sessionId, commandId, from, text } = edit;
+    return this.contextTransitions.withAdmissionLock((): QueuedCommandEditResult => {
+      const receipt = this.getSendCommand(commandId);
+      if (!receipt || receipt.sessionId !== sessionId) return { status: 'not_found' };
+      if (receipt.error || !isQueued()) return { status: 'not_queued' };
+      if (!text.trim() || isSlashText(text) || !this.isQueuedCommandEditable(sessionId, commandId))
+        return { status: 'not_editable' };
+      const current = effectiveCommandPayload(receipt).text;
+      // A repeated save whose first reply was lost is already done.
+      if (current === text) return { status: 'edited' };
+      if (current !== from) return { status: 'changed' };
+      // History, search and handovers read the stored message, so it carries the
+      // wording that will run. Nothing has acted on the old wording yet.
+      const stored = this.db!.prepare(
+        `UPDATE events SET payload=json_set(payload,'$.text',?)
+         WHERE session_id=? AND type='user_message' AND seat_id IS NULL
+           AND json_extract(payload,'$.messageId')=? AND json_extract(payload,'$.text')=?`,
+      ).run(text, sessionId, commandId, from);
+      if (stored.changes === 0) return { status: 'not_editable' };
+      this.db!.prepare('UPDATE send_commands SET edited_text=? WHERE client_msg_id=?').run(
+        text,
+        commandId,
+      );
+      return {
+        status: 'edited',
+        seq: this.append(sessionId, 'ordinary_command_edited', { messageId: commandId, text }),
+      };
+    });
+  }
+  editOrdinaryLocalVertexQueuedCommand(edit: QueuedCommandEdit): QueuedCommandEditResult {
+    return this.editQueuedCommand(
+      edit,
+      () =>
+        this.getOrdinaryLocalVertexCommandAdmission(edit.commandId)?.state === 'consumed' &&
+        !this.getExecutionAdmission(edit.sessionId, edit.commandId),
+    );
+  }
   /** Existing send-ledger order is the durable native SDK FIFO; never replay uncertain entries. */
   ordinaryCommandPreview(commandId: string, sessionId: string): string | undefined {
     const row = this.db!.prepare(
-      "SELECT substr(json_extract(payload,'$.text'),1,180) AS preview FROM send_commands WHERE client_msg_id=? AND session_id=?",
+      "SELECT substr(COALESCE(edited_text,json_extract(payload,'$.text')),1,180) AS preview FROM send_commands WHERE client_msg_id=? AND session_id=?",
     ).get(commandId, sessionId) as { preview?: string } | undefined;
     return row?.preview;
   }
@@ -1144,6 +1240,18 @@ export class EventStore {
           !this.getExecutionAdmission(sessionId, row.client_msg_id),
       )
       .map((row) => row.client_msg_id);
+  }
+  /** Whether `getPendingOrdinaryLocalVertexCommandIds` has any, without decoding
+   * the chat's whole command history (read on every seat rotation tick). */
+  hasPendingOrdinaryLocalVertexCommand(sessionId: string): boolean {
+    return !!this.db!.prepare(
+      `SELECT 1 FROM send_commands AS command WHERE session_id=? AND ordinary_admission IS NOT NULL
+        AND error IS NULL AND json_extract(ordinary_admission,'$.state')='consumed'
+        AND json_extract(ordinary_admission,'$.binding.harness.implementation')='claude-sdk'
+        AND NOT EXISTS (SELECT 1 FROM execution_admissions AS execution
+          WHERE execution.session_id=command.session_id
+          AND execution.client_msg_id=command.client_msg_id) LIMIT 1`,
+    ).get(sessionId);
   }
   getOrdinaryLocalVertexCommandAdmission(id: string) {
     const admission = this.getOrdinaryCommandAdmission(id);
@@ -3418,6 +3526,12 @@ export class EventStore {
         )
       )
         db.exec('ALTER TABLE send_commands ADD COLUMN preparing INTEGER NOT NULL DEFAULT 0');
+      if (
+        !(db.prepare('PRAGMA table_info(send_commands)').all() as Array<{ name: string }>).some(
+          (c) => c.name === 'edited_text',
+        )
+      )
+        db.exec('ALTER TABLE send_commands ADD COLUMN edited_text TEXT');
       this.migrateSdkTranscriptVerification(db);
       this.migrateSymposium(db);
       this.migrateConversationSource(db);

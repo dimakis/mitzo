@@ -139,7 +139,10 @@ it('answers /user from the conditional attestation without a second identity dis
 it('keeps the cache byte bound exact when a revalidated entry was evicted in flight', async () => {
   let now = Date.now();
   const { broker } = fixture({ now: () => now, maxEntries: 1 });
-  const bytes = () => (broker as unknown as { bytes: number }).bytes;
+  const cache = (
+    broker as unknown as { entries: { bytes: number; entries: Map<string, { body: string }> } }
+  ).entries;
+  const bytes = () => cache.bytes;
   await broker.read('/repos/o/r/pulls/1', { signal: signal() });
   const size = bytes();
   now += 11_000;
@@ -150,7 +153,7 @@ it('keeps the cache byte bound exact when a revalidated entry was evicted in fli
   ]);
   expect(revalidated.source).toBe('revalidated');
   expect(bytes()).toBe(size);
-  const entries = (broker as unknown as { entries: Map<string, { body: string }> }).entries;
+  const { entries } = cache;
   expect(entries.size).toBe(1);
   expect(bytes()).toBe([...entries.values()].reduce((n, e) => n + Buffer.byteLength(e.body), 0));
 });

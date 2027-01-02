@@ -4,6 +4,7 @@ import type { SessionLaunchRecord } from '@mitzo/protocol';
 import type { SessionLinksData } from '../hooks/useSessionLaunch';
 import { useSessionSearch } from '../hooks/useSessionSearch';
 import { apiFetch } from '../lib/api-fetch';
+import { sessionLaunchRoutes } from '@mitzo/client';
 import { loadSessionLaunchDefaults, sessionLaunchRuntime } from '../lib/session-launch-defaults';
 import { createChatRuntimeSelection } from '../lib/chat-runtime-selection';
 import { createBrowserId } from '../lib/browser-crypto';
@@ -85,14 +86,11 @@ export function SessionChatLinks({
     setBusy(true);
     setError('');
     try {
-      const response = await apiFetch(
-        `/api/session-launch/links/${encodeURIComponent(sessionId)}/${encodeURIComponent(target)}`,
-        {
-          method: remove ? 'DELETE' : 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        },
-      );
+      const response = await apiFetch(sessionLaunchRoutes.link(sessionId, target), {
+        method: remove ? 'DELETE' : 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
       if (!response.ok) throw Error(`session_link_http_${response.status}`);
       if (live.current) {
         setUnlink(null);

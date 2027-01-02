@@ -2,12 +2,14 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { diskNotice } from '@mitzo/protocol';
 import {
   DiskSpaceFloorError,
   readRetentionJournal,
   assertDiskSpaceForAllocation,
   currentDiskFloor,
   diskFloorBytes,
+  diskWarnBytes,
   measureBucket,
   subagentDiskAdmission,
   sampleDiskUsage,
@@ -38,6 +40,45 @@ describe('free-space floor', () => {
     };
     expect(currentDiskFloor({ path: '/volume', space: unreadable })).toBeUndefined();
     expect(currentDiskFloor({ space: space(1) })).toBeUndefined();
+  });
+
+  it('warns from twice the floor, or from the configured size', () => {
+    expect(diskWarnBytes(20 * GiB, {})).toBe(40 * GiB);
+    expect(diskWarnBytes(0, {})).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '60' })).toBe(60 * GiB);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: '0' })).toBe(0);
+    expect(diskWarnBytes(20 * GiB, { MITZO_DISK_WARN_GB: 'x' })).toBe(40 * GiB);
+    expect(
+      currentDiskFloor({
+        path: '/unwarned',
+        space: () => ({ freeBytes: 41 * GiB, totalBytes: 926 * GiB }),
+        env: {},
+      }),
+    ).toMatchObject({
+      belowFloor: false,
+      warnBytes: 40 * GiB,
+    });
+  });
+
+  it('keeps a raised warning until space is clearly back, so it does not come and go', () => {
+    const read = (gib: number) =>
+      diskNotice(
+        currentDiskFloor({
+          path: '/hovering',
+          space: () => ({ freeBytes: gib * GiB, totalBytes: 926 * GiB }),
+          env: {},
+        })!,
+      )?.id ?? null;
+    // Warns under 40 GiB and, once warned, clears only from 44 GiB.
+    expect([41, 39, 40, 43, 39, 44, 41].map(read)).toEqual([
+      null,
+      'disk:low',
+      'disk:low',
+      'disk:low',
+      'disk:low',
+      null,
+      null,
+    ]);
   });
 
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {

@@ -95,6 +95,7 @@ import {
   readOwnedVertexQueueOverview,
   readOwnedVertexRecovery,
   cancelOwnedVertexQueuedCommand,
+  editOwnedVertexQueuedCommand,
   retryOwnedVertexFailedTurn,
 } from './ordinary-local-vertex-queue.js';
 import { assertOwnedCodexQueueControl } from './owned-codex-queue-control.js';
@@ -229,6 +230,7 @@ import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { sessionSeatRetired } from './seat-retired-chats.js';
 import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
 import { createSeatRuntimeViews } from './seat-runtime-views.js';
+import { resolveSeatAuthority, seatAuthorityItems, seatAuthorityPorts } from './seat-authority.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
@@ -383,12 +385,14 @@ import {
   getCodexRuntime,
   getCodexConversationStore,
   waitForCodexRuntimeBySessionId,
-  readCodexQueueOverview,
+  readEditableCodexQueueOverview,
+  editCodexQueuedCommand,
   cancelCodexQueuedCommand,
   stopCodexCapacityRecovery,
   readCodexCapacityRecovery,
 } from './codex-chat-session.js';
 import { createCodexQueueRouter } from './codex-queue-routes.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
@@ -4278,8 +4282,8 @@ export const prMonitorController = createApplicationPrMonitor({
     isLoginCurrent: (session) => isAuthSessionCurrent(session),
     isInteractive: (sessionId) => isAuthenticatedOperatorSessionId(sessionId),
   },
-  read: (endpoint, signal, assertCurrent) =>
-    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
+  read: (endpoint, signal, assertCurrent, etag) =>
+    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent, etag),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
   // The repository's dedicated status App (same name as its Actions variable).
   centaurStatusLogin: () => process.env.CENTAUR_STATUS_APP_LOGIN?.trim() || undefined,
@@ -4372,6 +4376,7 @@ setPrStatusSource({
   coverage: (caller, repository) => ({
     coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
     request: prMonitorController.coverage.forRepository(repository),
+    limit: prMonitorController.watchLimit(caller),
   }),
 });
 mountObservedRouter(
@@ -5091,7 +5096,33 @@ mountObservedRouter(
               eventStore.getSessionRuntimeBinding(id)?.harness.implementation ?? '',
             )
           ? readOwnedResponsesQueueOverview(eventStore, getNativeResponsesStore(), id, binding)
-          : readCodexQueueOverview(id, binding),
+          : readEditableCodexQueueOverview(eventStore, id, binding),
+    edit: (id, binding, input, authorization) => {
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      const edit = { sessionId: id, ...input };
+      const result =
+        harness === 'claude-sdk'
+          ? editOwnedVertexQueuedCommand(eventStore, edit, authorization)
+          : harness === 'codex'
+            ? editCodexQueuedCommand(eventStore, binding, edit)
+            : ({ status: 'not_editable' } as const);
+      if (result.status === 'edited' && result.seq !== undefined)
+        deliverRetainedSessionEvent(
+          {
+            v: 2,
+            type: 'ordinary_command_edited',
+            sessionId: id,
+            messageId: input.commandId,
+            text: input.text,
+            seq: result.seq,
+            prevSessionSeq: eventStore.getSessionPredecessorSeq(id, result.seq),
+          },
+          registry.findBySessionId(id)?.clientId ?? '',
+          registry,
+          getConnectionRegistry() ?? undefined,
+        );
+      return result.status;
+    },
     cancel: (id, binding, commandId, authorization) => {
       const result =
         eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'claude-sdk'
@@ -6433,8 +6464,8 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
-      // Renewable Watches are listed first, so truncation only drops old
-      // finished rows; still say so rather than reconcile silently in part.
+      // Running Watches are listed first, so truncation only drops old
+      // unread rows; still say so rather than reconcile silently in part.
       if (rows[0]?.truncated)
         log.warn('Merge queue sync read only the first 200 PR Watch subscriptions', {
           stage: 'seat_feed_sync',
@@ -6498,6 +6529,25 @@ const seatRuntimeViews = createSeatRuntimeViews({
       return [];
     }
   },
+  // Warns before seat automation stops for want of a current login. Before the
+  // prompt queue starts, only the seat's pinned consent is known.
+  authorityItems: (seatId, now) =>
+    seatAuthorityItems({
+      seats: seatStore,
+      seatId,
+      now,
+      resolve: (id, chatIds) =>
+        resolveSeatAuthority(
+          seatAuthorityPorts({
+            seats: seatStore,
+            timers: (chatId) => peekSessionPrompts()?.store.timerConsents(chatId) ?? [],
+            newest: () => newestOperatorSession(),
+            isCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+          }),
+          id,
+          chatIds,
+        ),
+    }),
   diskFloor: () => currentDiskFloor(),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
@@ -6588,6 +6638,9 @@ export function startSeatRotation(prompts: SessionPromptService) {
     launchPort: async () => (await import('./session-launch-runtime.js')).createSessionLaunchPort(),
     bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+    diskFloor: () => currentDiskFloor(),
+    // Seat work acts under the operator's newest current login (seat-authority.ts).
+    operatorLogin: () => newestOperatorSession(),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
     // Worker rotation activation (docs/features/worker-rotation.md, step 5):
     // each seat's worker policy decides (default auto at 65%, or after 1
