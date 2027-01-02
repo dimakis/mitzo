@@ -448,7 +448,8 @@ of kind, title, detail and occurrence start (`createdAt`), so it shows again
 when it changes or recurs. A disk item (low, or below the floor) has none
 and is refused: it shows live state and clears by itself. The seat sign-in item
 (`seat_authority`) is the same: its time left changes on every read, and signing
-in clears it. Dismissing a row that changed after it was shown is refused (409
+in clears it. So is a worker due to rotate (`worker_rotation_due`): its context
+use changes, and Rotate now or a lower reading clears it. Dismissing a row that changed after it was shown is refused (409
 `item_changed`), so a stale tab never hides text it did not show.
 
 A dismissal lives only while it hides something. A row's is dropped when the
@@ -876,12 +877,12 @@ Each seat's rotation policy (slice 6, `seat.rotation`) governs them:
 never starts a term by itself. It shows the rotation as due (`waiting: manual`,
 the banner's Start it now) for the same conditions, including a stuck turn.
 
-| Trigger      | When                                                                                                                                      |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                                                     |
-| `context`    | Context at the seat's `contextPercent` (default 65% since 7 Dec 2026, was 75%; the same reading the meters show), at a check-in boundary. |
-| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                                               |
-| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                                            |
+| Trigger      | When                                                                                                                                                                                                                                                                                  |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                                                                                                                                                                                                 |
+| `context`    | Context at the seat's `contextPercent` (default 65% since 7 Dec 2026, was 75%) of the point where the chat's runtime compacts, else the model window; the same reading the meters show ([basis](worker-rotation.md#the-basis-the-runtimes-compaction-point)). At a check-in boundary. |
+| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                                                                                                                                                                                           |
+| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                                                                                                                                                                                        |
 
 - **Check-in boundary:** the term is idle (no turn running, no approval
   pending). A rotation never starts mid-turn, so never mid-merge or mid-deploy.
@@ -950,6 +951,15 @@ keeps the old term as holder, writes one Incident row
 and retries after 1, 2, 5, 10, 15, then every 30 min. It is never reported as
 done before its receipt exists. A term bound by the operator meanwhile marks the
 rotation `superseded`.
+
+**Disk floor.** A new chat's workspace is refused while free disk is below the
+floor (#1691), and that refusal comes after the term is committed. So the
+launcher checks the floor first, before every start and resume, and fails with
+`launch_no_space`: nothing is prepared, the old term stays holder and the
+rotation retries. If space runs out between that check and the workspace claim,
+the handover command is recorded but never runs. The launch owner proves this
+(`stoppedBeforeWork`), the receipt says `handover: failed`, and one Incident
+asks for a new term.
 
 ### What moves with the seat
 
@@ -1118,10 +1128,11 @@ fresh workspace. Transferring the predecessor's workspace is part B2, which
 reverses decision 5 and adds a custody operation.
 
 - **Preflight before any flush.** A due worker is planned only when its
-  successor could launch: an operator login for the seat and a reusable
-  configuration (`launcher.configure`). Otherwise nothing is flushed or held,
-  and one Incident per worker and cause (`worker-rotation-unavailable-<chat>`:
-  `login_required` or `launch_unavailable`) stays open until it can launch.
+  successor could launch: an operator login for the seat, free disk above the
+  floor and a reusable configuration (`launcher.configure`). Otherwise nothing
+  is flushed or held, and one Incident per worker and cause
+  (`worker-rotation-unavailable-<chat>`: `login_required`, `launch_no_space` or
+  `launch_unavailable`) stays open until it can launch.
 - **Launch.** After the flush, `buildWorkerHandover` (server/worker-handoff.ts)
   is frozen with the configuration, and the term launcher starts the
   successor, titled `<seat> worker · <role>`. A launch not running in this

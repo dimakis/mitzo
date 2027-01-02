@@ -9,6 +9,9 @@ export const ModelTokenLimitsSchema = z.object({
   contextWindow: limit.optional(),
   inputTokenLimit: limit.optional(),
   outputTokenLimit: limit.optional(),
+  /** Tokens at which this chat's runtime compacts by itself, as the runtime
+   * reports it. Often far below the model window; absent when not reported. */
+  autoCompactThreshold: limit.optional(),
   expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   checkedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   stale: z.boolean().default(false),

@@ -501,6 +501,11 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
       id: `rotation-${chatId}`,
       state: 'superseded',
     })),
+    rotateWorkerNow: vi.fn((_seatId: string, chatId: string) => ({
+      id: `rotation-${chatId}`,
+      state: 'flushing',
+    })),
+    workerStatus: vi.fn(() => []),
     tick: vi.fn(async () => undefined),
   };
   const rotating = express();
@@ -563,8 +568,16 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
     available: true,
     receipts: [],
     workerReceipts: [],
+    workers: [],
     checkIns: { delivered: 0, skipped: 0 },
   });
+  expect(rotation.workerStatus).toHaveBeenCalledWith('cos');
+  // A worker status failure is flagged; the term's state still reads.
+  rotation.workerStatus.mockImplementationOnce(() => {
+    throw new Error('timer list unreadable');
+  });
+  const degraded = await request(rotating).get('/api/seats/cos/rotation').expect(200);
+  expect(degraded.body).toMatchObject({ status, workers: [], workersUnavailable: true });
   expect(read.headers['cache-control']).toBe('no-store');
   await request(rotating).post('/api/seats/cos/rotate').send({}).expect(202);
   expect(rotation.startNow).toHaveBeenCalledWith('cos', login);
@@ -585,6 +598,23 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
     throw new SeatError('seat_not_found', 'This worker has no open rotation', { seat: 'cos' });
   });
   await request(rotating).post('/api/seats/cos/workers/w2/rotation/cancel').send({}).expect(404);
+  // Rotate worker (Seat info, Needs you) under the operator login.
+  const rotated = await request(rotating)
+    .post('/api/seats/cos/workers/w1/rotate')
+    .send({})
+    .expect(202);
+  expect(rotated.body).toEqual({ id: 'rotation-w1', state: 'flushing' });
+  expect(rotation.rotateWorkerNow).toHaveBeenCalledWith('cos', 'w1', login);
+  rotation.rotateWorkerNow.mockImplementationOnce(() => {
+    throw new SeatError('worker_rotation_conflict', 'No current operator login', {
+      cause: 'login_required',
+    });
+  });
+  const blocked = await request(rotating)
+    .post('/api/seats/cos/workers/w1/rotate')
+    .send({})
+    .expect(409);
+  expect(blocked.body).toMatchObject({ code: 'worker_rotation_conflict', cause: 'login_required' });
 });
 
 it('reports rotation unavailable until the prompt queue starts', async () => {

@@ -179,11 +179,54 @@ read. Measured in the PR, not assumed.
 
 ## (b) Trigger and flush
 
+### The basis: the runtime's compaction point
+
+Every context percentage (the meters, the threshold tick, the 65% rules, the 85%
+guard, the rotation reason, AgentCommunication `list`) is measured against one
+limit, `effectiveContextLimit` (`packages/protocol/src/context-usage.ts`): the
+smallest of the point where the chat's own runtime compacts and the model's
+limits. 100% means "compacts now", so a rule below 100% fires first.
+
+Until 26 Dec 2026 the limit was the model's full window. Agent SDK 0.3.354
+(#1690) gave the Claude models a tuned auto-compact window, so the runtime
+compacted at 37% of what the meter showed and seats never reached 65%. Measured
+on 26 Dec 2026 with the real CLI against a fake local API:
+
+| Agent SDK | Model                | Model window | Compacts at | On the old meter |
+| --------- | -------------------- | ------------ | ----------- | ---------------- |
+| 0.3.322   | Opus 5.5             | 1,000,000    | 967,000     | 97%              |
+| 0.3.354   | Opus 5.5             | 1,000,000    | 367,000     | 37%              |
+| 0.3.354   | Opus 5.6, Sonnet 5.6 | 1,000,000    | 367,000     | 37%              |
+
+- **Read, never assumed.** The runtime calls the source of its window
+  `experiment`, so it can differ by version, model and account, and it can move
+  within a chat: a chat whose first request is already large (200,000 tokens in
+  the fake-API runs) gets a raised window, and reports the raised point. A chat
+  that grows turn by turn, resumed for each turn as Mitzo does, stays at 367,000.
+  The query loop asks the live query's context control
+  (`readRuntimeCompactionPoint`, `detail: 'summary'`, answered locally with no
+  model or token-count request) at the first parent response of each turn and
+  after each compaction. It never delays the turn. The point is stored as
+  `tokenLimits.autoCompactThreshold` in `token_update`.
+- **Fallback.** When the runtime reports no point (Codex, open models, automatic
+  compaction off, a failed or invalid answer), the model limits apply as before.
+  A failed read is logged once (`stage: compaction_point`) and keeps the last
+  point reported for the same model.
+- **Deploying it.** A chat keeps its old reading until its next turn on the new
+  release, so existing chats move to the new basis one by one.
+- **Not raised on purpose.** Mitzo does not set `autoCompactWindow`. A larger
+  window would match the old meter, but longer contexts cost more usage.
+- **Upgrades are guarded.** `claude-cli-compaction-point-offline.test.ts` runs
+  the pinned CLI and fails when an SDK upgrade moves the point or changes how
+  compactions are reported. It cannot see a value Anthropic changes remotely;
+  the per-turn read follows that.
+
 ### Seat setting
 
 `SeatRecord.workerRotation: SeatWorkerRotationPolicy | null` (null means the
 default). `SeatWorkerRotationPolicy` is a **separate** strict schema,
-`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. `SeatRotationPolicy`
+`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90, compactions: 1..50}`
+(`compactions` defaults to 10, so a policy stored before it existed keeps working). `SeatRotationPolicy`
 (terms) stays `auto | manual`, so no term can be switched off by accident. The
 default is `{auto, 65}` (decisions 1 and 2).
 
@@ -223,15 +266,34 @@ shows as due, and the operator starts it (see Approval).
 | Trigger      | When                                                                                             |
 | ------------ | ------------------------------------------------------------------------------------------------ |
 | `context`    | `fraction` at or above the seat's `workerRotation.contextPercent`, at an idle boundary           |
-| `compaction` | a completed compaction since the worker's generation started, at an idle boundary                |
+| `compaction` | Claude: 1 compaction; others: the seat's limit (default 10), at an idle boundary                 |
 | `stuck`      | not for workers (decision 7); a stuck worker is shown in its runtime state and Needs you instead |
 | `manual`     | the operator taps Rotate worker (Seat info, or the Needs you item for a due manual rotation)     |
 
+- **Compaction limit, Claude workers: 1** (`SEAT_CLAUDE_WORKER_COMPACTIONS`).
+  The context rule normally rotates them before the runtime compacts, so a
+  compaction means one long turn got there first. Dimitri's rule of 14 Dec 2026
+  ("Even with one compaction we'll start new ones"), relayed by the Mitzo seat
+  (term 16) on 26 Dec; the source message was not read back.
+- **Compaction limit, open-model workers (activation, 22 Dec 2026):** the
+  seat's `compactions` limit in one generation. Open models misreport their context window (Telos S9), so they compact
+  repeatedly while the meter reads 56–82% and the `context` trigger never fires;
+  the count catches them. The default, 10, is the seat's rule
+  `compaction-rotation-symposium-cap-2026-12-18` (Dimitri, 18 Dec 2026: "any
+  worker past 10 compactions rotates at its next boundary"). Codex chats report no compactions (`null`), so
+  only the `context` trigger applies to them. Terms are unchanged.
 - **Idle boundary:** no turn running, no approval pending (`busy` from the same
   observation). A rotation never starts mid-turn.
-- **Generation start:** the worker's registration time, or the moment its
-  predecessor's rotation committed it. Compactions before that never count, so
-  enabling the feature does not rotate every already-compacted worker at once.
+- **One compaction counts once.** Claude reports each one twice: status
+  `success`, then `compact_boundary` with the token counts. The query loop used
+  to store the second report under a new id, so every Claude count was double.
+  It now keeps one id, and `splitCompactionIds` joins the pairs already stored
+  when they are read (the count and the "Context compacted" rows).
+- **Counting starts** at the worker's generation (its registration, or the
+  moment its predecessor's rotation committed it), and never before automatic
+  worker rotation was first switched on (`SeatStore.workerRotationActivatedAt`,
+  recorded once). So switching it on does not rotate every already-compacted
+  worker, which a limit of 1 otherwise would.
 - **Compaction guard:** `max(threshold, 85%)`, the same rule `rotationDue`
   already applies to terms (`guard = Math.max(threshold,
 SEAT_ROTATION_COMPACTION_GUARD)`). For thresholds up to 85 the guard is 85%;
@@ -260,7 +322,8 @@ Step `flushing` (workers only), before freeze:
 
 1. Mitzo delivers one host prompt to the worker through the session prompt
    service (the path seat check-ins use), with a delivery id derived from the
-   rotation id. An uncertain delivery is never resent; it counts as not flushed.
+   rotation id. An uncertain delivery is never resent; the prompt queue
+   reconciles its receipt, and the flush waits for that.
    The prompt says:
    - Mitzo is rotating you (reason). Start no new work in this turn.
    - Push every local-only commit, and uncommitted work as one WIP commit, to a
@@ -275,12 +338,26 @@ Step `flushing` (workers only), before freeze:
      `prs`, `branches`, `landing`, `openFindings` (fields below).
    - End the turn.
 2. The step waits for that turn to settle, at most 20 min, without polling a
-   model: each tick reads the delivery state and the row revision.
-3. Outcome, recorded on the rotation and shown in the handover:
+   model: each tick reads the delivery state and the row revision. **Settled
+   needs proof** (`workerTurnSettled`): the chat is readable, runs no turn and
+   waits for no approval, has no turn with an unconfirmed outcome (stuck), and
+   has no command that is unconfirmed or still waiting to start. "Not busy" alone is not proof,
+   because a stuck turn reports it too.
+3. Outcome, recorded on the rotation and shown in the handover, only once the
+   worker is settled:
    - `fresh`: the turn settled and the row was written during it;
-   - `stale`: the turn settled without a row write, failed, or hit 20 min;
-   - `skipped`: the worker could not run a turn (stuck, refused admission, or the
+   - `stale`: the turn settled without a row write, or failed, or the prompt
+     was still queued at 20 min and was cancelled before it started;
+   - `skipped`: the worker could not run a turn (refused admission, or the
      chat cannot be resumed).
+
+   **Not settled at 20 min** (still running, stuck, or uncertain): there is no
+   outcome and no launch. The rotation is `deferred`
+   (`launch_predecessor_unsettled`): the worker is released and keeps its work,
+   an Incident names the cause, and it is flushed again, under a new delivery
+   id, once its turn has provably ended. A successor never takes the row, PR
+   Watches, timers and messages while the old turn could still finish a push.
+
 4. Every outcome continues to freeze. `stale` and `skipped` open one Incident
    (`worker-rotation-<handover>`): "Worker X rotated without a confirmed handover;
    its successor re-derives state from PR Watch and remote branches". The
@@ -349,6 +426,15 @@ the flush prompt is admitted until the commit:
   order, the frozen plan is discarded, and one Incident says "Worker X
   rotation deferred: <code>". The next retry starts again from `flushing`,
   with a new attempt-scoped flush delivery id, and re-freezes.
+- **The proof is taken again before a successor takes over.** The flush may
+  have settled before a restart, and a launch takes time. So the predecessor
+  must be settled before `start` and `resume` (else a retry with backoff), and
+  at the commit itself: a chat prepared meanwhile ran nothing, is closed, and
+  the rotation is deferred. If a recovered launch already has a recorded
+  command, nothing is closed; it stays held until the predecessor settles.
+  Retirement closes the predecessor's runtime only on the same proof, and
+  **Rotate worker** refuses a stuck worker (decision 7) before any hold, since
+  the hold would also refuse the messages that could settle its turn.
 - **Otherwise the hold has no automatic time limit.** While `inspect` reports
   `in_flight`, `blocked`, or any state that could still lead to a commit, the
   hold stays: committing the frozen plan late is safe, but releasing the
@@ -535,7 +621,9 @@ path. Worker rotation shares the seat's authority (see
 [Seat authority](seat-authority.md)): with the seat's consent, the preflight,
 flush and launch act under the operator's newest current login. Without a
 current operator login, `auto` fails with `login_required`, opens an Incident
-and retries like terms.
+and retries like terms. While free disk is below the floor a due worker is
+neither flushed nor held (`launch_no_space`), and Rotate worker is refused with
+the same cause; see "Disk floor" in cos-seat.md.
 
 ## (e) Failure modes
 
@@ -558,9 +646,9 @@ browser or live-model journeys.
 | Flush would push to a PR branch (landing set or not)                 | Never: local work goes to `handover/<id>/<branch>`; the PR head and `landing` stay valid                                                                                                                                                                                                                                                                   | flush prompt render                              |
 | Term rotation and worker rotations open at once                      | All proceed: term indexes filter `subject='term'`, worker indexes key on the worker chat                                                                                                                                                                                                                                                                   | store: migration + concurrent plans              |
 | Seat's worker policy is `off`                                        | The worker is never evaluated: no due state, no Needs you item                                                                                                                                                                                                                                                                                             | service                                          |
-| Flush prompt delivery uncertain                                      | Never resent; outcome `stale`; Incident; rotation continues                                                                                                                                                                                                                                                                                                | service with fake prompt port                    |
-| Flush turn fails or exceeds 20 min                                   | Outcome `stale`; continues; Incident resolved by successor's first row write                                                                                                                                                                                                                                                                               | service, fake clock                              |
-| Worker cannot run a turn (stuck / not resumable)                     | Outcome `skipped`; continues; Incident                                                                                                                                                                                                                                                                                                                     | service                                          |
+| Flush prompt delivery uncertain                                      | Never resent; waits for its reconciled receipt. Unresolved at 20 min: deferred (`launch_predecessor_unsettled`), nothing launched                                                                                                                                                                                                                          | service with fake prompt port                    |
+| Flush turn fails or exceeds 20 min                                   | Failed: outcome `stale`; continues; Incident resolved by successor's first row write. Still running or stuck at 20 min: deferred, worker released, flushed again once its turn has provably ended                                                                                                                                                          | service, fake clock                              |
+| Worker cannot run a turn (stuck / not resumable)                     | Not resumable: outcome `skipped`; continues; Incident. Stuck: never rotated (decision 7); a turn that becomes stuck during the flush defers the rotation                                                                                                                                                                                                   | service                                          |
 | Local commits not pushed (flush stale)                               | Successor's first step checks remote heads against `branches`; mismatch is reported to the CoS, predecessor's checkout stays on disk untouched                                                                                                                                                                                                             | handover render; no automatic git action         |
 | Restart during any step                                              | Resumes from the stored state; launcher `inspect` decides; never relaunches blindly (unchanged term logic)                                                                                                                                                                                                                                                 | existing restart tests, parameterized by subject |
 | Two triggers / two ticks / tap + trigger                             | One open rotation per worker chat (unique index); the second reuses it                                                                                                                                                                                                                                                                                     | store: index                                     |
@@ -777,9 +865,22 @@ the same custody operation applies.
    table, the `rotation` author, the read-only guard and the `seatRetired`
    filter landed early, with idle retirement and orphaned-PR hand-over (term 8
    relaying Dimitri, 10 Dec 2026); see "Worker retirement, orphaned PRs and
-   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage and
-   the runtime close remain.
-5. **UI and activation:** Workers meters, Seat info lineage and the Worker
+   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage landed
+   with B1 (#1643); the activation PR adds its end-to-end test (a two-step
+   lineage) and the runtime close: each tick closes the predecessor of a
+   completed worker rotation once every move landed (PR Watch no longer
+   pending) and it runs no turn, through `closePredecessor` (stop the live
+   runtime, mark the chat inactive, `closedBy: 'auto'`; never removal), recorded
+   as `moves.predecessorClosedAt`. #1675's chat retirement fence joins that port
+   when it lands.
+5. **UI and activation:** server side in the activation PR: `workerRotation:
+true` in composition, the compaction limit, `POST
+/api/seats/:id/workers/:chatId/rotate` (Rotate worker; any policy, since
+   `off` only stops automatic evaluation), per-worker status on `GET
+/api/seats/:id/rotation` (`workers`), and the Needs you items
+   `worker_rotation_due` (manual policy) and `worker_telos_reassign` (for 24 h
+   after a rotation whose row carries a Telos item). The UI follows in its own PR.
+   Originally planned: Workers meters, Seat info lineage and the Worker
    rotation editor (mode and threshold, with the bounds and the warning above
    80%), the manual Rotate action and Needs you items (manual rotation, Telos
    reassignment); switch the default to `auto` at 65%. The schema bounds and

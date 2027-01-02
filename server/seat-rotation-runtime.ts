@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  diskFloorTitle,
   SessionLaunchConfigSchema,
   type AccountBinding,
+  type DiskFloorReading,
   type NeedsYouScope,
   type NeedsYouView,
   type SessionLaunchConfig,
@@ -15,17 +17,20 @@ import { resolveSeatAuthority, seatAuthorityPorts, seatOwnsTimer } from './seat-
 import type { SeatTelosItems } from './seat-telos-item.js';
 import {
   derivedUuid,
+  SeatRotationFailure,
   SeatRotationService,
   type SeatTermLaunch,
   type SeatTermLauncher,
   type SeatTermObservation,
   type SeatWorkerRotationPorts,
+  workerTurnSettled,
 } from './seat-rotation.js';
 import type { SessionPromptSeatHooks, SessionPromptService } from './session-prompt-service.js';
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
+import { DiskSpaceFloorError } from './disk-guard.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
-import { readChatContext } from './chat-context-reading.js';
+import { readChatContextSince } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -74,13 +79,17 @@ export function seatTermLaunchConfig(
 /**
  * Observe the term without reading its transcript.
  *
- * - context: the latest reported usage over the current model limits (the same
- *   reading the context meters show).
+ * - context: the latest reported usage over the point where the chat's runtime
+ *   compacts, else the model limits (the same reading the context meters show).
  * - compacted: a completed context compaction since the term started.
+ * - compactions: how many completed since then (null when not reported).
  * - stuck: the turn's execution is not terminal and no live runtime can finish
  *   it (or a Stop has not ended it), or a command's dispatch is unconfirmed with
  *   no live owner. Since: the execution's last transition.
  * - busy: a turn is running or waiting for an approval.
+ * - commandPending: a command's dispatch is unconfirmed, live owner or not, or
+ *   the Claude queue took it and its turn has not begun (its delivery already
+ *   reads accepted, while the phase still shows the previous turn as ended).
  */
 export function observeSeatTerm(
   events: EventStore,
@@ -89,22 +98,28 @@ export function observeSeatTerm(
   termStartedAt: number,
 ): SeatTermObservation {
   const meta = events.getSession(chatId);
-  const reading = meta && readChatContext(events, chatId);
+  const reading = meta && readChatContextSince(events, chatId, termStartedAt);
   if (!meta || !reading) throw Error('term_chat_unavailable');
   const context = reading.fraction;
   const compacted = reading.lastCompactedAt !== null && reading.lastCompactedAt >= termStartedAt;
+  // Workers rotate by this count (the seat's compaction limit).
+  const compactions = reading.compactionsSince;
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
+  const commandUncertain = events.hasUncertainOrdinaryCommand(chatId);
   const unconfirmed =
     ((phase === 'RUNNING' || phase === 'STOPPING') && !live) ||
     (phase === 'STOPPING' && live) ||
-    (!live && events.hasUncertainOrdinaryCommand(chatId));
+    (!live && commandUncertain);
   return {
     context,
+    claude: events.getSessionRuntimeBinding(chatId)?.harness.implementation === 'claude-sdk',
     compacted,
+    compactions,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
+    commandPending: commandUncertain || events.hasPendingOrdinaryLocalVertexCommand(chatId),
   };
 }
 
@@ -130,15 +145,22 @@ export function seatWorkerHeld(
  * marking it abandoned (not removal, which would delete history).
  */
 export function createSeatWorkerRotationPorts(deps: {
+  /** `SeatStore.workerRotationActivatedAt`: compactions before it never count. */
+  activatedAt?: number;
   prompts: Pick<
     SessionPromptService['store'],
     'enqueueRotation' | 'cancelRotation' | 'delivery' | 'list'
   >;
   getSession(chatId: string): { isHidden?: boolean; lastSpeakerAt?: number | null } | undefined;
-  upsertSession(meta: { sessionId: string; isActive: boolean; closedBy: 'abandoned' }): void;
+  upsertSession(meta: {
+    sessionId: string;
+    isActive: boolean;
+    closedBy: 'abandoned' | 'auto';
+  }): void;
   /** Running PR Watch subscriptions of the chat. */
   prWatches(chatId: string): number;
-  /** A turn is running or waiting for an approval in the chat. */
+  /** The chat's last turn has not provably ended (running, waiting for an
+   * approval, stuck, or a command unconfirmed). */
   busy(chatId: string): boolean;
   findLive(chatId: string): { clientId: string } | undefined;
   abort(clientId: string): void;
@@ -154,6 +176,7 @@ export function createSeatWorkerRotationPorts(deps: {
     }
   };
   return {
+    activatedAt: deps.activatedAt,
     facts(chatId) {
       const meta = deps.getSession(chatId);
       return {
@@ -182,7 +205,7 @@ export function createSeatWorkerRotationPorts(deps: {
         case 'dispatching':
           return 'running';
         case 'accepted':
-          // Admitted: its turn settles when the chat is no longer busy.
+          // Admitted: its turn settles when the chat provably runs nothing.
           return deps.busy(delivery.recipientSessionId) ? 'running' : 'settled';
         case 'uncertain':
           return 'uncertain';
@@ -209,8 +232,27 @@ export function createSeatWorkerRotationPorts(deps: {
         stoppedRuntime: !!live,
       });
     },
+    closePredecessor(chatId, reason) {
+      // Its turn has provably ended (the service checks); stopping the
+      // runtime frees its memory and the chat stays readable, routed to its successor.
+      const live = deps.findLive(chatId);
+      if (live) deps.abort(live.clientId);
+      // Never insert: an upsert for a chat with no row would create a stub session.
+      if (deps.getSession(chatId))
+        deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'auto' });
+      log.info('Retired worker chat closed', {
+        stage: 'worker_rotation_retire',
+        code: 'worker_predecessor_runtime_closed',
+        chatId,
+        reason,
+        stoppedRuntime: !!live,
+      });
+    },
   };
 }
+
+const noSpaceMessage = (reading: Pick<DiskFloorReading, 'freeBytes' | 'floorBytes'>) =>
+  `${diskFloorTitle(reading)}. Nothing was started. Free space (see the Disk page); the rotation retries by itself.`;
 
 /** Launch the new term through the reviewed StartSession owner, under the
  * seat's operator login. The launch identity derives from the rotation id. */
@@ -221,6 +263,7 @@ export function createSeatTermLauncher(deps: {
   port: () => Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
+  diskFloor?: () => DiskFloorReading | undefined;
   now?: () => number;
 }): SeatTermLauncher {
   /**
@@ -274,10 +317,30 @@ export function createSeatTermLauncher(deps: {
       release();
     }
   }
+  /**
+   * The successor is committed before its workspace is claimed, and the claim
+   * refuses below the disk floor. So refuse here, while the old holder is still
+   * in place and nothing is prepared; the rotation then retries.
+   */
+  async function assertSpace(port: SessionLaunchPort, launch: SeatTermLaunch) {
+    try {
+      await port.assertSpace(SessionLaunchConfigSchema.parse(launch.config));
+    } catch (error) {
+      if (!(error instanceof DiskSpaceFloorError)) throw error;
+      throw Object.assign(new SeatRotationFailure('launch_no_space', noSpaceMessage(error)), {
+        cause: error,
+      });
+    }
+  }
   return {
     configure: (chatId) => seatTermLaunchConfig(deps.events, chatId),
+    spaceRefusal() {
+      const reading = deps.diskFloor?.();
+      return reading?.belowFloor ? noSpaceMessage(reading) : null;
+    },
     async start(launch) {
       const port = await deps.port();
+      await assertSpace(port, launch);
       await withAuthority(launch, (authority) =>
         port.start(record(launch), authority, (child) => launch.onPrepared(child)),
       );
@@ -292,11 +355,22 @@ export function createSeatTermLauncher(deps: {
         if (seen.accepted) return { childSessionId: child, state: 'accepted' as const };
         // The owner records the first command before any dispatch effect.
         const command = deps.events.getSendCommand(commandId);
-        if (command && (!child || command.sessionId === child))
+        if (command && (!child || command.sessionId === child)) {
+          // A recorded command is not a running one: the workspace claim comes
+          // after it and can refuse (free disk fell since the check above).
+          const stopped = !command.error && (await port.stoppedBeforeWork?.(retained)) === true;
+          if (stopped)
+            log.warn('Seat handover never ran: its chat stopped before work', {
+              stage: 'seat_rotation_inspect',
+              code: 'seat_handover_stopped_before_work',
+              rotationId: launch.rotationId,
+              chatId: command.sessionId ?? child,
+            });
           return {
             childSessionId: command.sessionId ?? child,
-            state: command.error ? ('admission_failed' as const) : ('admitted' as const),
+            state: command.error || stopped ? ('admission_failed' as const) : ('admitted' as const),
           };
+        }
         if (child && deps.isLive(child))
           return { childSessionId: child, state: 'in_flight' as const };
         if (!port.canResume)
@@ -321,6 +395,8 @@ export function createSeatTermLauncher(deps: {
     async resume(launch) {
       const port = await deps.port();
       if (!port.resume) throw Error('This launch owner cannot resume a startup.');
+      // `resumable` means no command was recorded, so no workspace is claimed yet.
+      await assertSpace(port, launch);
       await withAuthority(launch, (authority) =>
         port.resume!(record(launch), authority, (child) => launch.onPrepared(child)),
       );
@@ -381,9 +457,11 @@ export interface SeatRotationRuntimeDeps {
   launchPort(): Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
+  /** Free disk against the floor, for the check before a worker is flushed. */
+  diskFloor(): DiskFloorReading | undefined;
   /** The operator's newest current login (`newestOperatorSession`): seat work
    * acts under it once the seat's consent login has ended (seat-authority.ts). */
-  operatorLogin?(): AuthSession | undefined;
+  operatorLogin(): AuthSession | undefined;
   changed(seatId: string): void;
   /**
    * Worker rotation (docs/features/worker-rotation.md). Off unless
@@ -398,7 +476,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   const authorityPorts = seatAuthorityPorts({
     seats,
     timers: (chatId) => prompts.store.timerConsents(chatId),
-    newest: () => deps.operatorLogin?.(),
+    newest: () => deps.operatorLogin(),
     isCurrent: deps.isLoginCurrent,
   });
   const service = new SeatRotationService({
@@ -409,6 +487,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
       port: deps.launchPort,
       bindOperator: deps.bindOperator,
       isLoginCurrent: deps.isLoginCurrent,
+      diskFloor: () => deps.diskFloor(),
     }),
     observe: (chatId, startedAt) => observeSeatTerm(events, registry, chatId, startedAt),
     // Consent: the seat's pinned operator login or the logins behind its
@@ -468,6 +547,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     ...(deps.workerRotation
       ? {
           workers: createSeatWorkerRotationPorts({
+            activatedAt: seats.workerRotationActivatedAt(),
             prompts: prompts.store,
             getSession: (chatId) => events.getSession(chatId) ?? undefined,
             upsertSession: (meta) => events.upsertSession(meta),
@@ -477,7 +557,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
                 .filter((view) => view.subscription.lifecycle === 'watching').length,
             busy: (chatId) => {
               try {
-                return observeSeatTerm(events, registry, chatId, 0).busy;
+                return !workerTurnSettled(observeSeatTerm(events, registry, chatId, 0));
               } catch (error) {
                 // Unknown: treat as still running, so a flush is never settled by guess.
                 log.warn('Worker turn state unavailable', {

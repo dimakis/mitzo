@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { workerTurnSettled } from '../seat-rotation.js';
+import { observeSeatTerm } from '../seat-rotation-runtime.js';
 import { EventStore } from '../event-store.js';
 import type { OrdinaryLocalCommandAdmission } from '../../packages/protocol/src/ordinary-local-admission.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
@@ -1232,4 +1234,30 @@ it('leaves skill commands, peer messages, timers and attached context as they we
     expect(store.isQueuedCommandEditable('session', id)).toBe(editable);
   expect(skill.store.isQueuedCommandEditable('another-session', 'second')).toBe(false);
   expect(skill.edit('x', 'y')).toEqual({ status: 'not_editable' });
+});
+
+it('is no settled worker turn while an accepted command waits to begin its execution', () => {
+  const { store } = setup();
+  const live = { findBySessionId: () => ({}) } as never;
+  const read = () => observeSeatTerm(store, live, 'session', 0);
+  store.claimOrdinaryLocalVertexCommandDispatch('first');
+  expect(workerTurnSettled(read())).toBe(false);
+  // Consumed: a prompt delivery reads accepted, but no turn has begun.
+  store.completeOrdinaryLocalVertexCommand('first');
+  expect(store.hasUncertainOrdinaryCommand('session')).toBe(false);
+  expect(read()).toMatchObject({ busy: false, stuckSince: null, commandPending: true });
+  expect(store.getPendingOrdinaryLocalVertexCommandIds('session')).toEqual(['first']);
+  expect(workerTurnSettled(read())).toBe(false);
+  const { token } = store.beginOrdinaryLocalVertexCommandExecution('session', 'first');
+  expect(store.hasPendingOrdinaryLocalVertexCommand('session')).toBe(false);
+  expect(read()).toMatchObject({ busy: true, commandPending: false });
+  store.transitionExecution(token, 'TERMINAL', 'completed');
+  expect(workerTurnSettled(read())).toBe(true);
+  // A command that failed before it began never starts one.
+  store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  store.claimOrdinaryLocalVertexCommandDispatch('second');
+  store.completeOrdinaryLocalVertexCommand('second');
+  expect(workerTurnSettled(read())).toBe(false);
+  store.failSendCommand('second', 'Cancelled before SDK dispatch');
+  expect(workerTurnSettled(read())).toBe(true);
 });

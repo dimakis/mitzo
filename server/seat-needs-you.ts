@@ -27,6 +27,15 @@ export function derivedFingerprint(
     .slice(0, 16);
 }
 
+/** Seat items that show live state (time left, context use) and clear by
+ * themselves. Their text changes between reads, so a dismissal could never
+ * hold: like the disk item they get no fingerprint, and the dismiss route
+ * refuses their ids. */
+const LIVE_STATE_KINDS: ReadonlySet<NeedsYouItem['kind']> = new Set([
+  'seat_authority',
+  'worker_rotation_due',
+]);
+
 /** One disk item: a warning while space is low, then "Not enough disk" below the
  * floor. It is not tied to a chat: it concerns every new chat and sub-agent. */
 function diskItem(reading: DiskFloorReading | undefined, now: number): NeedsYouItem[] {
@@ -192,6 +201,10 @@ export function needsYouView(input: {
   /** Workers held 15 min or more for a rotation whose successor cannot start
    * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
   heldItems?: (now: number) => NeedsYouItem[];
+  /** Workers due under a manual worker policy, and Telos items to reassign
+   * after a rotation (SeatRotationService.dueWorkerItems); its own source.
+   * `unavailable`: some worker could not be read, so its item may be missing. */
+  rotationItems?: (now: number) => { items: NeedsYouItem[]; unavailable: boolean };
   /** Seat automation about to stop, or stopped, for want of a current
    * operator login (seat-authority.ts); its own source, like heldItems. */
   authorityItems?: (now: number) => NeedsYouItem[];
@@ -242,6 +255,21 @@ export function needsYouView(input: {
     log.error('Held-worker items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'worker_held_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    const rotation = input.rotationItems?.(now);
+    seatItems = seatItems.concat(rotation?.items ?? []);
+    // Partial: the readable workers' items stay; the source is still named
+    // (each unreadable worker was logged where it failed).
+    if (rotation?.unavailable) unavailable.push('worker_rotation');
+  } catch (error) {
+    unavailable.push('worker_rotation');
+    log.error('Worker rotation items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'worker_rotation_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });
@@ -347,10 +375,8 @@ export function needsYouView(input: {
       ),
     )
     .concat(
-      // The seat sign-in item shows live state (its time left) and clears by
-      // itself, so like the disk item it has no dismiss identity.
       seatItems.map((item) =>
-        item.kind === 'seat_authority' ? item : { ...item, fingerprint: derivedFingerprint(item) },
+        LIVE_STATE_KINDS.has(item.kind) ? item : { ...item, fingerprint: derivedFingerprint(item) },
       ),
     )
     .filter((item) => {

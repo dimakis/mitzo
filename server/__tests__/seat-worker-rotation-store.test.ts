@@ -208,7 +208,11 @@ describe('worker rotation policy', () => {
     ).toBe(false);
     // Term rotation cannot be switched off.
     expect(SeatRotationPolicy.safeParse({ mode: 'off', contextPercent: 65 }).success).toBe(false);
-    expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY).toEqual({ mode: 'auto', contextPercent: 65 });
+    expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY).toEqual({
+      mode: 'auto',
+      contextPercent: 65,
+      compactions: 10,
+    });
     // Its own constant: a change to the term default never moves worker policies.
     expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY.contextPercent).toBe(
       SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
@@ -247,10 +251,11 @@ describe('worker rotation policy', () => {
     const chosen = store.updateSeat('cos', {
       workerRotation: { mode: 'auto', contextPercent: 85 },
     });
-    expect(chosen.workerRotation).toEqual({ mode: 'auto', contextPercent: 85 });
+    expect(chosen.workerRotation).toEqual({ mode: 'auto', contextPercent: 85, compactions: 10 });
     expect(store.updateSeat('cos', { title: 'Renamed' }).workerRotation).toEqual({
       mode: 'auto',
       contextPercent: 85,
+      compactions: 10,
     });
     // Choosing the default itself goes back to following it.
     store.updateSeat('cos', { workerRotation: DEFAULT_SEAT_WORKER_ROTATION_POLICY });
@@ -259,7 +264,49 @@ describe('worker rotation policy', () => {
       title: 'Workers off',
       workerRotation: { mode: 'off', contextPercent: 70 },
     });
-    expect(created.workerRotation).toEqual({ mode: 'off', contextPercent: 70 });
+    expect(created.workerRotation).toEqual({ mode: 'off', contextPercent: 70, compactions: 10 });
+  });
+
+  // Open models misreport context (Telos S9): they compact repeatedly while
+  // the meter reads 56-82%, so workers also rotate by compaction count (seat
+  // decision compaction-rotation-symposium-cap-2026-12-18: 10).
+  it('takes a whole compaction limit from 1 to 50, defaulting to 10 for a policy stored without one', () => {
+    for (const compactions of [1, 10, 50])
+      expect(
+        SeatWorkerRotationPolicy.safeParse({ mode: 'auto', contextPercent: 65, compactions })
+          .success,
+      ).toBe(true);
+    for (const compactions of [0, 51, 2.5, '10', null])
+      expect(
+        SeatWorkerRotationPolicy.safeParse({ mode: 'auto', contextPercent: 65, compactions })
+          .success,
+      ).toBe(false);
+    // A policy saved before the limit existed keeps working at the default.
+    expect(SeatWorkerRotationPolicy.parse({ mode: 'manual', contextPercent: 70 })).toEqual({
+      mode: 'manual',
+      contextPercent: 70,
+      compactions: 10,
+    });
+    const chosen = store.updateSeat('cos', {
+      workerRotation: { mode: 'auto', contextPercent: 65, compactions: 3 },
+    });
+    expect(chosen.workerRotation).toEqual({ mode: 'auto', contextPercent: 65, compactions: 3 });
+    const update = SeatUpdateInput.safeParse({
+      workerRotation: { mode: 'auto', contextPercent: 65, compactions: 60 },
+    });
+    expect(seatInvalidBody(update.error!)).toMatchObject({
+      field: 'workerRotation',
+      compactionsMin: 1,
+      compactionsMax: 50,
+      message: expect.stringContaining('workerRotation.compactions'),
+    });
+    expect(
+      refusal(() =>
+        store.updateSeat('cos', {
+          workerRotation: { mode: 'auto', contextPercent: 65, compactions: 0 },
+        } as never),
+      ),
+    ).toMatchObject({ code: 'seat_invalid', compactionsMin: 1, compactionsMax: 50 });
   });
 
   it('refuses an out-of-range or fractional threshold, naming the bounds', () => {

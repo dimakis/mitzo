@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SEAT_WORKER_FLUSH_LIMIT_MS, type SeatWorkerRotationPolicy } from '@mitzo/protocol';
+import { SEAT_WORKER_FLUSH_LIMIT_MS, type SeatWorkerRotationPolicyInput } from '@mitzo/protocol';
 import Database from 'better-sqlite3';
 import { SeatStore } from '../seat-store.js';
 import {
@@ -42,6 +42,7 @@ let workers: SeatWorkerRotationPorts & {
 let service: SeatRotationService;
 let authority: SeatRotationPorts['authority'];
 let observe: ReturnType<typeof vi.fn<SeatRotationPorts['observe']>>;
+let launcherStart: ReturnType<typeof vi.fn<SeatRotationPorts['launcher']['start']>>;
 
 const idle: SeatTermObservation = { context: 0.2, compacted: false, busy: false, stuckSince: null };
 
@@ -89,12 +90,14 @@ beforeEach(() => {
       if (flushStates.get(deliveryId) === 'pending') flushStates.set(deliveryId, 'refused');
     }),
     closeChat: vi.fn(),
+    closePredecessor: vi.fn(),
   };
+  launcherStart = vi.fn<SeatRotationPorts['launcher']['start']>();
   const ports: SeatRotationPorts = {
     seats,
     launcher: {
       configure: () => ({}),
-      start: vi.fn(),
+      start: launcherStart,
       inspect: vi.fn(),
       resume: vi.fn(),
     },
@@ -119,7 +122,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-const setPolicy = (workerRotation: SeatWorkerRotationPolicy) =>
+const setPolicy = (workerRotation: SeatWorkerRotationPolicyInput) =>
   seats.updateSeat('cos', { workerRotation, expectedRevision: seats.seat('cos').revision });
 const open = (chatId: string) => seats.openWorkerRotation(chatId);
 const report = (chatId: string, data: Record<string, unknown> = {}) =>
@@ -241,6 +244,56 @@ describe('worker rotation triggers', () => {
   });
 });
 
+describe('switching worker rotation on', () => {
+  it('never counts compactions from before it, for any generation', async () => {
+    const activatedAt = clock.value - 10 * MIN;
+    workers.activatedAt = activatedAt;
+    await service.tick();
+    for (const chatId of ['w1', 'w2', 'w3']) {
+      const since = observe.mock.calls.filter(([id]) => id === chatId).map(([, at]) => at);
+      // They registered an hour earlier; the count starts at the activation.
+      expect(since).toEqual([activatedAt]);
+      expect(open(chatId)).toBeNull();
+    }
+    service.workerStatus('cos');
+    expect(new Set(observe.mock.calls.map(([, at]) => at)).has(1_000_000)).toBe(true); // the term's own start
+    expect(
+      observe.mock.calls.filter(([id]) => id.startsWith('w')).every(([, at]) => at === activatedAt),
+    ).toBe(true);
+  });
+
+  it('a later generation counts from its own start', async () => {
+    workers.activatedAt = 5;
+    await service.tick();
+    expect(observe.mock.calls.find(([id]) => id === 'w1')![1]).toBe(1_000_000);
+  });
+
+  it('records the activation once and keeps it across restarts', () => {
+    const first = seats.workerRotationActivatedAt();
+    expect(first).toBe(clock.value);
+    clock.value += HOUR;
+    expect(seats.workerRotationActivatedAt()).toBe(first);
+    seats.close();
+    seats = new SeatStore(join(dir, 'seats.db'), () => clock.value);
+    expect(seats.workerRotationActivatedAt()).toBe(first);
+  });
+
+  it('rotates a Claude worker after one compaction, an open model only at the seat limit', async () => {
+    observations.set('w1', { claude: true, compacted: true, compactions: 1 });
+    observations.set('w2', { claude: false, compacted: true, compactions: 9 });
+    await service.tick();
+    expect(open('w1')).toMatchObject({ trigger: 'compaction' });
+    expect(open('w2')).toBeNull();
+    const limits = service.workerStatus('cos').map((row) => [row.chatId, row.compactionLimit]);
+    expect(limits).toEqual(
+      expect.arrayContaining([
+        ['w1', 1],
+        ['w2', 10],
+      ]),
+    );
+  });
+});
+
 describe('worker flush outcome', () => {
   const start = async () => {
     observations.set('w1', { context: 0.9 });
@@ -290,23 +343,85 @@ describe('worker flush outcome', () => {
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
   });
 
-  it('never resends an uncertain delivery: stale', async () => {
+  it('never resends an uncertain delivery: waits for its receipt, then settles', async () => {
     const { rotation, deliveryId } = await start();
     flushStates.set(deliveryId, 'uncertain');
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('flushing');
+    expect(seats.workerFlush(rotation.id)?.outcome).toBeNull();
+    expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
+    flushStates.set(deliveryId, 'settled');
     await service.tick();
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
     expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
   });
 
-  it('is stale when the turn runs past 20 min, and waits before that', async () => {
+  it.each(['running', 'uncertain'] as const)(
+    'releases the worker, and launches nothing, when its flush is still %s at 20 min',
+    async (state) => {
+      const { rotation, deliveryId } = await start();
+      flushStates.set(deliveryId, state);
+      clock.value += SEAT_WORKER_FLUSH_LIMIT_MS - 1;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      clock.value += 1;
+      await service.tick();
+      expect(seats.rotation(rotation.id)).toMatchObject({
+        state: 'deferred',
+        lastError: { code: 'launch_predecessor_unsettled' },
+      });
+      expect(seats.workerHold('w1')).toBeNull();
+      expect(launcherStart).not.toHaveBeenCalled();
+      const deferral = seats
+        .ledger('cos', 'incidents')
+        .entries.find((row) => row.key === `worker-rotation-deferred-${rotation.handoverId}`);
+      expect(deferral?.data).toMatchObject({ status: 'open' });
+      expect(String(deferral?.data.action)).toContain('no successor took over');
+      // Its turn still runs at the next check: not held again.
+      observations.set('w1', { context: 0.9, busy: true });
+      clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('deferred');
+      expect(workers.deliverFlush).toHaveBeenCalledTimes(1);
+      // It ended: a new flush under a new delivery id.
+      observations.set('w1', { context: 0.9 });
+      clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      expect(workers.deliverFlush.mock.calls[1]![0].deliveryId).toBe(
+        derivedUuid(`${rotation.id}:flush:2`),
+      );
+    },
+  );
+
+  it.each([
+    ['running another turn', { busy: true }],
+    ['stuck with an unconfirmed turn', { stuckSince: 5 }],
+    ['holding an unconfirmed command', { commandPending: true }],
+  ])('does not settle a finished flush while the worker is %s', async (_name, unsettled) => {
     const { rotation, deliveryId } = await start();
-    flushStates.set(deliveryId, 'running');
-    clock.value += SEAT_WORKER_FLUSH_LIMIT_MS - 1;
+    report('w1', { lastReport: 'flushed' });
+    for (const state of ['settled', 'refused', 'failed', 'absent'] as const) {
+      flushStates.set(deliveryId, state);
+      observations.set('w1', { context: 0.9, ...unsettled });
+      await service.tick();
+      expect(seats.rotation(rotation.id).state).toBe('flushing');
+      expect(seats.workerFlush(rotation.id)?.outcome).toBeNull();
+    }
+    flushStates.set(deliveryId, 'settled');
+    observations.set('w1', { context: 0.9 });
     await service.tick();
-    expect(seats.rotation(rotation.id).state).toBe('flushing');
-    clock.value += 1;
+    expect(seats.workerFlush(rotation.id)?.outcome).toBe('fresh');
+    expect(launcherStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the worker when its queued flush starts just before the 20 min cancel', async () => {
+    const { rotation, deliveryId } = await start();
+    workers.cancelFlush.mockImplementationOnce(() => flushStates.set(deliveryId, 'running'));
+    clock.value += SEAT_WORKER_FLUSH_LIMIT_MS;
     await service.tick();
-    expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
+    expect(seats.rotation(rotation.id).state).toBe('deferred');
+    expect(launcherStart).not.toHaveBeenCalled();
   });
 
   it('cancels a flush prompt still queued at 20 min, and holds it like any other prompt', async () => {

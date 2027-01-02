@@ -62,14 +62,19 @@ describe('Needs you Dismiss', () => {
         (await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(missing))
           .status,
       ).toBe(404);
-      // A row is dismissed only as a row; disk and seat sign-in items never.
+      // A row is dismissed only as a row; items that show live state never.
       const post = (payload: object) =>
         request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(payload);
       expect((await post({ ...body, fingerprint: 'abc123' })).body.code).toBe('row_fingerprint');
       // A stale tab never hides content it did not show.
       const stale = await post({ ...body, fingerprint: 'row:0000000000000000' });
       expect([stale.status, stale.body.code]).toEqual([409, 'item_changed']);
-      for (const itemId of ['disk:below-floor', 'disk:low', 'seat-authority:cos'])
+      for (const itemId of [
+        'disk:below-floor',
+        'disk:low',
+        'seat-authority:cos',
+        'worker-rotation-due:cos:w1',
+      ])
         expect((await post({ itemId, fingerprint: 'abc123', title: 'Live' })).body.code).toBe(
           'not_dismissable',
         );

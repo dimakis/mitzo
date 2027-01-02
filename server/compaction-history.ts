@@ -53,12 +53,49 @@ export function compactionLifecycle(
     : null;
 }
 
+/** Longest gap between the two reports of one compaction (observed: 2 ms). */
+const SPLIT_COMPACTION_GAP_MS = 60_000;
+
+/**
+ * Claude reports one compaction twice: status `success`, then a
+ * `compact_boundary` with its token counts. Until 26 Dec 2026 the query loop
+ * stored the second report under a new id, so chats hold pairs that are one
+ * compaction. Maps each such second id to the first: a completion carrying
+ * token counts directly after a completion without them. Runtimes that report
+ * once (or, like Codex, without counts) never match.
+ */
+export function splitCompactionIds(oldestFirst: StoredEvent[]): Map<string, string> {
+  const joined = new Map<string, string>();
+  let previous: { id: string; at: number; session: string } | null = null;
+  for (const event of oldestFirst) {
+    const lifecycle = compactionLifecycle(event);
+    if (!lifecycle) continue;
+    const counted = count(event.payload.beforeTokens) !== null;
+    if (
+      previous &&
+      lifecycle.phase === 'completed' &&
+      counted &&
+      lifecycle.id !== previous.id &&
+      event.sessionId === previous.session &&
+      event.createdAt - previous.at <= SPLIT_COMPACTION_GAP_MS
+    )
+      joined.set(lifecycle.id, previous.id);
+    previous =
+      lifecycle.phase === 'completed' && !counted
+        ? { id: lifecycle.id, at: event.createdAt, session: event.sessionId }
+        : null;
+  }
+  return joined;
+}
+
 /** Lifecycle timestamps remain separate from nearby usage observations. */
 export function projectCompactions(events: StoredEvent[]): ContextCompaction[] {
+  const ordered = [...events].sort((a, b) => a.seq - b.seq);
+  const joined = splitCompactionIds(ordered);
   const records = new Map<string, ContextCompaction>();
   const latest = new Map<string, ReturnType<typeof usageObservation>>();
   const awaitingUsage = new Map<string, ContextCompaction>();
-  for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
+  for (const event of ordered) {
     const value = event.payload;
     if (event.type === 'token_update') {
       const observation = usageObservation(event);
@@ -84,8 +121,9 @@ export function projectCompactions(events: StoredEvent[]): ContextCompaction[] {
       }
       continue;
     }
-    const lifecycle = compactionLifecycle(event);
-    if (!lifecycle) continue;
+    const reported = compactionLifecycle(event);
+    if (!reported) continue;
+    const lifecycle = { ...reported, id: joined.get(reported.id) ?? reported.id };
     const previous = records.get(lifecycle.id);
     const starting = lifecycle.phase === 'compacting';
     const observation = starting ? latest.get(event.sessionId) : null;

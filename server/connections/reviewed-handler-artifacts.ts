@@ -2501,6 +2501,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../retained-runtime-failure.ts',
   '../retained-task-execution-result.ts',
   '../reviewer-auto-start.ts',
+  '../runtime-compaction-point.ts',
   '../runtime-failure-diagnostics.ts',
   '../runtime-performance.ts',
   '../runtime-readiness.ts',

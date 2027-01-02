@@ -12,6 +12,10 @@ import type { SeatTermLaunchInspection } from './seat-rotation.js';
  * rule. All pure.
  */
 
+/** Needs you id prefix of a worker due under a manual policy; the dismiss route
+ * refuses it. */
+export const WORKER_ROTATION_DUE_ITEM_PREFIX = 'worker-rotation-due:';
+
 export type WorkerIneligibility = 'chat_missing' | 'term' | 'retired' | 'nothing_pending';
 
 /**
