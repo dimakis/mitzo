@@ -220,6 +220,24 @@ export class TelosArtifactStore {
       throw Object.assign(new Error('Saved artifact unavailable'), { status: 403 });
   }
 
+  /** The one response read for every HTTP caller: item policy, bounded bytes and
+   * the recorded hash, checked against the metadata selected for this response. */
+  readResponseArtifact(expected: TelosArtifactMetadata) {
+    this.assertResponseEligibility(expected);
+    const current = this.readBoundedRevision(
+      expected.id,
+      expected.revision,
+      MAX_TELOS_ARTIFACT_BYTES,
+    );
+    const { bytes, ...metadata } = current;
+    if (
+      !isDeepStrictEqual(metadata, expected) ||
+      createHash('sha256').update(bytes).digest('hex') !== expected.sha256
+    )
+      throw new Error('Saved artifact custody changed');
+    this.assertResponseEligibility(metadata);
+    return current;
+  }
   retryReceipt(
     sessionId: string,
     requestId: string,

@@ -70,7 +70,12 @@ import {
   type TelosWorkDelegationIntent,
   type TelosWorkDelegationReceipt,
 } from '@mitzo/protocol';
-import { initializeTelosWorkSchema } from './telos-work-schema.js';
+import {
+  initializeTelosWorkSchema,
+  telosWorkLevel,
+  type TelosWorkKind,
+} from './telos-work-schema.js';
+import { readTelosLifecycleVisibility } from './telos-lifecycle-facts.js';
 import { TelosMainPublicationRecords } from './telos-main-publication-records.js';
 import type { MainPublicationPins } from './telos-main-publication-contract.js';
 import { projectTelosCollection } from './telos-collection.js';
@@ -1436,7 +1441,7 @@ export class TelosWorkStore {
       }
       const rows = this.db
         .prepare(
-          `SELECT id,substr(summary,1,240) AS summary,length(summary)>240 AS summaryTruncated,status,parent_id AS parentId,updated_at AS updatedAt FROM items WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 501`,
+          `SELECT id,substr(summary,1,240) AS summary,length(summary)>240 AS summaryTruncated,status,parent_id AS parentId,updated_at AS updatedAt,kind FROM items LEFT JOIN telos_work_kinds ON item_id=id WHERE ${conditions.join(' AND ')} ORDER BY id LIMIT 501`,
         )
         .all(...values) as Array<{
         id: string;
@@ -1445,6 +1450,7 @@ export class TelosWorkStore {
         status: string;
         parentId: string | null;
         updatedAt: string | null;
+        kind: TelosWorkKind | null;
       }>;
       const scanned = rows.slice(0, 500);
       const visibility = new Map(
@@ -1453,18 +1459,44 @@ export class TelosWorkStore {
           r.effectiveDisposition,
         ]),
       );
-      const selected = scanned.flatMap((row) => {
+      const shown = { active: 'active', archive: 'archived', trash: 'trashed', all: null }[
+        input.view
+      ];
+      const selected = scanned.flatMap(({ kind, ...row }) => {
         const effectiveDisposition = visibility.get(row.id);
-        if (
-          !effectiveDisposition ||
-          (input.view !== 'all' &&
-            effectiveDisposition !==
-              { active: 'active', archive: 'archived', trash: 'trashed' }[input.view])
-        )
-          return [];
-        return [{ ...row, summaryTruncated: row.summaryTruncated === 1, effectiveDisposition }];
+        if (!effectiveDisposition || (shown && effectiveDisposition !== shown)) return [];
+        return [
+          {
+            ...row,
+            summaryTruncated: row.summaryTruncated === 1,
+            effectiveDisposition,
+            workLevel: telosWorkLevel(kind),
+          },
+        ];
       });
-      const items = selected.slice(0, input.limit);
+      const page = selected.slice(0, input.limit);
+      // One read for the whole page. The search and status do not narrow it: the
+      // count is what listing the row's children in this view would show.
+      const parentOf = new Map(
+        (
+          this.db
+            .prepare(
+              'SELECT id,parent_id FROM items WHERE parent_id IN (SELECT value FROM json_each(?))',
+            )
+            .all(JSON.stringify(page.map((row) => row.id))) as Array<{
+            id: string;
+            parent_id: string;
+          }>
+        ).map((child) => [child.id, child.parent_id]),
+      );
+      const childCounts = new Map<string, number>();
+      // Read directly: a canonical list is bounded, a page's children are not.
+      for (const child of readTelosLifecycleVisibility(this.db, [...parentOf.keys()])) {
+        if (shown && child.effectiveDisposition !== shown) continue;
+        const parentId = parentOf.get(child.itemId)!;
+        childCounts.set(parentId, (childCounts.get(parentId) ?? 0) + 1);
+      }
+      const items = page.map((row) => ({ ...row, childCount: childCounts.get(row.id) ?? 0 }));
       const nextCursor =
         selected.length > input.limit
           ? items.at(-1)!.id

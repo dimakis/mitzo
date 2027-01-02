@@ -176,6 +176,8 @@ import { TaskOrchestrator } from './task-orchestrator.js';
 import { assertTelosWorkExecutionAuthority } from './telos-work-execution-authority.js';
 import { TelosWorkStore } from './telos-work-store.js';
 import { telosDatabasePath } from './telos-database.js';
+import { isValidInternalToken } from './internal-token.js';
+import { startWorkItemsGateway } from './work-items-gateway.js';
 import { ensureTelosRuntimeStorage } from './telos-runtime-storage.js';
 import { isAvailableTelosWorkConversation } from './telos-work-conversation.js';
 import { SessionOverviewEmitter } from './session-overview.js';
@@ -1448,6 +1450,7 @@ const drainOwnedSymposium = createSymposiumShutdown({
     ownedSymposiumHost?.markShutdownUncertain();
   },
 });
+let workItemsListener: Awaited<ReturnType<typeof startWorkItemsGateway>>;
 async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -1465,6 +1468,7 @@ async function shutdown(signal: string) {
 
   terminalService.detachAll();
   server.close();
+  workItemsListener?.close();
   // End live turns before cleanup that can wait for minutes: launchd kills the
   // server after its exit timeout, and a killed server cannot stop the detached
   // CLI process groups. Startup recovery then ends each cut turn recoverably.
@@ -1566,6 +1570,19 @@ checkPort(PORT).then(async (inUse) => {
       log.info(`HTTP listener for watchOS on http://localhost:${HTTP_PORT}`);
     });
   }
+
+  // The new application's Work tab: off unless its credential file is configured.
+  void startWorkItemsGateway({
+    credentialFile: process.env.MITZO_WORK_ITEMS_CREDENTIAL_FILE,
+    port: process.env.MITZO_WORK_ITEMS_PORT,
+    reservedPorts: [PORT, PORT + 1],
+    dbPath: () => telosDatabasePath(BASE_REPO),
+    isOtherCredential: (candidate) =>
+      isValidInternalToken(candidate) || candidate === process.env.MITZO_TELOS_IMPORT_TOKEN,
+  }).then((listener) => {
+    workItemsListener = listener;
+    if (shuttingDown) listener?.close();
+  });
 
   server.listen(PORT, BIND_HOST, () => {
     stopRuntimePerformanceMonitor = startRuntimePerformanceMonitor((message, fields) =>

@@ -61,6 +61,74 @@ it('omits archived subtrees from active discovery and retains their status and c
   expect(f.work.listItems({ view: 'archive' }, f.actor).items.map((i) => i.id)).toEqual(['a', 'b']);
   expect(f.items.read('a')).toEqual(before);
 });
+it('gives each row its level and the direct children that the listed view would show', () => {
+  const f = fixture();
+  const insert = f.db.prepare(
+    `INSERT INTO items(id,parent_id,summary,intent,rationale,acceptance_criteria,profile,status,priority,first_seen,last_seen,created_at,updated_at)
+    VALUES(?,?,?,'','','[]','manual',?,5,?,?,?,?)`,
+  );
+  for (const [id, parent, status] of [
+    ['a1', 'a', 'completed'],
+    ['a2', 'a', 'active'],
+    ['b1', 'b', 'active'],
+  ])
+    insert.run(id, parent, id, status, f.stamp, f.stamp, f.stamp, f.stamp);
+  const classify = f.db.prepare('INSERT INTO telos_work_kinds(item_id,kind) VALUES(?,?)');
+  classify.run('a', 'coordinator');
+  classify.run('b', 'outcome');
+  classify.run('b1', 'work_item');
+  const move = (operation: 'archive' | 'trash', itemId: string) =>
+    f.work.executeLifecycle(
+      {
+        operation,
+        itemId,
+        requestId: randomUUID(),
+        expectedRevision: f.work.readLifecycle(itemId, f.actor).revision,
+      },
+      f.actor,
+    );
+  const row = (id: string, input: object = {}) => {
+    const item = f.work.listItems(input, f.actor).items.find((entry) => entry.id === id);
+    return item && [item.workLevel, item.childCount];
+  };
+
+  // Direct children only, and a completed one counts.
+  expect(row('a')).toEqual(['outcome', 3]);
+  expect(row('b')).toEqual(['feature', 1]);
+  expect(row('b1')).toEqual(['slice', 0]);
+  expect(row('c')).toEqual([null, 0]);
+  // A search or a status picks the rows; it does not narrow their counts.
+  expect(row('a', { query: 'acoustic' })).toEqual(['outcome', 3]);
+  expect(row('a', { status: 'active', parentId: null, limit: 1 })).toEqual(['outcome', 3]);
+
+  move('archive', 'a2');
+  expect(row('a')).toEqual(['outcome', 2]);
+  expect(row('a', { view: 'all' })).toEqual(['outcome', 3]);
+  move('trash', 'a1');
+  move('archive', 'a');
+  expect(row('a')).toBeUndefined();
+  for (const view of ['archive', 'all'] as const)
+    expect(row('a', { view })![1]).toBe(
+      f.work.listItems({ view, parentId: 'a' }, f.actor).items.length,
+    );
+  expect(row('a', { view: 'archive' })).toEqual(['outcome', 2]);
+});
+it('lists a page whose rows have more children than one canonical list may hold', () => {
+  const f = fixture();
+  f.db
+    .prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5001)
+      INSERT INTO items(id,parent_id,summary,intent,rationale,acceptance_criteria,profile,priority,first_seen,last_seen,created_at,updated_at)
+      SELECT 'many-'||i,'c','Child','','','[]','manual',5,?,?,?,? FROM n`,
+    )
+    .run(f.stamp, f.stamp, f.stamp, f.stamp);
+  const { items } = f.work.listItems({ parentId: null }, f.actor);
+  expect(items.map((item) => [item.id, item.childCount])).toEqual([
+    ['a', 1],
+    ['c', 5001],
+    ['studio', 0],
+  ]);
+});
 it('searches decoded criteria containing quotes, backslashes and escaped Unicode', () => {
   const f = fixture();
   f.db

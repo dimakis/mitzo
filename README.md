@@ -160,6 +160,7 @@ Capacitor app and Xcode setup.
 | Reference documents                       | [Knowledge Library](docs/operations/knowledge-library.md)                     |
 | Outcomes and progress                     | [Telos workflow](docs/operations/telos-artifacts.md)                          |
 | Assigned agent tasks and current limits   | [Persistence and current limits](docs/features/agent-tasks.md)                |
+| Work items for the new application        | [Work-item route for its gateway](docs/operations/work-items-gateway.md)      |
 | Account and service inventory             | [Connections](docs/features/connections.md)                                   |
 | Authenticated APIs and credential storage | [Keychain connections](docs/keychain-connections.md)                          |
 | Tool approvals and execution limits       | [Unified chat permissions](docs/design/unified-chat-permissions.md)           |
