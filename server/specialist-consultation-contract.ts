@@ -3,6 +3,7 @@ import {
   AgentProfileSelectionSchema,
   CollaborationSnapshotSelectionSchema,
   SpecialistAllowanceSchema,
+  SpecialistStandingGrantPinSchema,
 } from '@mitzo/protocol';
 import { isGitBranchName } from './git-branch.js';
 
@@ -71,6 +72,9 @@ export const SpecialistPolicyInputSchema = z.strictObject({
   repository: id,
   connectionId: id,
   routes: z.array(SpecialistRouteSchema).min(1).max(8),
+  // Retained when an operator's standing workspace grant covered this
+  // authorization without a per-chat approval card.
+  standingGrant: SpecialistStandingGrantPinSchema.optional(),
 });
 export const SpecialistPolicySchema = SpecialistPolicyInputSchema.extend({
   policyId: z.uuid(),
@@ -82,6 +86,16 @@ export const SpecialistPolicySchema = SpecialistPolicyInputSchema.extend({
 });
 export type SpecialistPolicy = z.infer<typeof SpecialistPolicySchema>;
 export type SpecialistRoute = z.infer<typeof SpecialistRouteSchema>;
+/** The mode a stored route dispatches at. The role-based Auto default for
+ * planners, reviewers and grant-covered routes lives only in authorize-time
+ * route construction, which always stores an explicit mode. A legacy record
+ * with no mode was carded and dispatched as Ask, so it must keep dispatching
+ * as Ask; widening it here would grant autonomy the operator never approved. */
+export function specialistConsultationMode(
+  route: Pick<SpecialistRoute, 'role'> & { permissionMode?: SpecialistRoute['permissionMode'] },
+) {
+  return route.permissionMode ?? 'ask';
+}
 export const ConsultationRecordSchema = z.strictObject({
   requestId: z.uuid(),
   policyId: z.uuid(),
@@ -107,6 +121,8 @@ export const ConsultationRecordSchema = z.strictObject({
     'uncertain',
     'stopped',
   ]),
+  // UTC day a standing grant's daily budget was charged for this consultation.
+  grantDay: z.number().int().nonnegative().optional(),
   sessionId: id.nullable(),
   joinId: z.uuid().nullable(),
   review: z.unknown().optional(),
@@ -169,4 +185,4 @@ export const specialistToolDefinition = {
   input_schema: z.toJSONSchema(specialistToolSchema),
 };
 export const SPECIALIST_INSTRUCTIONS =
-  '\nUse SymposiumConsult when consequential planning, product decisions, investigations or delivery would benefit from a saved specialist. Simple tasks stay with you; do not call a separate classifier. Catalog and select published profiles and eligible configured routes, then authorize one bounded policy for the work. Prefer a strong planner followed by an independent strong reviewer from another model family when an eligible route exists. Use reviewOf to retain that relationship. Request only needed public context; never copy hidden reasoning, credentials or private tool payloads. Consultations return receipts: use read until a terminal attributed contribution is available, then reconcile it and continue as the accountable lead. Do not equate joining, dispatch or partial text with completion. State routing refusals, uncertain outcomes and unavailable independence explicitly. The catalog names an account with no repository source in unavailable as repository_scope_not_assigned, repository_connection_unverified, repository_connection_unavailable or repository_scope_ambiguous; the operator assigns that account to the GitHub connection in Connections. Never recruit recursively or start unbounded review loops.\n';
+  '\nUse SymposiumConsult when consequential planning, product decisions, investigations or delivery would benefit from a saved specialist. Simple tasks stay with you; do not call a separate classifier. Catalog and select published profiles and eligible configured routes, then authorize one bounded policy for the work. A standing workspace grant may cover an authorization without a per-chat approval card; refusals name standing_grant_expired, standing_grant_revoked, standing_grant_changed or standing_grant_daily_limit. Prefer a strong planner followed by an independent strong reviewer from another model family when an eligible route exists. Use reviewOf to retain that relationship. Request only needed public context; never copy hidden reasoning, credentials or private tool payloads. Consultations return receipts: use read until a terminal attributed contribution is available, then reconcile it and continue as the accountable lead. Do not equate joining, dispatch or partial text with completion. State routing refusals, uncertain outcomes and unavailable independence explicitly. The catalog names an account with no repository source in unavailable as repository_scope_not_assigned, repository_connection_unverified, repository_connection_unavailable or repository_scope_ambiguous; the operator assigns that account to the GitHub connection in Connections. Never recruit recursively or start unbounded review loops.\n';

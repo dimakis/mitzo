@@ -78,6 +78,26 @@ export function specialistDiagnostic(cause: unknown) {
       'The original consultation policy expired, was revoked or belongs to another login. Known activity remains readable.',
     ],
     [
+      /^Standing grant expired/,
+      'standing_grant_expired',
+      'The standing workspace grant covering this consultation policy expired. Ask the operator to renew it, or authorize a new per-chat policy.',
+    ],
+    [
+      /^Standing grant revoked/,
+      'standing_grant_revoked',
+      'The standing workspace grant covering this consultation policy was revoked. Ask the operator to create a new grant, or authorize a per-chat policy.',
+    ],
+    [
+      /^Standing grant changed/,
+      'standing_grant_changed',
+      'The standing workspace grant covering this consultation policy changed. Review a new authorization requestId under the current grant or a per-chat policy.',
+    ],
+    [
+      /^Standing grant daily limit/,
+      'standing_grant_daily_limit',
+      'The standing workspace grant reached its daily consultation limit. Retry after the 00:00 UTC reset, ask the operator to raise it, or authorize a per-chat policy.',
+    ],
+    [
       /^Consultation.*conflict|^Specialist .*changed/,
       'selection_changed',
       'The original request, profile, account or owner changed. Inspect the retained receipt and review a new policy where needed.',

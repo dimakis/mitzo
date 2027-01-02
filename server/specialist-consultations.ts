@@ -23,6 +23,7 @@ import {
   ConsultationInputSchema,
   SpecialistAuthorizationInputSchema,
   ConsultationAllowanceSchema,
+  specialistConsultationMode,
   type SpecialistRoute,
   type SpecialistPolicy,
   type ConsultationRecord,
@@ -98,6 +99,107 @@ export function repositorySourceRefusals(
   return [...refusals.values()];
 }
 
+/** Lazy runtime import stays behind one owner so catalog, resolution and the
+ * operator grant editor share the same inventory code path. */
+async function ordinaryRepositoryRuntime() {
+  const { ordinaryRepositoryRuntimeInventory } = await import('./ordinary-local-codex-entry.js');
+  return ordinaryRepositoryRuntimeInventory;
+}
+
+/** Shared runtime facts: eligible local specialist routes plus each account's
+ * repository sources and named refusals. The consult catalog and the operator
+ * standing-grant editor show the same repository options from one owner. The
+ * optional context only names the conversation in refusals so a runtime gap is
+ * traceable to the panel that hit it. */
+export async function specialistRuntimeFacts(context?: { sessionId?: string }) {
+  const ordinaryRepositoryRuntimeInventory = await ordinaryRepositoryRuntime();
+  const routes: {
+    accountId: string;
+    provider: string;
+    harness: string;
+    runOn: 'local';
+    targetId: string;
+    permissionModes: unknown;
+    models: unknown;
+  }[] = [];
+  const unavailable: { harness: string; code: string }[] = [];
+  const repositories = new Map<
+    string,
+    { connectionId: string; repository: string; accountId: string }
+  >();
+  const sourceFacts: {
+    harness: string;
+    accountId: string;
+    inventory: {
+      available: boolean;
+      repositories: readonly unknown[];
+      reason?: RepositoryWorkspaceSourceReason;
+    };
+  }[] = [];
+  for (const harness of ['codex', 'claude-sdk'] as const) {
+    try {
+      const inventory = ordinaryRepositoryRuntimeInventory('local', harness);
+      for (const route of inventory.result.routes) {
+        if (!route.modes.some((mode) => ['ask', 'agent', 'auto'].includes(String(mode)))) continue;
+        const account = inventory.result.accounts.find(
+          (item) => item.account.accountId === route.account.accountId,
+        );
+        if (!account) continue;
+        routes.push({
+          accountId: account.account.accountId,
+          provider: account.account.provider,
+          harness,
+          runOn: 'local',
+          targetId: route.targetId,
+          permissionModes: route.modes,
+          models: account.models,
+        });
+        const binding = inventory.profiles.resolve(
+          account.account.accountId,
+          account.models[0]?.id,
+        );
+        const sources = repositoryWorkspaceSourceInventory(binding);
+        sourceFacts.push({ harness, accountId: binding.accountId, inventory: sources });
+        for (const source of sources.repositories) {
+          if (source.connectionId === 'local') continue;
+          // Keyed by the connection+repository pair: the same repository under
+          // two connections stays two selectable sources, while two accounts
+          // bound to one connection must not duplicate it.
+          const item = {
+            connectionId: source.connectionId,
+            repository: source.repository,
+            accountId: binding.accountId,
+          };
+          const pair = JSON.stringify([source.connectionId, source.repository]);
+          if (!repositories.has(pair)) repositories.set(pair, item);
+        }
+      }
+    } catch (cause) {
+      log.debug('Specialist catalog route unavailable', {
+        err: cause,
+        stage: 'catalog',
+        code: 'specialist_route_unavailable',
+        harness,
+        ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
+      });
+      unavailable.push({ harness, code: 'route_unavailable' });
+    }
+  }
+  return { routes, repositories: [...repositories.values()], sourceFacts, unavailable };
+}
+
+/** True when the grant editor's repository sources are incomplete. A
+ * per-harness runtime gap is caught inside the facts owner and only logged at
+ * debug, so without this check a total source outage would read as an empty
+ * list with no warning. */
+export function specialistGrantSourcesDegraded(
+  facts: Awaited<ReturnType<typeof specialistRuntimeFacts>>,
+) {
+  return (
+    facts.unavailable.length > 0 || facts.sourceFacts.some((fact) => !fact.inventory.available)
+  );
+}
+
 /** Bounded composition over existing Library, repository, context, joining,
  * messaging and ordinary execution owners. No model client or scheduler. */
 export class SpecialistConsultations {
@@ -156,10 +258,6 @@ export class SpecialistConsultations {
         throw Error('Shared specialist participants cannot recruit recursively');
     }
   }
-  private async inventory() {
-    const { ordinaryRepositoryRuntimeInventory } = await import('./ordinary-local-codex-entry.js');
-    return { ordinaryRepositoryRuntimeInventory };
-  }
   async catalog(a: SpecialistAuthority) {
     this.current(a);
     const versions = getAgentLibrary().list('user').versions;
@@ -167,60 +265,7 @@ export class SpecialistConsultations {
     for (const version of versions)
       if ((latest.get(version.profileId)?.revision ?? 0) < version.revision)
         latest.set(version.profileId, version);
-    const { ordinaryRepositoryRuntimeInventory } = await this.inventory();
-    const routes = [];
-    const unavailable = [];
-    const repositories = new Map<
-      string,
-      { connectionId: string; repository: string; accountId: string }
-    >();
-    const sourceInventory: Parameters<typeof repositorySourceRefusals>[0][number][] = [];
-    for (const harness of ['codex', 'claude-sdk'] as const) {
-      try {
-        const inventory = ordinaryRepositoryRuntimeInventory('local', harness);
-        for (const route of inventory.result.routes) {
-          if (!route.modes.some((mode) => ['ask', 'agent', 'auto'].includes(String(mode))))
-            continue;
-          const account = inventory.result.accounts.find(
-            (item) => item.account.accountId === route.account.accountId,
-          );
-          if (!account) continue;
-          routes.push({
-            accountId: account.account.accountId,
-            provider: account.account.provider,
-            harness,
-            runOn: 'local' as const,
-            targetId: route.targetId,
-            permissionModes: route.modes,
-            models: account.models,
-          });
-          const binding = inventory.profiles.resolve(
-            account.account.accountId,
-            account.models[0]?.id,
-          );
-          const sources = repositoryWorkspaceSourceInventory(binding);
-          sourceInventory.push({ harness, accountId: binding.accountId, inventory: sources });
-          for (const source of sources.repositories) {
-            if (source.connectionId === 'local') continue;
-            const item = {
-              connectionId: source.connectionId,
-              repository: source.repository,
-              accountId: binding.accountId,
-            };
-            repositories.set(JSON.stringify(item), item);
-          }
-        }
-      } catch (cause) {
-        log.debug('Specialist catalog route unavailable', {
-          err: cause,
-          stage: 'catalog',
-          code: 'specialist_route_unavailable',
-          harness,
-          sessionId: a.leadSessionId,
-        });
-        unavailable.push({ harness, code: 'route_unavailable' });
-      }
-    }
+    const facts = await specialistRuntimeFacts({ sessionId: a.leadSessionId });
     this.current(a);
     return {
       profiles: [...latest.values()].map((p) => ({
@@ -231,13 +276,14 @@ export class SpecialistConsultations {
         modelPolicyRole: p.definition.modelPolicyRole,
         contextRecipe: p.definition.contextRecipe?.source ?? null,
       })),
-      routes,
-      repositories: [...repositories.values()],
+      routes: facts.routes,
+      repositories: facts.repositories,
       policies: this.receipts.policies(a.leadSessionId),
       modelPolicy: this.receipts.modelPolicies.view(a.leadSessionId),
+      standingGrants: this.receipts.grants.summaries(),
       unavailable: [
-        ...unavailable,
-        ...repositorySourceRefusals(sourceInventory),
+        ...facts.unavailable,
+        ...repositorySourceRefusals(facts.sourceFacts),
         { harness: 'openshell', code: 'shared_delivery_not_qualified' },
         { harness: 'gemini', code: 'shared_participant_not_qualified' },
       ],
@@ -247,7 +293,7 @@ export class SpecialistConsultations {
     const route = SpecialistRouteSchema.parse(raw);
     if (route.runOn !== 'local')
       throw Error('OpenShell specialist delivery is not qualified; choose an eligible local route');
-    const { ordinaryRepositoryRuntimeInventory } = await this.inventory();
+    const ordinaryRepositoryRuntimeInventory = await ordinaryRepositoryRuntime();
     const profiles = loadAccountProfiles();
     const binding = profiles.resolve(route.accountId, route.model);
     profiles.validateModelSelection(binding, route.model, route.reasoningEffort);
@@ -264,7 +310,7 @@ export class SpecialistConsultations {
       },
       harness,
       targetId: route.targetId,
-      mode: route.permissionMode ?? 'ask',
+      mode: specialistConsultationMode(route),
     });
     if (resolved.status !== 'compatible') throw Error('Specialist runtime is unavailable');
     const agent = await resolveOrdinaryCodexAgentProfile({
@@ -307,6 +353,31 @@ export class SpecialistConsultations {
         throw Error('Consultation policy request conflict');
     }
     const versions = prior ? [] : getAgentLibrary().list('user').versions;
+    // An operator's standing workspace grant may cover this authorization
+    // without a per-chat approval card. Only the card is skipped; the policy,
+    // its bounds and every consult record stay exactly as carded policies.
+    const grant = prior
+      ? undefined
+      : this.receipts.grants.covering({
+          leadSessionId: a.leadSessionId,
+          agentProfileId: this.owners.events.getSession(a.leadSessionId)?.agentProfile?.profileId,
+          repository: input.repository,
+          connectionId: input.connectionId,
+          // A grant-covered route runs at the requested mode or, when the lead
+          // omits it, at the covered route's approved ceiling. The operator
+          // approved a per-route autonomy ceiling, so a request above it keeps
+          // the per-chat approval card instead of inheriting unreviewed wider
+          // permission mode.
+          routes: authorizationInput.routes.map((choice) => ({
+            role: choice.role,
+            accountId: choice.accountId,
+            model: choice.model,
+            permissionMode: choice.permissionMode,
+          })),
+          durationMinutes: authorizationInput.durationMinutes,
+          maxConsultations: authorizationInput.maxConsultations,
+          maxContextBytes: authorizationInput.maxContextBytes,
+        });
     const routes: SpecialistRoute[] = [];
     for (const [index, choice] of authorizationInput.routes.entries()) {
       const binding = loadAccountProfiles().resolve(choice.accountId, choice.model);
@@ -328,6 +399,23 @@ export class SpecialistConsultations {
         const profile = [...latest.values()][0];
         route = SpecialistRouteSchema.parse({
           ...choice,
+          // A grant-covered route with an omitted mode runs at the covered
+          // route's approved ceiling (covering() guarantees a match exists).
+          // Card-covered planner and reviewer routes run in Auto: scope limits
+          // live in the assignment and profile, and Ask would cripple the
+          // consultant to read-only. Other roles keep the Ask default.
+          permissionMode:
+            choice.permissionMode ??
+            (grant
+              ? (grant.routes.find(
+                  (covered) =>
+                    covered.role === choice.role &&
+                    covered.accountId === choice.accountId &&
+                    covered.model === choice.model,
+                )?.permissionMode ?? 'auto')
+              : choice.role === 'planner' || choice.role === 'reviewer'
+                ? 'auto'
+                : 'ask'),
           agent: { profileId: profile.profileId, revision: profile.revision },
           profileHash: profile.contentHash,
           provider: binding.provider,
@@ -352,6 +440,15 @@ export class SpecialistConsultations {
       routes.push(route);
     }
     this.current(a);
+    if (grant)
+      log.info('Specialist authorization covered by standing grant', {
+        stage: 'specialist_authorize',
+        code: 'standing_grant_covered',
+        leadSessionId: a.leadSessionId,
+        policyId: input.requestId,
+        grantId: grant.grantId,
+        grantRevision: grant.revision,
+      });
     const selection = {
       requestId: input.requestId,
       repository: input.repository,
@@ -362,17 +459,18 @@ export class SpecialistConsultations {
         Math.min(a.auth.expiresAt, Date.now() + authorizationInput.durationMinutes * 60000),
       maxConsultations: prior ? prior.maxConsultations : authorizationInput.maxConsultations,
       maxContextBytes: authorizationInput.maxContextBytes,
+      ...(grant ? { standingGrant: { grantId: grant.grantId, revision: grant.revision } } : {}),
     };
     const display = {
       ...selection,
       specialistPermissionModes: routes.map((route) => ({
         role: route.role,
-        mode: route.permissionMode ?? 'ask',
+        mode: specialistConsultationMode(route),
       })),
       scope:
         'Only this lead may request bounded specialist turns, share selected public messages and artifact versions, and read attributed replies. No tool, repository credential, merge or deployment authority is inherited. Limits count requested turns; no dollar or total-token cap is certified.',
     };
-    if (!prior) {
+    if (!prior && !grant) {
       const decision = await approve(display);
       if (!decision) throw Error('Specialist consultation policy was not approved');
       if (decision !== true) {
@@ -777,6 +875,9 @@ export class SpecialistConsultations {
       throw Error(
         'Another consultation is preparing; retain this requestId and retry after it settles',
       );
+    // Refuse with a named standing-grant reason before any context, admission
+    // or reservation work when the covering grant no longer holds.
+    if (policy.standingGrant) this.receipts.grants.assertAdmission(policy.standingGrant);
     let candidates = policy.routes.filter((route) => route.role === input.role);
     if (input.reviewOf) {
       const reviewed = this.read(a, input.reviewOf);
@@ -867,7 +968,15 @@ export class SpecialistConsultations {
     let route = proposed;
     // Each route's revision fingerprints its own effective rule.
     let approvedRevision = settings.revision;
-    if (settings.admission === 'ask') {
+    // A policy authorized by a standing grant already carries the operator's
+    // route decision, so an Ask admission card for its routes is redundant.
+    const grantAdmits =
+      policy.standingGrant &&
+      this.receipts.grants.admitsRoute(policy.standingGrant, {
+        ...proposed,
+        permissionMode: specialistConsultationMode(proposed),
+      });
+    if (settings.admission === 'ask' && !grantAdmits) {
       // The proposed route must be usable. An alternative that cannot resolve
       // or has no allowance left is omitted from the options, so one stale
       // alternative cannot block every Ask admission for this role.
@@ -1072,7 +1181,7 @@ export class SpecialistConsultations {
               reasoningEffort: record.route.reasoningEffort,
               agent: record.route.agent,
               repositoryWorkspaceId: record.workspaceId,
-              permissionMode: record.route.permissionMode ?? 'ask',
+              permissionMode: specialistConsultationMode(record.route),
             },
           },
           signal,

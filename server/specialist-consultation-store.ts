@@ -2,6 +2,10 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { SpecialistModelPolicyStore } from './specialist-model-policy-store.js';
+import {
+  SpecialistStandingGrantStore,
+  specialistGrantUtcDay,
+} from './specialist-standing-grants.js';
 import { SpecialistAllowanceEditSchema } from '@mitzo/protocol';
 import {
   SpecialistPolicyInputSchema,
@@ -18,10 +22,12 @@ import {
 export class SpecialistConsultationStore {
   private readonly db: Database.Database;
   readonly modelPolicies: SpecialistModelPolicyStore;
+  readonly grants: SpecialistStandingGrantStore;
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma('journal_mode = WAL');
     this.modelPolicies = new SpecialistModelPolicyStore(this.db);
+    this.grants = new SpecialistStandingGrantStore(this.db);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS specialist_consultation_policies (
         lead_id TEXT NOT NULL, policy_id TEXT NOT NULL, input TEXT NOT NULL, body TEXT NOT NULL,
@@ -212,6 +218,11 @@ export class SpecialistConsultationStore {
         const route = selectedRoute ?? policy.routes.find((route) => route.role === input.role);
         if (!route) throw Error('Specialist route unavailable');
         this.assertModelAllowance(lead, route);
+        // Standing-grant admission and its daily charge share this reservation
+        // transaction, so two workers consulting at once cannot overspend.
+        let grantDay: number | undefined;
+        if (policy.standingGrant)
+          grantDay = this.grants.chargeDaily(this.grants.assertAdmission(policy.standingGrant));
         const record = ConsultationRecordSchema.parse({
           requestId: input.requestId,
           policyId,
@@ -231,6 +242,7 @@ export class SpecialistConsultationStore {
           sessionId: null,
           joinId: null,
           diagnostic: null,
+          ...(grantDay === undefined ? {} : { grantDay }),
           ...(admission.contextEnvelope === undefined
             ? {}
             : { contextEnvelope: admission.contextEnvelope }),
@@ -276,7 +288,14 @@ export class SpecialistConsultationStore {
         this.assertModelAllowance(lead, record.route, record.requestId);
         if (record.allowanceState !== 'released') return record;
         this.assertAllowance(lead, policy);
-        return this.update(lead, requestId, record.revision, { allowanceState: 'held' });
+        // A reclaimed slot re-charges the standing grant's daily budget today.
+        let grantDay: number | undefined;
+        if (policy.standingGrant)
+          grantDay = this.grants.chargeDaily(this.grants.assertAdmission(policy.standingGrant));
+        return this.update(lead, requestId, record.revision, {
+          allowanceState: 'held',
+          ...(grantDay === undefined ? {} : { grantDay }),
+        });
       })
       .immediate();
   }
@@ -297,6 +316,7 @@ export class SpecialistConsultationStore {
         | 'allowanceState'
         | 'modelPolicyRevision'
         | 'contextEnvelope'
+        | 'grantDay'
       >
     >,
   ) {
@@ -304,6 +324,16 @@ export class SpecialistConsultationStore {
       .transaction(() => {
         const record = this.read(lead, requestId);
         if (record.revision !== expectedRevision) throw Error('Consultation revision conflict');
+        // A pre-dispatch refusal returns its standing-grant daily slot on the
+        // day it was charged, so refunds never debit another day's budget.
+        if (patch.allowanceState === 'released' && record.allowanceState !== 'released') {
+          const policy = this.findPolicy(lead, record.policyId);
+          if (policy?.standingGrant)
+            this.grants.refundDaily(
+              policy.standingGrant.grantId,
+              record.grantDay ?? specialistGrantUtcDay(),
+            );
+        }
         const next = ConsultationRecordSchema.parse({
           ...record,
           ...patch,
