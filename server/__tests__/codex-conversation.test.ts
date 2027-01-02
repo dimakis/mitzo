@@ -1720,6 +1720,18 @@ describe('host GitHub login for native commands', () => {
     expect(config.default_permissions).toBe('mitzo-native-auto');
   });
 
+  it('keeps the gws broker variables alongside the operator login', async () => {
+    const { config } = await start({
+      ...nativeOwner(),
+      nativeShellEnvironment: { MITZO_GWS_SOCKET: '/fixture/gws.sock' },
+      hostGithubCredential: () => ({ token: 'gho_fixtureLogin', gh: '/fixture/gh' }),
+    } as Partial<CodexConversationOptions>);
+    expect(config['shell_environment_policy.set']).toMatchObject({
+      MITZO_GWS_SOCKET: '/fixture/gws.sock',
+      GH_TOKEN: 'gho_fixtureLogin',
+    });
+  });
+
   it('gives native commands the workspace build caches, with or without the host login', async () => {
     vi.stubEnv('PATH', '/usr/bin:/bin');
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-codex-caches-')));
