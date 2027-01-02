@@ -4282,8 +4282,8 @@ export const prMonitorController = createApplicationPrMonitor({
     isLoginCurrent: (session) => isAuthSessionCurrent(session),
     isInteractive: (sessionId) => isAuthenticatedOperatorSessionId(sessionId),
   },
-  read: (endpoint, signal, assertCurrent) =>
-    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
+  read: (endpoint, signal, assertCurrent, etag) =>
+    executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent, etag),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
   // The repository's dedicated status App (same name as its Actions variable).
   centaurStatusLogin: () => process.env.CENTAUR_STATUS_APP_LOGIN?.trim() || undefined,
@@ -4376,6 +4376,7 @@ setPrStatusSource({
   coverage: (caller, repository) => ({
     coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
     request: prMonitorController.coverage.forRepository(repository),
+    limit: prMonitorController.watchLimit(caller),
   }),
 });
 mountObservedRouter(
@@ -6463,8 +6464,8 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
-      // Renewable Watches are listed first, so truncation only drops old
-      // finished rows; still say so rather than reconcile silently in part.
+      // Running Watches are listed first, so truncation only drops old
+      // unread rows; still say so rather than reconcile silently in part.
       if (rows[0]?.truncated)
         log.warn('Merge queue sync read only the first 200 PR Watch subscriptions', {
           stage: 'seat_feed_sync',

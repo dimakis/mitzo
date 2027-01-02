@@ -3,12 +3,16 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   PrMonitorDiagnostic,
-  PrMonitorFinding,
+  PrMonitorReadFinding,
   PrMonitorObservation,
   PrMonitorSnapshot,
   PrMonitorSubscription,
 } from '@mitzo/protocol';
-import { GITHUB_READ_BACKGROUND_BURST, type EventStore } from './event-store.js';
+import {
+  GITHUB_READ_BACKGROUND_BURST,
+  type EventStore,
+  type GitHubQuotaDelay,
+} from './event-store.js';
 import { createLogger } from './logger.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
 import {
@@ -126,6 +130,8 @@ export type PrMonitorReadRequest = {
   /** Re-attest the authenticated principal. Set for the opening and closing PR
    * reads, which bracket every CI and review read in the same collection. */
   verifyPrincipal: boolean;
+  /** A recorded wake is held back until this read confirms the PR's head. */
+  wakeWaiting: boolean;
   maxItems: 100;
   maxBytes: 1048576;
   signal: AbortSignal;
@@ -172,11 +178,22 @@ type Options = {
   /** Called after an observation is published (seat merge-queue feed). It
    * reads the stored view only; a failure is logged and never fails the Watch. */
   published?(view: PrMonitorObservation): void;
+  /** Chats with a live session; absent, every owner is treated as live. */
+  liveOwners?(): ReadonlySet<string>;
 };
+/** One scheduler pass keeps refreshing due PRs for this long (a refresh takes
+ * about four seconds), then returns so the next pass starts with renewals. */
+export const PR_MONITOR_PASS_MS = 20_000;
+/** Shortest pause of routine refreshes after Mitzo's background share ran out,
+ * so that several reads, not one, are available when they resume. */
+const SHARE_PAUSE_MS = 15_000;
+/** Longest pause before the quota owner is asked again. Asking costs nothing. */
+const QUOTA_PAUSE_MS = 60_000;
 /** Observation cadence for an open PR. Something is about to change while CI
  * runs or GitHub is still computing mergeability (1 min); a head with settled
  * CI and no review verdict yet waits for Centaur (2 min); a fully settled head
- * only waits for a human, a push or a merge (10 min). A push detected in the
+ * only waits for a human, a push or a merge (10 min). The store lengthens the
+ * first two while nothing changes. A push detected in the
  * owning chat's checkout brings the next observation forward immediately. */
 export const PR_MONITOR_REFRESH_ACTIVE_MS = 60_000;
 export const PR_MONITOR_REFRESH_AWAITING_REVIEW_MS = 120_000;
@@ -225,6 +242,9 @@ export class PrMonitorObserver {
   private readonly controllers = new Set<{ conversationId: string; controller: AbortController }>();
   private readonly inFlight = new Map<string, Promise<void>>();
   private readonly now: () => number;
+  /** Until when the quota owner refuses this connection's reads: routine ones,
+   * and those a waiting wake needs (not subject to the background share). */
+  private readonly quotaPauses = new Map<string, { routine: number; waking: number }>();
   constructor(private readonly options: Options) {
     this.now = options.now ?? Date.now;
   }
@@ -246,9 +266,34 @@ export class PrMonitorObserver {
     return operation;
   }
   async reconcileDue(): Promise<void> {
-    if (this.closed) return;
-    for (const s of this.options.store.due(this.now()))
-      await this.observe(s.operatorId, s.conversationId, s.id);
+    const until = this.now() + PR_MONITOR_PASS_MS;
+    const attempted = new Set<string>();
+    // The order is re-read for every PR, so a wake that starts waiting during
+    // this pass is served next, not after everything that was already due.
+    while (!this.closed && this.now() < until) {
+      const now = this.now();
+      const next = this.options.store.due(now, this.options.liveOwners?.()).find((s) => {
+        const pause = this.quotaPauses.get(s.github.connectionId);
+        return !attempted.has(s.id) && now >= (pause?.[s.wakeWaiting ? 'waking' : 'routine'] ?? 0);
+      });
+      if (!next) return;
+      attempted.add(next.id);
+      await this.observe(next.operatorId, next.conversationId, next.id);
+    }
+  }
+  /** Stop asking for what the quota owner just refused, for every PR of the
+   * connection: one refusal speaks for all of them. Returns when to ask again. */
+  private pauseForQuota(connectionId: string, error: unknown) {
+    const { limit, retryAt } = error as Partial<GitHubQuotaDelay>;
+    const now = this.now();
+    const share = limit === 'background_share';
+    const at = Math.min(
+      now + QUOTA_PAUSE_MS,
+      Math.max(retryAt ?? now + QUOTA_PAUSE_MS, now + (share ? SHARE_PAUSE_MS : 0)),
+    );
+    const prior = this.quotaPauses.get(connectionId) ?? { routine: 0, waking: 0 };
+    this.quotaPauses.set(connectionId, { routine: at, waking: share ? prior.waking : at });
+    return at;
   }
   cancelConversation(conversationId: string) {
     for (const entry of this.controllers)
@@ -275,6 +320,12 @@ export class PrMonitorObserver {
   }
   private async collect(s: PrMonitorSubscription) {
     const initial = this.options.store.read(s.operatorId, s.conversationId, s.id);
+    const wakeWaiting =
+      typeof this.options.store.sharedObservation(
+        s.operatorId,
+        s.github.repositoryId,
+        s.github.prNodeId,
+      )?.wakeWaitingAt === 'number';
     let claim;
     try {
       claim = this.options.store.leases.acquire(s, this.now());
@@ -320,6 +371,7 @@ export class PrMonitorObserver {
           page,
           headSha,
           verifyPrincipal: resource === 'pr',
+          wakeWaiting,
           maxItems: 100,
           maxBytes: 1048576,
           signal,
@@ -442,7 +494,7 @@ export class PrMonitorObserver {
         )
           throw incompleteFailure('ci_duplicate_slot', 'ci.slot');
       }
-      const findings: PrMonitorFinding[] = [];
+      const findings: PrMonitorReadFinding[] = [];
       const url = `https://github.com/${s.github.owner}/${s.github.name}`;
       for (const job of latest.values())
         if (job.status === 'failed') {
@@ -452,6 +504,7 @@ export class PrMonitorObserver {
             kind: 'ci_failure',
             sourceIds: [`${job.runId}:${job.attempt}:${job.id}:${job.completedAt}:failed`],
             summary: 'Current-head CI job failed.',
+            occurredAt: Date.parse(job.completedAt),
             references: [
               {
                 kind: 'job',
@@ -477,6 +530,7 @@ export class PrMonitorObserver {
             kind: 'review_thread',
             sourceIds: [`thread:${review.id}`],
             summary: 'A new review thread was opened on this head.',
+            occurredAt: Date.parse(review.revision),
             references: [
               { kind: 'comment', id: review.id, url: `${pull}#discussion_r${review.id}` },
             ],
@@ -517,6 +571,7 @@ export class PrMonitorObserver {
               review.verdict === 'merge'
                 ? 'Centaur recommends merge for this head.'
                 : 'Eligible current-head review approved this head.',
+            occurredAt: Date.parse(review.revision),
             references: [reviewReference(review)],
             truncated: false,
           });
@@ -534,6 +589,7 @@ export class PrMonitorObserver {
                     : review.verdict === 'merge'
                       ? 'Centaur recommends merge but lists follow-up or deferred findings; fix them for a clean LGTM.'
                       : 'Eligible current-head review has an unresolved blocking finding.',
+                occurredAt: Date.parse(review.revision),
                 references: [reviewReference(review)],
                 truncated: false,
               });
@@ -556,7 +612,9 @@ export class PrMonitorObserver {
         failed: jobs.filter((j) => j.status === 'failed').length,
         pending: jobs.filter((j) => j.status === 'pending').length,
       };
-      if (opening.state === 'open' && ciState === 'passed')
+      if (opening.state === 'open' && ciState === 'passed') {
+        // CI passed when its last job finished; unknown if a job has no time.
+        const finishedAt = Math.max(...jobs.map((j) => Date.parse(j.completedAt ?? '')));
         findings.push({
           kind: 'ci_passed',
           sourceIds: [
@@ -565,9 +623,11 @@ export class PrMonitorObserver {
               .digest('hex')}`,
           ],
           summary: 'All current-head CI jobs passed.',
+          ...(Number.isFinite(finishedAt) ? { occurredAt: finishedAt } : {}),
           references: [],
           truncated: false,
         });
+      }
       if (opening.state === 'open' && closing.conflict)
         findings.push({
           kind: 'merge_conflict',
@@ -684,6 +744,12 @@ export class PrMonitorObserver {
                       ...prMonitorIncompleteCause(error),
                     },
               );
+      const retryAt =
+        failure.code === 'quota_delayed'
+          ? this.pauseForQuota(s.github.connectionId, error)
+          : failure.delay === null
+            ? null
+            : this.now() + failure.delay;
       try {
         const failed = this.options.store.fail({
           operatorId: s.operatorId,
@@ -696,7 +762,7 @@ export class PrMonitorObserver {
           diagnostic: {
             code: failure.code,
             stage,
-            nextRefreshAt: failure.delay === null ? null : this.now() + failure.delay,
+            nextRefreshAt: retryAt,
             ...failure.detail,
           },
         });
@@ -707,6 +773,7 @@ export class PrMonitorObserver {
           // incomplete observation is diagnosable from the log alone.
           cause: failure.detail.cause,
           field: failure.detail.field,
+          ...(failure.code === 'quota_delayed' ? { retryAt, wakeWaiting } : {}),
           errorName: error instanceof Error ? error.constructor.name : typeof error,
           causeCode: storageCode(error),
           subscriptionId: s.id,

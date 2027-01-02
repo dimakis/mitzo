@@ -1,6 +1,9 @@
 import type { EventStore } from './event-store.js';
 import type { GitHubReadAdmission } from './github-read-admission.js';
 import type { GitHubReadResponse } from './github-read-response.js';
+import { GitHubEtagCache, isGitHubEtag } from './github-etag-cache.js';
+
+export { isGitHubEtag };
 
 /** One raw authenticated REST response from the fixed trusted reader. `etag`
  * asks for a conditional read; GitHub does not count a 304 against its limit. */
@@ -48,11 +51,6 @@ export class GitHubQuotaWaitError extends Error {
   }
 }
 
-const ETAG = /^(?:W\/)?"[\x21\x23-\x7e]{1,256}"$/;
-export const isGitHubEtag = (value: string | undefined): value is string =>
-  typeof value === 'string' && ETAG.test(value);
-
-type Entry = { etag: string; body: string; link?: string; validatedAt: number };
 type Identity = { etag: string; body: string; principalId: string };
 type Pending = {
   promise: Promise<Omit<GitHubBrokerResult, 'source'> & { source: 'revalidated' | 'network' }>;
@@ -118,15 +116,11 @@ export class GitHubReadBroker {
     waits: 0,
     refusals: 0,
   };
-  private readonly entries = new Map<string, Entry>();
-  private bytes = 0;
+  private readonly entries: GitHubEtagCache;
   private readonly pending = new Map<string, Pending>();
   private identity?: Identity;
   private readonly freshMs: number;
   private readonly waitBoundMs: number;
-  private readonly maxEntries: number;
-  private readonly maxEntryBytes: number;
-  private readonly maxBytes: number;
   private readonly now: () => number;
 
   constructor(
@@ -138,9 +132,11 @@ export class GitHubReadBroker {
   ) {
     this.freshMs = options.freshMs ?? 10_000;
     this.waitBoundMs = options.waitBoundMs ?? 60_000;
-    this.maxEntries = options.maxEntries ?? 256;
-    this.maxEntryBytes = options.maxEntryBytes ?? 1024 * 1024;
-    this.maxBytes = options.maxBytes ?? 32 * 1024 * 1024;
+    this.entries = new GitHubEtagCache({
+      maxEntries: options.maxEntries ?? 256,
+      maxEntryBytes: options.maxEntryBytes ?? 1024 * 1024,
+      maxBytes: options.maxBytes ?? 32 * 1024 * 1024,
+    });
     this.now = options.now ?? Date.now;
   }
 
@@ -219,7 +215,7 @@ export class GitHubReadBroker {
     const cached = this.entries.get(endpoint);
     if (cached && this.now() - cached.validatedAt < this.freshMs) {
       this.stats.cacheHits++;
-      this.touch(endpoint, cached);
+      this.entries.touch(endpoint, cached);
       return { status: 200, body: cached.body, link: cached.link, source: 'cache' };
     }
     let pending = this.pending.get(endpoint);
@@ -272,19 +268,14 @@ export class GitHubReadBroker {
     const now = this.now();
     if (response.status === 304 && prior) {
       this.stats.revalidated++;
-      // Another read may have evicted the entry while this one was in flight;
-      // re-admit it through store() so the byte and entry bounds stay exact.
-      if (this.entries.get(endpoint) === prior) {
-        prior.validatedAt = now;
-        this.touch(endpoint, prior);
-      } else this.store(endpoint, prior.etag, prior.body, prior.link, now);
+      this.entries.revalidated(endpoint, prior, now);
       return { status: 200, body: prior.body, link: prior.link, source: 'revalidated' as const };
     }
     this.stats.network++;
     const link = response.headers.link;
     if (response.status === 200)
-      this.store(endpoint, response.headers.etag, response.body, link, now);
-    else this.forget(endpoint);
+      this.entries.store(endpoint, response.headers.etag, response.body, link, now);
+    else this.entries.forget(endpoint);
     return {
       status: response.status,
       body: response.body,
@@ -349,37 +340,6 @@ export class GitHubReadBroker {
       return `the shared REST budget reached its 20% reserve (${s.remaining}/${s.limit} left) until the hourly reset`;
     if (retryAt - now <= 1000) return 'all shared GitHub read slots are in flight';
     return 'the shared per-minute GitHub read window (60 reads/minute) is full';
-  }
-
-  private store(
-    endpoint: string,
-    etag: string | undefined,
-    body: string,
-    link: string | undefined,
-    now: number,
-  ) {
-    this.forget(endpoint);
-    const size = Buffer.byteLength(body);
-    if (!isGitHubEtag(etag) || size > this.maxEntryBytes) return;
-    this.entries.set(endpoint, { etag, body, ...(link ? { link } : {}), validatedAt: now });
-    this.bytes += size;
-    for (const [key, entry] of this.entries) {
-      if (this.entries.size <= this.maxEntries && this.bytes <= this.maxBytes) break;
-      this.entries.delete(key);
-      this.bytes -= Buffer.byteLength(entry.body);
-    }
-  }
-
-  private forget(endpoint: string) {
-    const entry = this.entries.get(endpoint);
-    if (!entry) return;
-    this.entries.delete(endpoint);
-    this.bytes -= Buffer.byteLength(entry.body);
-  }
-
-  private touch(endpoint: string, entry: Entry) {
-    this.entries.delete(endpoint);
-    this.entries.set(endpoint, entry);
   }
 }
 

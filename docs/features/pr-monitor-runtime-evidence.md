@@ -58,6 +58,39 @@ check-runs page per 100 checks, one commit-status page per 100 statuses and thre
 review pages), however many workflows run; one that would exceed the cap stays
 partial with no actionable outbox.
 Quota discovery, pacing, headroom, concurrency limits and backoff remain enforced.
+
+Every one of those reads is conditional on what the process last saw of the same
+endpoint (account, connection revision and endpoint; 1,024 entries, 32 MiB). An
+unchanged PR answers 304 throughout and costs no quota. The cache is in memory,
+so the first refresh of each PR after a restart is charged, about 6 reads.
+
+Due PRs are read in this order, re-evaluated before each one for up to 20 seconds
+per pass:
+
+1. a PR whose recorded wake is held back by delayed evidence;
+2. the first read of a new Watch;
+3. the longest overdue, where a PR whose owner chat has no live session yields
+   five minutes to the others.
+
+While a PR's evidence stays unchanged, its interval grows to a twentieth of the
+quiet time, up to ten minutes. A change returns it to 1 or 2 minutes.
+
+**A quota refusal is not a failure of the PR.** Nothing was read, so its evidence,
+outbox and schedule stay, and there is no growing backoff. The observer pauses
+that connection until the quota owner's own retry time (15 to 60 seconds for the
+background share) and then resumes the same PR; what it had already read answers 304. The diagnostic and the log carry the limit that refused as `cause`:
+`background_share`, `minute_window`, `in_flight`, `reserve`, `retry_after` or
+`unmeasured`.
+
+**A recorded wake needs current evidence.** Evidence is current when the last read
+was complete and its next one is at most a minute overdue. If a wake is otherwise
+deliverable, delivery asks for its PR to be read next (`pr_wake_refresh_requested`),
+outside the background share but inside the minute window and the 20% reserve. The
+same head then delivers the wake; a new head cancels it as `stale_head`.
+
+**First read.** Findings that were already there when a standing Watch started are a
+silent baseline. Findings GitHub dates after that start are actionable, however late
+the first read was. Merge conflicts carry no date and stay silent.
 Each reset epoch's background pacing starts with a burst of one whole collection
 (`GITHUB_READ_BACKGROUND_BURST` = 32), still bounded by the principal's allocated
 background share.

@@ -72,10 +72,14 @@ type Options = {
     endpoint: string,
     signal: AbortSignal,
     assertCurrent: () => void,
+    /** Validator of a retained representation; GitHub answers 304 if unchanged. */
+    etag?: string,
   ): Promise<GitHubReadResponse>;
   eligibleAuthors: PrMonitorAuthorPolicy;
   /** Login of the App that publishes the Centaur gate status; unset = unverified. */
   centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
+  /** Chats with a live session: their PRs are refreshed before the others'. */
+  liveOwners?: Parameters<typeof createPrMonitorObservationRuntime>[0]['liveOwners'];
   /** Each published observation (seat merge-queue feed). */
   published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
   /** Whether a chat has ever been a term or worker of the seat (seat PR transfers). */
@@ -245,6 +249,7 @@ export function createPrMonitorController(options: Options) {
     current: () => void,
     identity: string,
     quotaScope?: { connectionId: string; principalId?: string; background?: boolean },
+    etag?: string,
   ) {
     signal.throwIfAborted();
     current();
@@ -265,7 +270,7 @@ export function createPrMonitorController(options: Options) {
         throw Error('connection_unavailable');
     };
     try {
-      const transport = () => options.read(endpoint, signal, current);
+      const transport = () => options.read(endpoint, signal, current, etag);
       response = await Promise.race([
         quotaScope
           ? admission.read(
@@ -295,9 +300,17 @@ export function createPrMonitorController(options: Options) {
     eligibleAuthors: options.eligibleAuthors,
     centaurStatusLogin: options.centaurStatusLogin,
     published: options.published,
+    liveOwners: options.liveOwners,
     consent: { ...options.auth, assertConversation, connection: scope },
-    transport: (endpoint, signal, current, request) =>
-      read(endpoint, signal, current, connectionFor(request.subscription).identity!),
+    transport: (endpoint, signal, current, request, etag) =>
+      read(
+        endpoint,
+        signal,
+        current,
+        connectionFor(request.subscription).identity!,
+        undefined,
+        etag,
+      ),
   });
   /** Whether the current Watch authority's owner login still admits wakes:
    * the delivery owner's own check (expired or revoked both fail), so the
@@ -873,14 +886,11 @@ export function createPrMonitorController(options: Options) {
       input.pr < 1
     )
       throw Error('invalid_pull_request');
-    const existing = options.eventStore.prMonitor
-      .list('ordinary:user', input.conversationId)
-      .find(
-        (v) =>
-          v.subscription.github.owner.toLowerCase() === repoOwner.toLowerCase() &&
-          v.subscription.github.name.toLowerCase() === name.toLowerCase() &&
-          v.subscription.github.pr === input.pr,
-      );
+    const existing = options.eventStore.prMonitor.findPullRequest(
+      'ordinary:user',
+      input.conversationId,
+      { owner: repoOwner, name, pr: input.pr },
+    );
     // The start is confirmed first; a failed retirement is reported and the
     // next start or the periodic pass retries it.
     const keep = (subscriptionId: string) => {
@@ -1555,6 +1565,9 @@ export function createPrMonitorController(options: Options) {
       const accountId = options.conversationAccountId?.(conversationId);
       return accountId ? repositoryCoverage(repository, accountId) : undefined;
     },
+    /** The cap that leaves no room for another Watch in this chat, if any. */
+    watchLimit: (conversationId: string) =>
+      options.eventStore.prMonitor.watchLimit('ordinary:user', conversationId),
     /** Bring a watching subscription's next observation forward (a push to its
      * branch was seen locally). No read, grant or revival happens here. */
     refreshSoon: (conversationId: string, subscriptionId: string) =>

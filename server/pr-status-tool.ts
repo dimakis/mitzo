@@ -4,6 +4,7 @@ import {
   prWatchNotWatchedRemedy,
   type PrMonitorProjection,
   type PrWatchCoverageRequest,
+  type PrWatchLimit,
   type PrWatchNotWatchedReason,
 } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
@@ -41,6 +42,8 @@ type Source = {
   ): {
     coverage: PrWatchRepositoryCoverage['state'] | undefined;
     request: PrWatchCoverageRequest | undefined;
+    /** The Watch cap that refuses a new Watch for the calling chat, if any. */
+    limit?: PrWatchLimit | null;
   };
 };
 
@@ -49,16 +52,19 @@ export function describeNotWatched(
   repository: string,
   coverage: PrWatchRepositoryCoverage['state'] | undefined,
   request: PrWatchCoverageRequest | undefined,
+  limit?: PrWatchLimit | null,
 ) {
   const reason: PrWatchNotWatchedReason =
     coverage === 'covered'
-      ? 'no_watched_pull_request'
+      ? limit
+        ? 'subscription_limit'
+        : 'no_watched_pull_request'
       : (coverage ?? (request ? 'repository_not_in_connection_scope' : 'coverage_unknown'));
   const card = reason === 'repository_not_in_connection_scope' ? request : undefined;
   return {
     repository,
     reason,
-    remedy: prWatchNotWatchedRemedy(reason, card),
+    remedy: prWatchNotWatchedRemedy(reason, card, limit ?? undefined),
     approval: card
       ? {
           state: card.state,
@@ -136,8 +142,8 @@ export function readPrStatus(input: PrStatusInput, callerConversationId: string,
   let notWatched: ReturnType<typeof describeNotWatched> | undefined;
   if (!pullRequests.length && input.repository && source.coverage) {
     try {
-      const { coverage, request } = source.coverage(callerConversationId, input.repository);
-      notWatched = describeNotWatched(input.repository, coverage, request);
+      const { coverage, request, limit } = source.coverage(callerConversationId, input.repository);
+      notWatched = describeNotWatched(input.repository, coverage, request, limit);
     } catch (error) {
       // The reason is evidence, not the answer: report it as unknown.
       log.warn('PR Watch coverage reason unavailable', {

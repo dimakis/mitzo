@@ -70,6 +70,9 @@ by the server, Centaur and about twelve agent chats.
   repository both reported `X-Ratelimit-Remaining: 1670`). The quota owner now
   settles a started, unfinished receipt answered 304 as uncharged, exactly once.
   The read leaves the minute window and its debit returns to `remaining`.
+  Since January 2027 a background read's debit also returns to its paced share,
+  and PR Watch's own reads are conditional (see
+  [PR Watch load](#pr-watch-load-january-2027)).
   Uncertain outcomes are still never refunded; legacy rows stay charged.
 - **Identity attestation is conditional.** Every dispatch still performs a
   trusted `/user` round trip, now with the cached ETag. A 304 proves the same
@@ -105,6 +108,30 @@ Measured with the GitHub-semantics fake in `github-read-broker.test.ts`:
 | Later poll, PR unchanged                               | 1 charged per chat | 0 charged (two 304s)                                                           |
 | GitHubRead/TaskExecution read, identity unchanged      | 2 charged          | 1 charged + 1 uncharged 304                                                    |
 | REST status rollup (`pulls/N`, `check-runs`, `status`) | 3 charged          | 1 GraphQL query via `gh pr view --json statusCheckRollup`, off the REST budget |
+
+### PR Watch load (January 2027)
+
+On 31 December and 1 January the server logged 668 `quota_delayed` refusals over
+55 Watches while GitHub still reported 4,392 of 5,000 reads left. The log did not
+say which of Mitzo's limits refused. `GitHubQuotaDelay.limit` now does.
+
+Replaying 80 watched PRs and 20 agent reads per minute for 50 minutes, through
+the real observer, admission and quota owner against a fake GitHub
+(`pr-monitor-load.test.ts` holds the harness):
+
+|                                  | Before | After |
+| -------------------------------- | ------ | ----- |
+| Charged PR Watch reads           | 1,699  | 481   |
+| Complete refreshes               | 119    | 618   |
+| PRs never refreshed              | 47     | 0     |
+| Refusals by the background share | 348    | 70    |
+| Refusals by the minute window    | 224    | 4     |
+
+The background share bound first, then the minute window. Two things multiplied
+it: re-reading an unchanged PR cost 9 reads, and every refusal doubled that PR's
+wait, up to 30 minutes, although the share admits a read every two seconds.
+No limit was raised. The one-a-minute probe no longer spends the reserve while the
+same rate-limit hour lasts: the budget cannot have grown before the reset.
 
 ### Limits
 

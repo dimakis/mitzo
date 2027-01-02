@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { EventStore } from '../src/event-store.js';
 import Database from 'better-sqlite3';
-import { GitHubReadQuota } from '../src/github-read-quota.js';
+import { GITHUB_QUOTA_RESERVATIONS, GitHubReadQuota } from '../src/github-read-quota.js';
 const stores: EventStore[] = [];
 afterEach(() => stores.splice(0).forEach((s) => s.close()));
 const fixture = () => {
@@ -37,30 +37,40 @@ it('compacts bounded receipts under an epoch fence without admitting forgotten I
   const db = new Database(':memory:');
   try {
     const q = new GitHubReadQuota(db);
-    let first = '';
-    for (let i = 0; i < 4200; i++) {
-      const now = 1000 + i * 61000;
+    const read = (now: number) => {
       q.observe('github:42', { limit: 5000, remaining: 5000, resetAt: now + 60000 }, now);
       const requestId = q.requestId(now);
-      if (!i) first = requestId;
       const receipt = q.reserve({ ...request('unused'), requestId, now });
       q.start(receipt.id, now);
       q.finish(receipt.id);
-    }
-    expect(db.prepare('SELECT count(*) n FROM github_read_reservations').get()).toMatchObject({
-      n: expect.any(Number),
-    });
-    const rows = db
-      .prepare(
-        'SELECT count(*) n, sum(length(id)+length(fingerprint)+length(principal_id)+length(connection_id)+40) bytes FROM github_read_reservations',
-      )
-      .get() as { n: number; bytes: number };
-    expect(rows.n).toBeLessThanOrEqual(4096);
-    expect(rows.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
-    expect(() => q.reserve({ ...request('unused'), requestId: first, now: 300000000 })).toThrow(
+      return requestId;
+    };
+    const stored = () =>
+      db
+        .prepare(
+          'SELECT count(*) n, sum(length(id)+length(fingerprint)+length(principal_id)+length(connection_id)+40) bytes FROM github_read_reservations',
+        )
+        .get() as { n: number; bytes: number };
+    const first = read(1000);
+    // Fill the store with copies of that finished receipt instead of 4095 reads.
+    db.prepare(
+      `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?)
+       INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged,paced)
+       SELECT printf('q1:1:%036d',i),principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged,paced
+       FROM github_read_reservations, seq WHERE id=?`,
+    ).run(GITHUB_QUOTA_RESERVATIONS - 1, first);
+    expect(stored().n).toBe(GITHUB_QUOTA_RESERVATIONS);
+    expect(stored().bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    // Receipts of the last minute still bound the window: nothing is forgotten.
+    expect(() => q.requestId(2000)).toThrow('quota_retention_limit');
+    expect(stored().n).toBe(GITHUB_QUOTA_RESERVATIONS);
+    for (let i = 1; i <= 5; i++) read(1000 + i * 61000);
+    expect(stored().n).toBe(5);
+    expect(() => q.reserve({ ...request('unused'), requestId: first, now: 400000 })).toThrow(
       'reservation_epoch_expired',
     );
-    expect(q.inspect('github:42').charged).toBe(4200);
+    // Forgetting receipts never forgets what was charged.
+    expect(q.inspect('github:42').charged).toBe(6);
   } finally {
     db.close();
   }
@@ -130,4 +140,80 @@ it('unknown costs and expired reservations never create optimistic budget refund
   const before = q.inspect('github:42');
   q.reserve({ ...request('next'), now: 22000 });
   expect(q.inspect('github:42').remaining).toBe(before.remaining - 1);
+});
+
+const refusal = (attempt: () => unknown) => {
+  try {
+    attempt();
+  } catch (error) {
+    const { message, limit, retryAt } = error as Error & { limit?: string; retryAt?: number };
+    return { message, limit, retryAt };
+  }
+  return undefined;
+};
+it('names the limit that refused a read and when it can be admitted', () => {
+  const q = fixture();
+  const read = (id: string, over: Partial<ReturnType<typeof request>> = {}) => {
+    const r = { ...request(id, id), ...over };
+    return refusal(() => {
+      q.reserve(r);
+      q.finish(r.requestId);
+    });
+  };
+  expect(read('cold')).toMatchObject({ limit: 'unmeasured' });
+  const hour = 3_601_000;
+  q.observe('github:42', { limit: 5000, remaining: 5000, resetAt: hour }, 1000);
+  for (let i = 0; i < 32; i++) expect(read(`burst-${i}`)).toBeUndefined();
+  // 2,000 background reads are spread over the hour: one more every 1.8 s.
+  expect(read('paced')).toEqual({
+    message: 'quota_delayed',
+    limit: 'background_share',
+    retryAt: 2800,
+  });
+  expect(read('early', { now: 2799 })).toMatchObject({ limit: 'background_share' });
+  expect(read('ontime', { now: 2800 })).toBeUndefined();
+  for (let i = 0; i < 27; i++) expect(read(`user-${i}`, { background: false })).toBeUndefined();
+  expect(read('window', { background: false })).toMatchObject({
+    limit: 'minute_window',
+    retryAt: 61_001,
+  });
+  q.observe('github:42', { limit: 5000, remaining: 1000, resetAt: hour }, 62_000);
+  expect(read('floor', { background: false, now: 62_801 })).toMatchObject({
+    limit: 'reserve',
+    retryAt: hour,
+  });
+  q.defer('github:42', 90_000, 63_000);
+  expect(read('asked', { now: 63_000 })).toMatchObject({ limit: 'retry_after', retryAt: 90_000 });
+});
+it('never spends the reserve on a probe while the same hour lasts', () => {
+  const q = fixture();
+  q.observe('github:42', { limit: 5000, remaining: 1000, resetAt: 3_601_000 }, 1000);
+  const probe = (now: number) =>
+    refusal(() => q.reserve({ ...request(`probe-${now}`), now, probe: true }));
+  // The observation is old, but the budget cannot have grown before the reset.
+  expect(probe(1_000_000)).toMatchObject({ limit: 'reserve', retryAt: 3_601_000 });
+  expect(probe(3_601_001)).toBeUndefined();
+});
+it('returns an unchanged (304) background read to its paced share, once', () => {
+  const q = fixture();
+  q.observe('github:42', { limit: 5000, remaining: 5000, resetAt: 3_601_000 }, 1000);
+  const settle = (id: string, background = true) => {
+    const r = request(id, 'connection', background);
+    q.reserve(r);
+    q.start(r.requestId, r.now);
+    q.settleNotModified(r.requestId);
+    q.finish(r.requestId);
+    return r.requestId;
+  };
+  q.reserve(request('charged'));
+  q.finish(request('charged').requestId);
+  const before = q.inspect('github:42');
+  expect(before.spent).toBe(1);
+  // Far more unchanged reads than either the share or the minute window admits.
+  for (let i = 0; i < 200; i++) settle(`same-${i}`);
+  const last = settle('last');
+  expect(() => q.settleNotModified(last)).toThrow('reservation_consumed');
+  // A foreground read was never paced, so it returns nothing to the share.
+  settle('foreground', false);
+  expect(q.inspect('github:42')).toEqual(before);
 });

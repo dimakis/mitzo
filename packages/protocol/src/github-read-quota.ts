@@ -32,11 +32,26 @@ export const GITHUB_READ_BACKGROUND_BURST = 32;
 /** In-flight slots are released by transport completion, not time. A waiting
  * foreground caller rechecks after this interval. */
 export const GITHUB_QUOTA_SLOT_RETRY_MS = 250;
-/** `retryAt` is the earliest time the same request could be admitted, when known.
- * Absent means the delay has no bounded wait (for example background pacing). */
-export type GitHubQuotaDelay = Error & { retryAt?: number };
-const quotaDelayed = (retryAt?: number): GitHubQuotaDelay =>
-  Object.assign(Error('quota_delayed'), retryAt === undefined ? {} : { retryAt });
+/** Which limit refused a read. Only `retry_after` and `reserve` reflect GitHub's
+ * own budget; the others are Mitzo's pacing of the shared account. */
+export type GitHubQuotaLimit =
+  /** GitHub asked clients to back off. */
+  | 'retry_after'
+  /** 60 charged requests (120 points) in the last minute. */
+  | 'minute_window'
+  /** 4 reads in flight, or 2 on this connection. */
+  | 'in_flight'
+  /** No fresh rate-limit observation; one identity probe a minute renews it. */
+  | 'unmeasured'
+  /** The 20% of GitHub's hourly limit that is never spent. */
+  | 'reserve'
+  /** The background half of the remaining budget, spread over the hour. */
+  | 'background_share';
+/** `limit` names the refusal; `retryAt` is the earliest time the same request
+ * could be admitted, when known. */
+export type GitHubQuotaDelay = Error & { limit: GitHubQuotaLimit; retryAt?: number };
+const quotaDelayed = (limit: GitHubQuotaLimit, retryAt?: number): GitHubQuotaDelay =>
+  Object.assign(Error('quota_delayed'), { limit }, retryAt === undefined ? {} : { retryAt });
 /** REST resource budget shared by authenticated principal, never by rotating
  * connection/token. Outstanding reservations survive restart and are not refunded.
  * GraphQL requires a separately qualified points owner and is not admitted here. */
@@ -66,6 +81,12 @@ export class GitHubReadQuota {
       this.db.exec(
         'ALTER TABLE github_read_reservations ADD COLUMN uncharged INTEGER NOT NULL DEFAULT 0',
       );
+    // `paced`: admission counted the cost against the background share. Legacy
+    // rows default to not paced: their share is never refunded.
+    if (!columns.some((c) => c.name === 'paced'))
+      this.db.exec(
+        'ALTER TABLE github_read_reservations ADD COLUMN paced INTEGER NOT NULL DEFAULT 0',
+      );
   }
   private insertReservation(
     id: string,
@@ -76,12 +97,23 @@ export class GitHubReadQuota {
     at: number,
     expiresAt: number,
     debited: boolean,
+    paced = false,
   ) {
     this.db
       .prepare(
-        'INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged) VALUES (?,?,?,?,?,?,?,0,0,?,0)',
+        'INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged,paced) VALUES (?,?,?,?,?,?,?,0,0,?,0,?)',
       )
-      .run(id, principalId, connectionId, fingerprint, cost, at, expiresAt, debited ? 1 : 0);
+      .run(
+        id,
+        principalId,
+        connectionId,
+        fingerprint,
+        cost,
+        at,
+        expiresAt,
+        debited ? 1 : 0,
+        paced ? 1 : 0,
+      );
   }
   private control() {
     return this.db.prepare('SELECT * FROM github_read_quota_control WHERE id=1').get() as {
@@ -229,20 +261,25 @@ export class GitHubReadQuota {
         points: number;
       };
       const active = this.active(r.connectionId, r.now);
-      if (s.retryAt > r.now) throw quotaDelayed(s.retryAt);
+      if (s.retryAt > r.now) throw quotaDelayed('retry_after', s.retryAt);
       if (window.requests >= 60 || window.points + r.cost > 120)
-        throw quotaDelayed(this.windowOpensAt(r.principalId, r.now));
+        throw quotaDelayed('minute_window', this.windowOpensAt(r.principalId, r.now));
       if (active.total >= 4 || active.connection >= 2)
-        throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
+        throw quotaDelayed('in_flight', r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
+      // Before GitHub's reset the budget only shrinks, so an old observation at
+      // the reserve is conclusive: not even the one-a-minute probe may spend it.
+      if (s.resetAt > r.now && s.remaining - r.cost < Math.ceil(s.limit * 0.2))
+        throw quotaDelayed('reserve', s.resetAt);
       const fresh = s.resetAt > r.now && s.observedAt >= r.now - 60000;
       let debited = false;
       if (!fresh) {
-        if (!r.probe || r.cost !== 1) throw quotaDelayed();
-        if (active.principal(r.principalId)) throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
-        if (s.probeAt !== null && r.now - s.probeAt < 60000) throw quotaDelayed(s.probeAt + 60000);
+        if (!r.probe || r.cost !== 1) throw quotaDelayed('unmeasured');
+        if (active.principal(r.principalId))
+          throw quotaDelayed('unmeasured', r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
+        if (s.probeAt !== null && r.now - s.probeAt < 60000)
+          throw quotaDelayed('unmeasured', s.probeAt + 60000);
         s.probeAt = r.now;
       } else {
-        if (s.remaining - r.cost < Math.ceil(s.limit * 0.2)) throw quotaDelayed(s.resetAt);
         const paced = Math.min(
           s.allocation,
           GITHUB_READ_BACKGROUND_BURST +
@@ -251,7 +288,8 @@ export class GitHubReadQuota {
                 Math.max(1, s.resetAt - s.epochStart),
             ),
         );
-        if (r.background && s.spent + r.cost > paced) throw quotaDelayed();
+        if (r.background && s.spent + r.cost > paced)
+          throw quotaDelayed('background_share', this.shareOpensAt(s, r.cost));
         if (r.background) s.spent += r.cost;
         s.remaining -= r.cost;
         debited = true;
@@ -268,6 +306,7 @@ export class GitHubReadQuota {
         r.now,
         expiresAt,
         debited,
+        debited && r.background,
       );
       return { id: r.requestId, expiresAt };
     })();
@@ -275,14 +314,15 @@ export class GitHubReadQuota {
   /** GitHub answered a dispatched conditional read with 304 Not Modified, which
    * does not count against its REST limit. Only a started, unfinished receipt of
    * an attested principal qualifies, exactly once: the read leaves the minute
-   * window and any admission debit returns to the observed remaining budget.
-   * Background pacing (`spent`) is not refunded. Uncertain outcomes (transport
-   * failure, cancellation, expiry) never reach here and stay charged. */
+   * window, and any admission debit returns to the observed remaining budget
+   * and, for a background read, to its paced share: that share spreads GitHub's
+   * budget over the hour, and this read spent none of it. Uncertain outcomes
+   * (transport failure, cancellation, expiry) never reach here and stay charged. */
   settleNotModified(id: string) {
     this.db.transaction(() => {
       const r = this.db
         .prepare(
-          'SELECT principal_id,cost,started,finished,debited,uncharged FROM github_read_reservations WHERE id=?',
+          'SELECT principal_id,cost,started,finished,debited,uncharged,paced FROM github_read_reservations WHERE id=?',
         )
         .get(id) as
         | {
@@ -292,6 +332,7 @@ export class GitHubReadQuota {
             finished: number;
             debited: number;
             uncharged: number;
+            paced: number;
           }
         | undefined;
       if (!r?.started || r.finished || r.uncharged || !r.principal_id)
@@ -300,6 +341,7 @@ export class GitHubReadQuota {
       const s = this.inspect(r.principal_id);
       s.charged = Math.max(0, s.charged - 1);
       if (r.debited) s.remaining = Math.min(s.limit, s.remaining + r.cost);
+      if (r.paced) s.spent = Math.max(0, s.spent - r.cost);
       this.save(r.principal_id, s);
     })();
   }
@@ -312,6 +354,14 @@ export class GitHubReadQuota {
       )
       .get(principalId, now - 60000) as { oldest: number | null };
     return (oldest ?? now) + 60001;
+  }
+  /** When the paced background share next covers `cost` more requests: within
+   * this hour while the share lasts, else at GitHub's reset. */
+  private shareOpensAt(s: State, cost: number) {
+    const spent = s.spent + cost;
+    if (spent > s.allocation) return s.resetAt;
+    const paced = spent - GITHUB_READ_BACKGROUND_BURST;
+    return s.epochStart + Math.ceil((paced * (s.resetAt - s.epochStart)) / s.allocation);
   }
   /** A successful response without REST quota headers (for example a log
    * download GitHub redirects to blob storage) proves the credential is usable
@@ -395,10 +445,10 @@ export class GitHubReadQuota {
       this.capacity(requestId);
       const current = this.control();
       if (current.probe_at !== null && now - current.probe_at < 60000)
-        throw quotaDelayed(current.probe_at + 60000);
+        throw quotaDelayed('unmeasured', current.probe_at + 60000);
       const active = this.active(connectionId, now);
       if (active.total >= 4 || active.connection >= 2)
-        throw quotaDelayed(now + GITHUB_QUOTA_SLOT_RETRY_MS);
+        throw quotaDelayed('in_flight', now + GITHUB_QUOTA_SLOT_RETRY_MS);
       const expiresAt = now + 20000;
       this.insertReservation(requestId, '', connectionId, fingerprint, 1, now, expiresAt, false);
       this.db

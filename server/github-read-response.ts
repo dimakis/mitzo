@@ -52,6 +52,12 @@ export function parseGitHubReadEnvelope(raw: string, maxBytes = 1048576, now = D
   };
 }
 export function parseGitHubReadResponse(raw: string): GitHubReadResponse {
-  const { body, ...response } = parseGitHubReadEnvelope(raw);
+  return gitHubReadData(parseGitHubReadEnvelope(raw));
+}
+/** An envelope with its JSON body parsed; a 304 has none. */
+export function gitHubReadData({
+  body,
+  ...response
+}: ReturnType<typeof parseGitHubReadEnvelope>): GitHubReadResponse {
   return { ...response, data: body ? JSON.parse(body) : null };
 }
